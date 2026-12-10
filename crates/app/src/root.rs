@@ -1,0 +1,40 @@
+//! Root surface plugin: paints the window ground and sets the global text style.
+//!
+//! Registered after `gpui_kit::init`, so its `style` runs after the component
+//! plugin and replaces the opaque theme background (which would hide Mica).
+
+use gpui_kit::base::{Root, RootPlugin};
+use gpui_kit::*;
+
+use crate::theme::{self, UiTheme};
+
+pub struct MaterialPlugin;
+
+pub fn register(cx: &mut App) {
+    Root::register_plugin::<MaterialPlugin>(cx, |_, _| MaterialPlugin);
+}
+
+impl Render for MaterialPlugin {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+impl RootPlugin for MaterialPlugin {
+    fn style(&self, surface: &mut Stateful<Div>, _window: &mut Window, cx: &mut App) {
+        let ui = cx.global::<UiTheme>();
+        let ground = theme::root_ground(ui);
+        let ink = ui.tokens.ink.color();
+        let s = surface.style();
+        s.background = Some(ground.into());
+        let text = &mut s.text;
+        text.color = Some(ink);
+        text.font_family = Some(theme::UI_FONT.into());
+        text.font_fallbacks = Some(theme::ui_font_fallbacks());
+        text.line_height = Some(relative(theme::LINE_HEIGHT));
+    }
+
+    fn has_open_layers(&self, _cx: &App) -> bool {
+        false
+    }
+}

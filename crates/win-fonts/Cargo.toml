@@ -1,0 +1,10 @@
+[package]
+name = "win-fonts"
+description = "Windows font plumbing: AddFontResourceW, HKCU Fonts registry, WM_FONTCHANGE."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]

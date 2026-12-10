@@ -1,0 +1,5 @@
+[toolchain]
+# gpui-pre 0.3.16 (pinned by gpui-kit 0.13) uses `str::trim_prefix`, which
+# Rust 1.99 rejects as unstable. 1.100 is the oldest toolchain that builds it.
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]

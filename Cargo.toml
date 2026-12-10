@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/bahayonghang/windows-font-manager"
+publish = false
+
+[workspace.dependencies]
+# UI: GPUI Kit (gpui-pre + gpui-base + gpui-component). See docs/adr/0001.
+gpui-kit = "0.13"
+# Internal crates (font-core, win-fonts) are added here when app first uses them.
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

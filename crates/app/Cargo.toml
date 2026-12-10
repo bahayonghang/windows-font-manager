@@ -1,0 +1,25 @@
+[package]
+name = "app"
+description = "Windows Font Manager desktop app (GPUI Kit, Windows 11 Mica)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "windows-font-manager"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit.workspace = true
+# font-core / win-fonts join here with the first scanning ticket (ADR-0003).
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Wdk_System_SystemServices",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Accessibility",
+    "Win32_UI_WindowsAndMessaging",
+    "UI_ViewManagement",
+] }
