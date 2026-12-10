@@ -137,6 +137,85 @@ enum Command {
         #[arg(long)]
         include_base64: bool,
     },
+    /// Import font files, recursive folders, or .zip archives into the active Library (never auto-activates).
+    Import {
+        /// One or more font files, folders, or .zip archives.
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage the application's independent Trash (move, list, restore, or permanently delete).
+    Trash {
+        /// Move target Family names or font file paths into Trash (deactivates first; refuses System fonts).
+        #[arg(
+            long = "move",
+            value_name = "TARGET",
+            num_args = 1..,
+            conflicts_with_all = ["restore", "list", "delete"]
+        )]
+        move_targets: Option<Vec<String>>,
+        /// Restore one or more Trash items by ID.
+        #[arg(
+            long,
+            value_name = "ID",
+            num_args = 1..,
+            conflicts_with_all = ["move_targets", "list", "delete"]
+        )]
+        restore: Option<Vec<String>>,
+        /// Permanently delete one or more Trash items by ID.
+        #[arg(
+            long,
+            value_name = "ID",
+            num_args = 1..,
+            conflicts_with_all = ["move_targets", "restore", "list"]
+        )]
+        delete: Option<Vec<String>>,
+        /// List items currently in Trash.
+        #[arg(long, conflicts_with_all = ["move_targets", "restore", "delete"])]
+        list: bool,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Permanently delete all files from the application's independent Trash.
+    EmptyTrash {
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage configured local font Libraries (list, add, switch, remove).
+    Library {
+        /// Output structured JSON.
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        action: LibraryAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum LibraryAction {
+    /// List configured local Libraries and the active selection.
+    List,
+    /// Register a new local Library directory.
+    Add {
+        /// Display name for the Library.
+        name: String,
+        /// Directory path for the Library.
+        path: PathBuf,
+    },
+    /// Switch the active Library by ID and immediately rescan.
+    Switch {
+        /// ID of the Library to make active.
+        id: String,
+    },
+    /// Detach a Library from configuration without deleting files on disk.
+    Remove {
+        /// ID of the Library to detach.
+        id: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -193,7 +272,11 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
         | Command::Activate { json, .. }
         | Command::Deactivate { json, .. }
         | Command::RepairRegistry { json, .. }
-        | Command::RenderSpecimen { json, .. } => *json,
+        | Command::RenderSpecimen { json, .. }
+        | Command::Import { json, .. }
+        | Command::Trash { json, .. }
+        | Command::EmptyTrash { json }
+        | Command::Library { json, .. } => *json,
     };
 
     let service = open_service(cli.data_dir).map_err(|e| (want_json, e))?;
@@ -415,6 +498,157 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
                 }
             }
         }
+        Command::Import { paths, json } => {
+            let res = service.import_fonts(&paths).map_err(|e| (json, e))?;
+            if json {
+                print_json(&res);
+            } else {
+                println!(
+                    "Imported into Library '{}' ({}): {} imported, {} skipped, {} duplicates, {} errors",
+                    res.library_id,
+                    res.library_path.display(),
+                    res.report.imported.len(),
+                    res.report.skipped.len(),
+                    res.report.duplicates.len(),
+                    res.report.errors.len()
+                );
+            }
+        }
+        Command::Trash {
+            move_targets,
+            restore,
+            delete,
+            list,
+            json,
+        } => {
+            if let Some(targets) = move_targets {
+                let res = service.move_to_trash(&targets).map_err(|e| (json, e))?;
+                if json {
+                    print_json(&res);
+                } else {
+                    println!(
+                        "Moved {} file(s) to Trash ({} deactivated, {} skipped system, {} errors)",
+                        res.moved.len(),
+                        res.deactivated_count,
+                        res.skipped_system.len(),
+                        res.errors.len()
+                    );
+                }
+            } else if let Some(ids) = restore {
+                let res = service.restore_from_trash(&ids).map_err(|e| (json, e))?;
+                if json {
+                    print_json(&res);
+                } else {
+                    println!(
+                        "Restored {} file(s) from Trash ({} errors)",
+                        res.restored.len(),
+                        res.errors.len()
+                    );
+                }
+            } else if let Some(ids) = delete {
+                let res = service
+                    .delete_from_trash_permanently(&ids)
+                    .map_err(|e| (json, e))?;
+                if json {
+                    print_json(&res);
+                } else {
+                    println!(
+                        "Permanently deleted {} file(s) from Trash ({} bytes freed)",
+                        res.removed_count, res.freed_bytes
+                    );
+                }
+            } else if list {
+                let items = service.list_trash().map_err(|e| (json, e))?;
+                if json {
+                    print_json(&items);
+                } else if items.is_empty() {
+                    println!("Trash is empty.");
+                } else {
+                    for item in &items {
+                        println!(
+                            "{} | {} [{}] | {} bytes | {}",
+                            item.id,
+                            item.family_name,
+                            item.style_name,
+                            item.file_size,
+                            item.original_path.display()
+                        );
+                    }
+                }
+            } else {
+                return Err((
+                    json,
+                    ServiceError::InvalidTarget(
+                        "specify one of --list, --move <targets...>, --restore <ids...>, or --delete <ids...>"
+                            .into(),
+                    ),
+                ));
+            }
+        }
+        Command::EmptyTrash { json } => {
+            let res = service.empty_trash().map_err(|e| (json, e))?;
+            if json {
+                print_json(&res);
+            } else {
+                println!(
+                    "Emptied Trash: {} file(s) permanently deleted ({} bytes freed)",
+                    res.removed_count, res.freed_bytes
+                );
+            }
+        }
+        Command::Library { json, action } => match action {
+            LibraryAction::List => {
+                let res = service.list_libraries().map_err(|e| (json, e))?;
+                if json {
+                    print_json(&res);
+                } else {
+                    for lib in &res.libraries {
+                        let marker = if lib.active { "*" } else { " " };
+                        println!(
+                            "{marker} [{}] {} -> {}",
+                            lib.id,
+                            lib.name,
+                            lib.path.display()
+                        );
+                    }
+                }
+            }
+            LibraryAction::Add { name, path } => {
+                let lib = service.add_library(&name, path).map_err(|e| (json, e))?;
+                if json {
+                    print_json(&lib);
+                } else {
+                    println!(
+                        "Added Library [{}] {} -> {}",
+                        lib.id,
+                        lib.name,
+                        lib.path.display()
+                    );
+                }
+            }
+            LibraryAction::Switch { id } => {
+                let res = service.set_active_library(&id).map_err(|e| (json, e))?;
+                if json {
+                    print_json(&res);
+                } else {
+                    println!(
+                        "Switched active Library to [{}] {} ({} families indexed)",
+                        res.active_library.id, res.active_library.name, res.scan.total_families
+                    );
+                }
+            }
+            LibraryAction::Remove { id } => {
+                let res = service.remove_library(&id).map_err(|e| (json, e))?;
+                if json {
+                    print_json(&res);
+                } else {
+                    println!(
+                        "Detached Library [{}] {} (disk files untouched)",
+                        res.removed.id, res.removed.name
+                    );
+                }
+            }
+        },
     }
 
     Ok(())

@@ -481,6 +481,8 @@ impl Default for SystemConfig {
 pub struct Config {
     pub schema_version: u32,
     pub libraries: Vec<LibraryConfig>,
+    #[serde(default)]
+    pub active_library_id: Option<String>,
     pub appearance: AppearanceConfig,
     pub agent_policy: AgentPolicyConfig,
     pub http_api: HttpApiConfig,
@@ -499,11 +501,31 @@ impl Config {
                 path: library_dir,
                 active: true,
             }],
+            active_library_id: Some("default".into()),
             appearance: AppearanceConfig::default(),
             agent_policy: AgentPolicyConfig::default(),
             http_api: HttpApiConfig::default(),
             system: SystemConfig::default(),
         }
+    }
+
+    /// Return the currently active **Library**, falling back to the first `active == true`
+    /// entry or the first configured library for backward compatibility with older configs.
+    pub fn active_library(&self) -> Option<&LibraryConfig> {
+        if let Some(ref active_id) = self.active_library_id
+            && let Some(found) = self.libraries.iter().find(|lib| lib.id == *active_id)
+        {
+            return Some(found);
+        }
+        self.libraries
+            .iter()
+            .find(|lib| lib.active)
+            .or_else(|| self.libraries.first())
+    }
+
+    /// Return the ID of the currently active **Library**, if any.
+    pub fn active_library_id(&self) -> Option<&str> {
+        self.active_library().map(|lib| lib.id.as_str())
     }
 }
 

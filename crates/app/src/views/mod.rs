@@ -4,6 +4,7 @@
 pub mod font_grid;
 pub mod font_list;
 pub mod toolbar;
+pub mod trash;
 
 use font_core::activator::ActivationMode;
 use font_core::model::FamilySummary;

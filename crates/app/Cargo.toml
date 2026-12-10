@@ -15,6 +15,7 @@ path = "src/main.rs"
 font-core.workspace = true
 gpui-kit.workspace = true
 raw-window-handle = "0.6"
+rfd = "0.17"
 image = { version = "0.25", default-features = false }
 lru = "0.12"
 smallvec = "1"

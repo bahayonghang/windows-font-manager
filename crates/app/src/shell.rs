@@ -26,6 +26,10 @@ use crate::preview_cache::{
 };
 use crate::theme::{self, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, TypeScale, UiTheme};
 use crate::views::toolbar::{MAX_PREVIEW_SIZE, MIN_PREVIEW_SIZE, render_toolbar};
+use crate::views::trash::{
+    TrashAndLibraryState, handle_external_paths_drop, move_families_to_trash, render_import_button,
+    render_library_switcher, render_trash_confirm_dialog, render_trash_view,
+};
 use crate::views::{ViewMode, font_grid, font_list, render_preview_slot};
 
 /// Sidebar destinations. Mirrors the browse scopes in `GLOSSARY.md`.
@@ -154,6 +158,7 @@ pub struct AppShell {
     scanning: bool,
     last_notice: Option<String>,
     last_error: Option<String>,
+    pub(crate) trash_state: TrashAndLibraryState,
     _appearance: Subscription,
     _activation: Subscription,
     _search_sub: Subscription,
@@ -285,6 +290,8 @@ impl AppShell {
             selected_families.insert(f.clone());
         }
 
+        let trash_state = TrashAndLibraryState::new(service.as_deref(), cx);
+
         let mut shell = Self {
             nav: Nav::Library,
             view_mode: ViewMode::Grid,
@@ -303,6 +310,7 @@ impl AppShell {
             scanning: false,
             last_notice: None,
             last_error,
+            trash_state,
             _appearance: appearance,
             _activation: activation,
             _search_sub: search_sub,
@@ -511,10 +519,27 @@ impl AppShell {
         }
     }
 
-    fn reload_cached(&mut self) {
+    pub(crate) fn service_arc(&self) -> Option<Arc<FontService>> {
+        self.service.clone()
+    }
+
+    pub(crate) fn set_notice(&mut self, msg: Option<String>) {
+        self.last_notice = msg;
+    }
+
+    pub(crate) fn set_error(&mut self, msg: Option<String>) {
+        self.last_error = msg;
+    }
+
+    pub(crate) fn bump_preview_generation(&mut self) {
+        self.preview_cache.bump_generation();
+    }
+
+    pub(crate) fn reload_cached(&mut self) {
         let Some(ref svc) = self.service else {
             return;
         };
+        self.trash_state.refresh_from_service(svc);
         match load_snapshot(svc, self.nav, &self.search_query) {
             Ok(snap) => {
                 self.status = snap.status;
@@ -641,6 +666,12 @@ impl AppShell {
             .px(px(SPACE_SM))
             .pb(px(SPACE_MD))
             .gap(px(SPACE_LG))
+            .child(
+                v_flex()
+                    .gap(px(SPACE_SM))
+                    .child(render_library_switcher(self, cx))
+                    .child(render_import_button(self, cx)),
+            )
             .child(browse)
             .child(
                 v_flex()
@@ -799,6 +830,9 @@ impl AppShell {
     }
 
     fn content_area(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.nav == Nav::Trash {
+            return render_trash_view(self, cx);
+        }
         if self.families.is_empty() {
             return self.empty_state(cx).into_any_element();
         }
@@ -908,6 +942,30 @@ impl AppShell {
                 )
                 .child(
                     div()
+                        .id("batch-trash")
+                        .px(px(SPACE_MD))
+                        .py(px(SPACE_XS))
+                        .rounded(px(theme::RADIUS_CONTROL))
+                        .bg(t.tile_bg.color())
+                        .border_1()
+                        .border_color(t.border.color())
+                        .type_meta()
+                        .text_color(t.danger.color())
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            let targets: Vec<String> = this
+                                .families
+                                .iter()
+                                .filter(|f| this.selected_families.contains(&f.family))
+                                .map(|f| f.family.clone())
+                                .collect();
+                            move_families_to_trash(this, targets, cx);
+                        }))
+                        .child("移入回收站"),
+                )
+                .child(
+                    div()
                         .id("batch-clear")
                         .px(px(SPACE_SM))
                         .py(px(SPACE_XS))
@@ -955,8 +1013,14 @@ impl Render for AppShell {
         );
         let content = self.content_area(window, cx);
 
+        let confirm_dialog = render_trash_confirm_dialog(self, cx);
+
         v_flex()
+            .id("app-shell-root")
             .size_full()
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                handle_external_paths_drop(this, paths, cx);
+            }))
             .child(TitleBar::new().child(title))
             .child(
                 h_flex()
@@ -1000,6 +1064,7 @@ impl Render for AppShell {
                             .child(content),
                     ),
             )
+            .when_some(confirm_dialog, |el, dlg| el.child(dlg))
     }
 }
 

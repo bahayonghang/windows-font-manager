@@ -5,6 +5,7 @@
 
 pub mod activator;
 pub mod db;
+pub mod importer;
 pub mod model;
 pub mod parser;
 pub mod paths;
@@ -12,13 +13,18 @@ pub mod raster;
 pub mod scanner;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod test_fixtures;
+pub mod trash;
 
+pub use importer::{DuplicateEntry, ImportError, ImportReport, ImportedFile, SkippedEntry};
 pub use model::{
     AgentPolicyConfig, AppearanceConfig, Config, Face, FaceId, FaceSlim, FamilySummary, FontFormat,
     HttpApiConfig, LibraryConfig, LicenseSource, LicenseVerdict, Page, ScanError, ScanReport,
     Source, StatusSummary, SystemConfig, TagColorKey,
 };
 pub use paths::DataRoot;
+pub use trash::{
+    MoveToTrashResult, PurgeTrashResult, RestoreFromTrashResult, RestoredTrashItem, TrashItem,
+};
 
 #[cfg(test)]
 mod tests {
