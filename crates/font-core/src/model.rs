@@ -1,0 +1,456 @@
+//! Domain types for Windows Font Manager.
+//!
+//! All names follow `GLOSSARY.md` (Face, Family, Source, Library, Activate,
+//! Session activation, Collection, Snapshot, Trash, License verdict).
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// Where a **Face** was discovered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    /// `%SystemRoot%\Fonts`: owned by Windows, never deactivated by us.
+    System,
+    /// `%LOCALAPPDATA%\Microsoft\Windows\Fonts`: per-user installed fonts.
+    User,
+    /// A **Library** folder managed by this app.
+    Library,
+}
+
+impl Source {
+    /// Whether the app may activate or deactivate faces from this source.
+    pub fn is_toggleable(self) -> bool {
+        !matches!(self, Source::System)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Source::System => "system",
+            Source::User => "user",
+            Source::Library => "library",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "system" => Some(Source::System),
+            "user" => Some(Source::User),
+            "library" => Some(Source::Library),
+            _ => None,
+        }
+    }
+}
+
+/// Supported **Font file** container formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FontFormat {
+    Ttf,
+    Otf,
+    Ttc,
+    Otc,
+    Woff,
+}
+
+impl FontFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FontFormat::Ttf => "ttf",
+            FontFormat::Otf => "otf",
+            FontFormat::Ttc => "ttc",
+            FontFormat::Otc => "otc",
+            FontFormat::Woff => "woff",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FontFormat::Ttf => "TTF",
+            FontFormat::Otf => "OTF",
+            FontFormat::Ttc => "TTC",
+            FontFormat::Otc => "OTC",
+            FontFormat::Woff => "WOFF",
+        }
+    }
+
+    pub fn from_extension(path: &Path) -> Option<Self> {
+        let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+        Self::parse(&ext)
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "ttf" => Some(FontFormat::Ttf),
+            "otf" => Some(FontFormat::Otf),
+            "ttc" => Some(FontFormat::Ttc),
+            "otc" => Some(FontFormat::Otc),
+            "woff" => Some(FontFormat::Woff),
+            _ => None,
+        }
+    }
+}
+
+/// Stable identity of a **Face**: the font file plus the face index inside it
+/// (non-zero only for TrueType/OpenType collections).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FaceId {
+    pub path: PathBuf,
+    pub index: u32,
+}
+
+/// Usage classification of a **Family** (`GLOSSARY.md`: License verdict).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LicenseVerdict {
+    FreeCommercial,
+    FreePersonal,
+    Paid,
+    #[default]
+    Unknown,
+}
+
+impl LicenseVerdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LicenseVerdict::FreeCommercial => "free_commercial",
+            LicenseVerdict::FreePersonal => "free_personal",
+            LicenseVerdict::Paid => "paid",
+            LicenseVerdict::Unknown => "unknown",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "free_commercial" => LicenseVerdict::FreeCommercial,
+            "free_personal" => LicenseVerdict::FreePersonal,
+            "paid" => LicenseVerdict::Paid,
+            _ => LicenseVerdict::Unknown,
+        }
+    }
+}
+
+/// Provenance of a **License verdict**.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LicenseSource {
+    #[default]
+    Auto,
+    Manual,
+}
+
+impl LicenseSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LicenseSource::Auto => "auto",
+            LicenseSource::Manual => "manual",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "manual" => LicenseSource::Manual,
+            _ => LicenseSource::Auto,
+        }
+    }
+}
+
+/// Semantic colour token key for user **Tags** (UI resolves these via theme tokens).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TagColorKey {
+    #[default]
+    Blue,
+    Green,
+    Amber,
+    Red,
+    Purple,
+    Gray,
+}
+
+impl TagColorKey {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TagColorKey::Blue => "blue",
+            TagColorKey::Green => "green",
+            TagColorKey::Amber => "amber",
+            TagColorKey::Red => "red",
+            TagColorKey::Purple => "purple",
+            TagColorKey::Gray => "gray",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "blue" => TagColorKey::Blue,
+            "green" => TagColorKey::Green,
+            "amber" => TagColorKey::Amber,
+            "red" => TagColorKey::Red,
+            "purple" => TagColorKey::Purple,
+            _ => TagColorKey::Gray,
+        }
+    }
+}
+
+/// Full parsed + indexed record for one **Face** inside a **Font file**.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Face {
+    pub id: FaceId,
+    pub source: Source,
+    pub format: FontFormat,
+    pub family: String,
+    pub localized_family: Option<String>,
+    pub style: String,
+    pub postscript_name: Option<String>,
+    pub active: bool,
+    pub session_only: bool,
+    pub is_variable: bool,
+    pub weight_class: u16,
+    pub is_italic: bool,
+    pub glyph_count: u32,
+    pub char_count: u32,
+    pub cjk_count: u32,
+    pub scripts: Vec<String>,
+    pub opentype_features: Vec<String>,
+    pub copyright: Option<String>,
+    pub license_text: Option<String>,
+    pub license_url: Option<String>,
+    pub version: Option<String>,
+    pub designer: Option<String>,
+    pub manufacturer: Option<String>,
+    pub file_size: u64,
+    pub file_hash: Option<String>,
+    /// Sorted, merged inclusive Unicode codepoint ranges covered by this face's `cmap`.
+    pub cmap_ranges: Vec<(u32, u32)>,
+}
+
+/// Compact projection of a **Face** returned by paginated listings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FaceSlim {
+    pub id: FaceId,
+    pub source: Source,
+    pub format: FontFormat,
+    pub family: String,
+    pub localized_family: Option<String>,
+    pub style: String,
+    pub postscript_name: Option<String>,
+    pub active: bool,
+    pub session_only: bool,
+    pub is_variable: bool,
+    pub weight_class: u16,
+    pub is_italic: bool,
+    pub glyph_count: u32,
+    pub char_count: u32,
+    pub cjk_count: u32,
+    pub scripts: Vec<String>,
+}
+
+/// Aggregated summary for one **Family** across all its discovered **Faces**.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FamilySummary {
+    pub family: String,
+    pub localized_family: Option<String>,
+    pub face_count: usize,
+    pub active_face_count: usize,
+    pub sources: Vec<Source>,
+    pub formats: Vec<FontFormat>,
+    pub has_variable: bool,
+    pub favorite: bool,
+    pub rating: u8,
+    pub license_verdict: LicenseVerdict,
+    pub license_source: LicenseSource,
+    pub tags: Vec<String>,
+    pub sample_face_id: FaceId,
+}
+
+impl FamilySummary {
+    pub fn is_system(&self) -> bool {
+        self.sources.contains(&Source::System)
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active_face_count > 0
+    }
+}
+
+/// Configured **Library** directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LibraryConfig {
+    pub id: String,
+    pub name: String,
+    pub path: PathBuf,
+    pub active: bool,
+}
+
+/// UI appearance and preview preferences persisted in `config.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppearanceConfig {
+    pub theme: String,
+    pub material: String,
+    pub reduce_transparency: bool,
+    pub preview_text: String,
+    pub preview_size: u32,
+}
+
+impl Default for AppearanceConfig {
+    fn default() -> Self {
+        Self {
+            theme: "system".into(),
+            material: "mica".into(),
+            reduce_transparency: false,
+            preview_text: "Sphinx of black quartz, judge my vow. 永和九年，岁在癸丑。".into(),
+            preview_size: 28,
+        }
+    }
+}
+
+/// Permission tier defaults for **Agent clients** (`ADR-0004`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentPolicyConfig {
+    pub allow_reversible_mutations: bool,
+    pub allow_destructive_mutations: bool,
+    pub auto_safety_snapshot: bool,
+}
+
+impl Default for AgentPolicyConfig {
+    fn default() -> Self {
+        Self {
+            allow_reversible_mutations: true,
+            allow_destructive_mutations: false,
+            auto_safety_snapshot: true,
+        }
+    }
+}
+
+/// Local loopback HTTP API configuration (disabled by default).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpApiConfig {
+    pub enabled: bool,
+    pub bind_addr: String,
+    pub port: u16,
+    pub token: Option<String>,
+}
+
+impl Default for HttpApiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind_addr: "127.0.0.1".into(),
+            port: 18423,
+            token: None,
+        }
+    }
+}
+
+/// Scanning scope toggles for OS-owned and per-user directories.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemConfig {
+    pub scan_system_fonts: bool,
+    pub scan_user_fonts: bool,
+}
+
+impl Default for SystemConfig {
+    fn default() -> Self {
+        Self {
+            scan_system_fonts: true,
+            scan_user_fonts: true,
+        }
+    }
+}
+
+/// Root human-readable configuration persisted in `config.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Config {
+    pub schema_version: u32,
+    pub libraries: Vec<LibraryConfig>,
+    pub appearance: AppearanceConfig,
+    pub agent_policy: AgentPolicyConfig,
+    pub http_api: HttpApiConfig,
+    pub system: SystemConfig,
+}
+
+impl Config {
+    pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+
+    pub fn default_for_library_dir(library_dir: PathBuf) -> Self {
+        Self {
+            schema_version: Self::CURRENT_SCHEMA_VERSION,
+            libraries: vec![LibraryConfig {
+                id: "default".into(),
+                name: "Default Library".into(),
+                path: library_dir,
+                active: true,
+            }],
+            appearance: AppearanceConfig::default(),
+            agent_policy: AgentPolicyConfig::default(),
+            http_api: HttpApiConfig::default(),
+            system: SystemConfig::default(),
+        }
+    }
+}
+
+/// Non-fatal diagnostic recorded when a single font file cannot be read or parsed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanError {
+    pub path: PathBuf,
+    pub reason: String,
+}
+
+/// Summary returned after an incremental directory scan.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ScanReport {
+    pub total_files: usize,
+    pub parsed_files: usize,
+    pub cached_files: usize,
+    pub removed_files: usize,
+    pub total_faces: usize,
+    pub total_families: usize,
+    pub errors: Vec<ScanError>,
+    pub duration_ms: u64,
+}
+
+/// Snapshot of workspace status and sidebar counts.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct StatusSummary {
+    pub data_root: PathBuf,
+    pub portable: bool,
+    pub db_path: PathBuf,
+    pub total_files: usize,
+    pub total_faces: usize,
+    pub total_families: usize,
+    pub active_families: usize,
+    pub inactive_families: usize,
+    pub system_families: usize,
+    pub favorite_families: usize,
+    pub trash_count: usize,
+}
+
+/// Paginated response envelope shared across CLI, MCP, HTTP API, and GUI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    pub total: usize,
+    pub limit: usize,
+    pub offset: usize,
+    pub has_more: bool,
+    pub next_offset: Option<usize>,
+    pub slim: bool,
+}
+
+impl<T> Page<T> {
+    pub fn new(items: Vec<T>, total: usize, limit: usize, offset: usize, slim: bool) -> Self {
+        let next = offset.saturating_add(items.len());
+        let has_more = next < total;
+        let next_offset = if has_more { Some(next) } else { None };
+        Self {
+            items,
+            total,
+            limit,
+            offset,
+            has_more,
+            next_offset,
+            slim,
+        }
+    }
+}

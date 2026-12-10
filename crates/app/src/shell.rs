@@ -1,13 +1,21 @@
-//! Main window shell: title bar, sidebar, toolbar and content area.
+//! Main window shell: title bar, sidebar, toolbar and real scanned font list.
 //!
-//! No font data is wired yet; the content area shows an honest empty state.
+//! Connects directly to [`wfm::FontService`] (`ADR-0005`): reads cached SQLite
+//! state immediately on startup, runs one incremental scan on a background
+//! executor thread, and refreshes the UI once when complete (zero idle timers).
 //! Layout follows `DESIGN.md` (232 px sidebar, 3 px joined selection pill,
 //! neutral washes over Mica, no card shadows).
 
-use gpui_kit::component::input::{Input, InputState};
+use std::ops::Range;
+use std::sync::Arc;
+
+use font_core::db::{FamilyFilter, FamilyScope};
+use font_core::model::{FamilySummary, StatusSummary};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use wfm::{FontService, MAX_LIMIT, PageParams, ServiceError};
 
 use crate::material::Material;
 use crate::theme::{self, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, TypeScale, UiTheme};
@@ -53,6 +61,28 @@ impl Nav {
             Nav::Trash => "nav-trash",
         }
     }
+
+    fn scope(self) -> Option<FamilyScope> {
+        match self {
+            Nav::Library => Some(FamilyScope::All),
+            Nav::Favorites => Some(FamilyScope::Favorites),
+            Nav::Active => Some(FamilyScope::Active),
+            Nav::Inactive => Some(FamilyScope::Inactive),
+            Nav::System => Some(FamilyScope::System),
+            Nav::Trash => None,
+        }
+    }
+
+    fn count(self, status: &StatusSummary) -> usize {
+        match self {
+            Nav::Library => status.total_families,
+            Nav::Favorites => status.favorite_families,
+            Nav::Active => status.active_families,
+            Nav::Inactive => status.inactive_families,
+            Nav::System => status.system_families,
+            Nav::Trash => status.trash_count,
+        }
+    }
 }
 
 /// How the font list is laid out.
@@ -83,11 +113,61 @@ impl ViewMode {
     }
 }
 
+/// Snapshot loaded from `FontService` for one UI view state.
+struct LoadedSnapshot {
+    status: StatusSummary,
+    families: Vec<FamilySummary>,
+}
+
+/// Page through `FontService::list_families` without bypassing service limits.
+fn load_snapshot(
+    service: &FontService,
+    nav: Nav,
+    search: &str,
+) -> Result<LoadedSnapshot, ServiceError> {
+    let status = service.status()?;
+    let Some(scope) = nav.scope() else {
+        return Ok(LoadedSnapshot {
+            status,
+            families: Vec::new(),
+        });
+    };
+
+    let filter = FamilyFilter {
+        scope,
+        search: if search.trim().is_empty() {
+            None
+        } else {
+            Some(search.trim().to_owned())
+        },
+    };
+
+    let mut families = Vec::new();
+    let mut offset = 0usize;
+    loop {
+        let page =
+            service.list_families(&filter, PageParams::new(Some(MAX_LIMIT), Some(offset)))?;
+        families.extend(page.items);
+        match page.next_offset {
+            Some(next) if page.has_more => offset = next,
+            _ => break,
+        }
+    }
+    Ok(LoadedSnapshot { status, families })
+}
+
 pub struct AppShell {
     nav: Nav,
     view_mode: ViewMode,
     search: Entity<InputState>,
+    search_query: String,
+    service: Option<Arc<FontService>>,
+    status: StatusSummary,
+    families: Vec<FamilySummary>,
+    scanning: bool,
+    last_error: Option<String>,
     _appearance: Subscription,
+    _search_sub: Subscription,
 }
 
 impl AppShell {
@@ -99,18 +179,106 @@ impl AppShell {
             theme::install(cx, window.appearance(), material);
             window.refresh();
         });
-        Self {
+
+        let search_sub = cx.subscribe(&search, |this, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.search_query = input.read(cx).value().to_string();
+                this.reload_cached();
+                cx.notify();
+            }
+        });
+
+        let (service, status, families, last_error) = match FontService::open_default() {
+            Ok(svc) => {
+                let svc = Arc::new(svc);
+                match load_snapshot(&svc, Nav::Library, "") {
+                    Ok(snap) => (Some(svc), snap.status, snap.families, None),
+                    Err(err) => (
+                        Some(svc),
+                        StatusSummary::default(),
+                        Vec::new(),
+                        Some(err.to_string()),
+                    ),
+                }
+            }
+            Err(err) => (
+                None,
+                StatusSummary::default(),
+                Vec::new(),
+                Some(err.to_string()),
+            ),
+        };
+
+        let mut shell = Self {
             nav: Nav::Library,
-            view_mode: ViewMode::Grid,
+            view_mode: ViewMode::List,
             search,
+            search_query: String::new(),
+            service,
+            status,
+            families,
+            scanning: false,
+            last_error,
             _appearance: appearance,
+            _search_sub: search_sub,
+        };
+        shell.start_background_scan(cx);
+        shell
+    }
+
+    fn reload_cached(&mut self) {
+        let Some(ref svc) = self.service else {
+            return;
+        };
+        match load_snapshot(svc, self.nav, &self.search_query) {
+            Ok(snap) => {
+                self.status = snap.status;
+                self.families = snap.families;
+                self.last_error = None;
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
         }
+    }
+
+    fn start_background_scan(&mut self, cx: &mut Context<Self>) {
+        if self.scanning {
+            return;
+        }
+        let Some(svc) = self.service.clone() else {
+            return;
+        };
+        self.scanning = true;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let scan_res = cx
+                .background_executor()
+                .spawn(async move { svc.scan() })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                shell.scanning = false;
+                match scan_res {
+                    Ok(_) => {
+                        shell.reload_cached();
+                    }
+                    Err(err) => {
+                        shell.last_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn nav_item(&self, nav: Nav, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.global::<UiTheme>().tokens;
         let selected = self.nav == nav;
         let hover = t.hover.color();
+        let count = nav.count(&self.status);
         div()
             .id(nav.id())
             .relative()
@@ -118,6 +286,7 @@ impl AppShell {
             .px(px(SPACE_MD))
             .flex()
             .items_center()
+            .justify_between()
             .rounded(px(theme::RADIUS_CONTROL))
             .type_body()
             .text_color(t.ink.color())
@@ -136,10 +305,19 @@ impl AppShell {
             })
             .when(!selected, |el| el.hover(move |s| s.bg(hover)))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.nav = nav;
-                cx.notify();
+                if this.nav != nav {
+                    this.nav = nav;
+                    this.reload_cached();
+                    cx.notify();
+                }
             }))
-            .child(nav.label())
+            .child(div().child(nav.label()))
+            .child(
+                div()
+                    .type_meta()
+                    .text_color(t.muted.color())
+                    .child(count.to_string()),
+            )
     }
 
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -149,6 +327,15 @@ impl AppShell {
             Material::Mica => "Mica",
             Material::Opaque => "不透明",
         };
+        let status_line = if self.scanning {
+            "正在扫描字体…".to_string()
+        } else {
+            format!(
+                "{} 字族 · {} 字重",
+                self.status.total_families, self.status.total_faces
+            )
+        };
+
         let mut browse = v_flex().gap(px(2.));
         for nav in Nav::BROWSE {
             browse = browse.child(self.nav_item(nav, cx));
@@ -182,11 +369,21 @@ impl AppShell {
             .child(div().flex_1())
             .child(self.nav_item(Nav::Trash, cx))
             .child(
-                div()
+                v_flex()
                     .px(px(SPACE_MD))
-                    .type_meta()
-                    .text_color(t.muted.color())
-                    .child(format!("材质：{material}")),
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .type_meta()
+                            .text_color(t.muted.color())
+                            .child(status_line),
+                    )
+                    .child(
+                        div()
+                            .type_meta()
+                            .text_color(t.muted.color())
+                            .child(format!("材质：{material}")),
+                    ),
             )
     }
 
@@ -233,17 +430,56 @@ impl AppShell {
         track
     }
 
+    fn rescan_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = cx.global::<UiTheme>().tokens;
+        let hover = t.hover.color();
+        let label = if self.scanning {
+            "扫描中…"
+        } else {
+            "重新扫描"
+        };
+        div()
+            .id("btn-rescan")
+            .h(px(30.))
+            .px(px(SPACE_MD))
+            .flex()
+            .items_center()
+            .rounded(px(theme::RADIUS_CONTROL))
+            .bg(t.tile_bg.color())
+            .border_1()
+            .border_color(t.border.color())
+            .type_body()
+            .text_color(if self.scanning {
+                t.muted.color()
+            } else {
+                t.ink.color()
+            })
+            .when(!self.scanning, |el| {
+                el.cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.start_background_scan(cx);
+                    }))
+            })
+            .child(label)
+    }
+
     fn empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.global::<UiTheme>().tokens;
-        let (title, body) = match self.nav {
-            Nav::Trash => (
+        let (title, body) = if self.nav == Nav::Trash {
+            (
                 "回收站是空的",
                 "移入回收站的字体会显示在这里，可以恢复或彻底删除。",
-            ),
-            _ => (
+            )
+        } else if self.scanning {
+            ("正在扫描字体", "正在索引系统、用户与字体库目录，请稍候…")
+        } else if !self.search_query.trim().is_empty() {
+            ("没有匹配的字体", "尝试更换搜索词或切换左侧筛选分组。")
+        } else {
+            (
                 "还没有字体",
-                "扫描系统、用户和字体库目录的功能还在开发中，完成后字体会出现在这里。",
-            ),
+                "当前筛选范围内没有已索引的字体，点击上方“重新扫描”以检查目录。",
+            )
         };
         v_flex()
             .flex_1()
@@ -259,6 +495,130 @@ impl AppShell {
                     .text_center()
                     .child(body),
             )
+    }
+
+    fn render_family_row(&self, family: &FamilySummary, idx: usize, cx: &App) -> Div {
+        let t = cx.global::<UiTheme>().tokens;
+        let hover = t.hover.color();
+        let (status_label, status_accent) = if family.is_system() {
+            ("系统", false)
+        } else if family.is_active() {
+            ("已激活", true)
+        } else {
+            ("已停用", false)
+        };
+
+        let mut badges = h_flex().gap(px(SPACE_XS)).items_center().flex_shrink_0();
+        for fmt in &family.formats {
+            badges = badges.child(
+                div()
+                    .px(px(SPACE_SM))
+                    .py(px(2.))
+                    .rounded(px(theme::RADIUS_CONTROL))
+                    .bg(t.tile_bg.color())
+                    .border_1()
+                    .border_color(t.border.color())
+                    .type_meta()
+                    .text_color(t.muted.color())
+                    .child(fmt.label()),
+            );
+        }
+        if family.has_variable {
+            badges = badges.child(
+                div()
+                    .px(px(SPACE_SM))
+                    .py(px(2.))
+                    .rounded(px(theme::RADIUS_CONTROL))
+                    .bg(t.selection.color())
+                    .type_meta()
+                    .text_color(t.accent_text.color())
+                    .child("可变"),
+            );
+        }
+
+        badges = badges
+            .child(
+                div()
+                    .px(px(SPACE_SM))
+                    .type_meta()
+                    .text_color(t.muted.color())
+                    .child(format!("{} 字重", family.face_count)),
+            )
+            .child(
+                div()
+                    .px(px(SPACE_SM))
+                    .py(px(2.))
+                    .rounded(px(theme::RADIUS_CONTROL))
+                    .bg(if status_accent {
+                        t.selection.color()
+                    } else {
+                        t.tile_bg.color()
+                    })
+                    .border_1()
+                    .border_color(t.border.color())
+                    .type_meta()
+                    .text_color(if status_accent {
+                        t.accent_text.color()
+                    } else {
+                        t.muted.color()
+                    })
+                    .child(status_label),
+            );
+
+        let mut title_row = h_flex().gap(px(SPACE_SM)).items_baseline().min_w_0().child(
+            div()
+                .type_title()
+                .text_color(t.ink.color())
+                .child(family.family.clone()),
+        );
+        if let Some(ref localized) = family.localized_family {
+            title_row = title_row.child(
+                div()
+                    .type_body()
+                    .text_color(t.muted.color())
+                    .child(localized.clone()),
+            );
+        }
+
+        div().px(px(SPACE_XL)).py(px(SPACE_XS)).child(
+            h_flex()
+                .id(("family-row", idx))
+                .h(px(52.))
+                .px(px(SPACE_LG))
+                .gap(px(SPACE_MD))
+                .items_center()
+                .justify_between()
+                .rounded(px(theme::RADIUS_CARD))
+                .bg(t.card_bg.color())
+                .border_1()
+                .border_color(t.border.color())
+                .hover(move |s| s.bg(hover))
+                .child(title_row)
+                .child(badges),
+        )
+    }
+
+    fn content_area(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.families.is_empty() {
+            return self.empty_state(cx).into_any_element();
+        }
+        let count = self.families.len();
+        uniform_list(
+            "family-list",
+            count,
+            cx.processor(|this, range: Range<usize>, _window, cx| {
+                range
+                    .filter_map(|ix| {
+                        this.families
+                            .get(ix)
+                            .map(|f| this.render_family_row(f, ix, cx))
+                    })
+                    .collect()
+            }),
+        )
+        .flex_1()
+        .py(px(SPACE_SM))
+        .into_any_element()
     }
 }
 
@@ -301,11 +661,91 @@ impl Render for AppShell {
                                             .child(Input::new(&self.search).cleanable(true)),
                                     )
                                     .child(div().flex_1())
+                                    .child(self.rescan_button(cx))
                                     .child(self.view_switch(cx)),
                             )
+                            .when_some(self.last_error.clone(), |el, err| {
+                                el.child(
+                                    div()
+                                        .px(px(SPACE_XL))
+                                        .pb(px(SPACE_SM))
+                                        .type_meta()
+                                        .text_color(t.danger.color())
+                                        .child(format!("错误：{err}")),
+                                )
+                            })
                             .child(div().h(px(1.)).bg(t.divider.color()))
-                            .child(self.empty_state(cx)),
+                            .child(self.content_area(cx)),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::Arc;
+
+    use font_core::activator::InMemoryFontActivator;
+    use font_core::model::Source;
+    use font_core::paths::DataRoot;
+    use font_core::scanner::ScanSourceDir;
+    use font_core::test_fixtures::{TestFontSpec, build_ttf};
+    use tempfile::TempDir;
+    use wfm::FontService;
+
+    use super::{Nav, load_snapshot};
+
+    #[test]
+    fn load_snapshot_reads_real_scanned_families_and_sidebar_counts() {
+        let tmp = TempDir::new().unwrap();
+        let sys_dir = tmp.path().join("sys");
+        let lib_dir = tmp.path().join("lib");
+        fs::create_dir_all(&sys_dir).unwrap();
+        fs::create_dir_all(&lib_dir).unwrap();
+
+        fs::write(
+            sys_dir.join("SysFont.ttf"),
+            build_ttf(&TestFontSpec::regular("SysFont")),
+        )
+        .unwrap();
+        fs::write(
+            lib_dir.join("CustomFont.ttf"),
+            build_ttf(
+                &TestFontSpec::regular("CustomFont")
+                    .with_localized_family("定制测试体")
+                    .with_variable(true),
+            ),
+        )
+        .unwrap();
+
+        let svc = FontService::open_with_activator(
+            DataRoot::new(tmp.path().join("data"), true),
+            Some(vec![
+                ScanSourceDir {
+                    source: Source::System,
+                    path: sys_dir,
+                },
+                ScanSourceDir {
+                    source: Source::Library,
+                    path: lib_dir,
+                },
+            ]),
+            Arc::new(InMemoryFontActivator::new()),
+        )
+        .unwrap();
+        svc.scan().unwrap();
+
+        let all = load_snapshot(&svc, Nav::Library, "").unwrap();
+        assert_eq!(Nav::Library.count(&all.status), 2);
+        assert_eq!(Nav::System.count(&all.status), 1);
+        assert_eq!(Nav::Active.count(&all.status), 1);
+        assert_eq!(Nav::Inactive.count(&all.status), 1);
+        assert_eq!(all.families.len(), 2);
+
+        let searched = load_snapshot(&svc, Nav::Library, "定制").unwrap();
+        assert_eq!(searched.families.len(), 1);
+        assert_eq!(searched.families[0].family, "CustomFont");
+        assert!(searched.families[0].has_variable);
     }
 }

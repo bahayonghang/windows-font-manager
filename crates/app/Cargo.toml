@@ -12,8 +12,13 @@ name = "windows-font-manager"
 path = "src/main.rs"
 
 [dependencies]
+font-core.workspace = true
 gpui-kit.workspace = true
-# font-core / win-fonts join here with the first scanning ticket (ADR-0003).
+wfm.workspace = true
+
+[dev-dependencies]
+font-core = { workspace = true, features = ["test-fixtures"] }
+tempfile.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

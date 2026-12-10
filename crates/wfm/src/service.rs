@@ -1,0 +1,187 @@
+//! Unified application service layer (`ADR-0005`).
+//!
+//! Shared by GPUI views (`crates/app`), the console CLI (`wfm`), and future
+//! stdio MCP / local loopback HTTP hosts.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use font_core::activator::{ActivatorError, FontActivator};
+use font_core::db::{DbError, FaceFilter, FamilyFilter, StateDb};
+use font_core::model::{Config, FaceSlim, FamilySummary, Page, ScanReport, StatusSummary};
+use font_core::paths::{DataRoot, PathError, normalize_path_key};
+use font_core::scanner::{ScanFailure, ScanSourceDir, default_scan_sources, scan_sources};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use win_fonts::WinFontsActivator;
+
+/// Default page size for paginated listings.
+pub const DEFAULT_LIMIT: usize = 50;
+/// Hard ceiling for paginated listings; requests above this fail explicitly.
+pub const MAX_LIMIT: usize = 200;
+
+#[derive(Debug, Error)]
+pub enum ServiceError {
+    #[error("invalid pagination limit {requested}: must be between 1 and {max}")]
+    InvalidLimit { requested: usize, max: usize },
+    #[error("data path error: {0}")]
+    Path(#[from] PathError),
+    #[error("database error: {0}")]
+    Db(#[from] DbError),
+    #[error("scan error: {0}")]
+    Scan(#[from] ScanFailure),
+    #[error("activator error: {0}")]
+    Activator(#[from] ActivatorError),
+    #[error("internal state lock poisoned")]
+    LockPoisoned,
+}
+
+impl ServiceError {
+    /// Stable machine-readable error code for JSON/CLI/MCP consumers.
+    pub fn code(&self) -> &'static str {
+        match self {
+            ServiceError::InvalidLimit { .. } => "invalid_limit",
+            ServiceError::Path(_) => "path_error",
+            ServiceError::Db(_) => "db_error",
+            ServiceError::Scan(_) => "scan_error",
+            ServiceError::Activator(_) => "activator_error",
+            ServiceError::LockPoisoned => "internal_error",
+        }
+    }
+}
+
+/// Validated pagination parameters (`limit` defaults to 50, max 200; never truncated).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PageParams {
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+impl PageParams {
+    pub fn new(limit: Option<usize>, offset: Option<usize>) -> Self {
+        Self { limit, offset }
+    }
+
+    pub fn resolve(self) -> Result<(usize, usize), ServiceError> {
+        let limit = self.limit.unwrap_or(DEFAULT_LIMIT);
+        if limit == 0 || limit > MAX_LIMIT {
+            return Err(ServiceError::InvalidLimit {
+                requested: limit,
+                max: MAX_LIMIT,
+            });
+        }
+        Ok((limit, self.offset.unwrap_or(0)))
+    }
+}
+
+/// Deterministic Named Pipe endpoint name derived from a `DataRoot` (`ADR-0005`).
+pub fn pipe_name_for_root(root: &DataRoot) -> String {
+    let key = normalize_path_key(root.root());
+    let digest = Sha256::digest(key.as_bytes());
+    let mut suffix = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut suffix, "{b:02x}");
+    }
+    format!(r"\\.\pipe\wfm-{suffix}")
+}
+
+/// Single high-level application seam wrapping persistence, scanning, and activation.
+pub struct FontService {
+    data_root: DataRoot,
+    config: Config,
+    custom_sources: Option<Vec<ScanSourceDir>>,
+    db: Mutex<StateDb>,
+    activator: Arc<dyn FontActivator>,
+}
+
+impl FontService {
+    /// Open using default data root resolution (`WFM_DATA_DIR` > `portable.flag` > `%LOCALAPPDATA%`)
+    /// and the default `WinFontsActivator`.
+    pub fn open_default() -> Result<Self, ServiceError> {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let data_root = DataRoot::resolve(exe_dir.as_deref())?;
+        Self::open_with_activator(data_root, None, Arc::new(WinFontsActivator::new()))
+    }
+
+    /// Open against an explicit `DataRoot`, optional custom scan directories, and injected activator.
+    pub fn open_with_activator(
+        data_root: DataRoot,
+        scan_sources: Option<Vec<ScanSourceDir>>,
+        activator: Arc<dyn FontActivator>,
+    ) -> Result<Self, ServiceError> {
+        let config = data_root.ensure_initialized()?;
+        let db = StateDb::open(&data_root.db_path())?;
+        Ok(Self {
+            data_root,
+            config,
+            custom_sources: scan_sources,
+            db: Mutex::new(db),
+            activator,
+        })
+    }
+
+    pub fn data_root(&self) -> &DataRoot {
+        &self.data_root
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// Return current database counts and resolved storage paths.
+    pub fn status(&self) -> Result<StatusSummary, ServiceError> {
+        let db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+        let counts = db.status_counts()?;
+        Ok(StatusSummary {
+            data_root: self.data_root.root().to_path_buf(),
+            portable: self.data_root.is_portable(),
+            db_path: self.data_root.db_path(),
+            total_files: counts.total_files,
+            total_faces: counts.total_faces,
+            total_families: counts.total_families,
+            active_families: counts.active_families,
+            inactive_families: counts.inactive_families,
+            system_families: counts.system_families,
+            favorite_families: counts.favorite_families,
+            trash_count: counts.trash_count,
+        })
+    }
+
+    /// Run an incremental scan across configured sources and persist changes to SQLite.
+    pub fn scan(&self) -> Result<ScanReport, ServiceError> {
+        let sources = match &self.custom_sources {
+            Some(custom) => custom.clone(),
+            None => default_scan_sources(&self.config),
+        };
+        let active_keys = self.activator.active_face_keys()?;
+        let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+        Ok(scan_sources(&mut db, &sources, &active_keys)?)
+    }
+
+    /// Return a paginated, slim listing of **Families**.
+    pub fn list_families(
+        &self,
+        filter: &FamilyFilter,
+        page: PageParams,
+    ) -> Result<Page<FamilySummary>, ServiceError> {
+        let (limit, offset) = page.resolve()?;
+        let db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+        let (items, total) = db.list_families(filter, limit, offset)?;
+        Ok(Page::new(items, total, limit, offset, true))
+    }
+
+    /// Return a paginated, slim listing of **Faces**.
+    pub fn list_faces(
+        &self,
+        filter: &FaceFilter,
+        page: PageParams,
+    ) -> Result<Page<FaceSlim>, ServiceError> {
+        let (limit, offset) = page.resolve()?;
+        let db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+        let (items, total) = db.list_faces(filter, limit, offset)?;
+        Ok(Page::new(items, total, limit, offset, true))
+    }
+}
