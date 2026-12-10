@@ -3,10 +3,13 @@
 //! Shared by GPUI views (`crates/app`), the console CLI (`wfm`), and future
 //! stdio MCP / local loopback HTTP hosts.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use font_core::activator::{ActivatorError, FontActivator};
+use font_core::activator::{
+    ActivationMode, ActivationResult, ActivatorError, DeactivationResult, FontActivator,
+    RepairRegistryReport,
+};
 use font_core::db::{DbError, FaceFilter, FamilyFilter, StateDb};
 use font_core::model::{Config, FaceSlim, FamilySummary, Page, ScanReport, StatusSummary};
 use font_core::paths::{DataRoot, PathError, normalize_path_key};
@@ -30,6 +33,10 @@ pub enum ServiceError {
     Db(#[from] DbError),
     #[error("scan error: {0}")]
     Scan(#[from] ScanFailure),
+    #[error("invalid activation target: {0}")]
+    InvalidTarget(String),
+    #[error("font target not found: {0}")]
+    TargetNotFound(String),
     #[error("activator error: {0}")]
     Activator(#[from] ActivatorError),
     #[error("internal state lock poisoned")]
@@ -41,6 +48,8 @@ impl ServiceError {
     pub fn code(&self) -> &'static str {
         match self {
             ServiceError::InvalidLimit { .. } => "invalid_limit",
+            ServiceError::InvalidTarget(_) => "invalid_target",
+            ServiceError::TargetNotFound(_) => "target_not_found",
             ServiceError::Path(_) => "path_error",
             ServiceError::Db(_) => "db_error",
             ServiceError::Scan(_) => "scan_error",
@@ -183,5 +192,45 @@ impl FontService {
         let db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
         let (items, total) = db.list_faces(filter, limit, offset)?;
         Ok(Page::new(items, total, limit, offset, true))
+    }
+
+    /// Activate one or more target Families or font file paths in place.
+    ///
+    /// Prechecks against DB and activator state so already-active targets return
+    /// `changed: false` with zero Win32 calls. System fonts are always skipped.
+    pub fn activate_fonts(
+        &self,
+        targets: &[String],
+        mode: ActivationMode,
+    ) -> Result<ActivationResult, ServiceError> {
+        crate::activation::activate_fonts(&self.db, self.activator.as_ref(), targets, mode)
+    }
+
+    /// Deactivate one or more target Families or font file paths without deleting files.
+    ///
+    /// Prechecks against DB and activator state so already-inactive targets return
+    /// `changed: false` with zero Win32 calls. System fonts are always skipped.
+    pub fn deactivate_fonts(&self, targets: &[String]) -> Result<DeactivationResult, ServiceError> {
+        crate::activation::deactivate_fonts(&self.db, self.activator.as_ref(), targets)
+    }
+
+    /// Re-load active non-system HKCU fonts into GDI on startup and reconcile SQLite state.
+    pub fn reconcile_startup(&self) -> Result<Vec<PathBuf>, ServiceError> {
+        crate::activation::reconcile_startup(&self.db, self.activator.as_ref())
+    }
+
+    /// Inspect (or when `dry_run == false`, back up and repair) HKCU font registry anomalies.
+    pub fn repair_registry(&self, dry_run: bool) -> Result<RepairRegistryReport, ServiceError> {
+        crate::activation::repair_registry(
+            &self.db,
+            self.activator.as_ref(),
+            &self.data_root.backups_dir(),
+            dry_run,
+        )
+    }
+
+    /// Unload all session-activated fonts and clear session activation records in SQLite.
+    pub fn cleanup_session_activations(&self) -> Result<usize, ServiceError> {
+        crate::activation::cleanup_session_activations(&self.db, self.activator.as_ref())
     }
 }

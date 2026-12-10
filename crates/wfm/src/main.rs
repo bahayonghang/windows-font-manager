@@ -8,6 +8,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use font_core::activator::ActivationMode;
 use font_core::db::{FaceFilter, FamilyFilter, FamilyScope};
 use font_core::paths::DataRoot;
 use serde::Serialize;
@@ -76,6 +77,36 @@ enum Command {
         #[arg(long)]
         family: Option<String>,
     },
+    /// Activate one or more font Families or font file paths in place.
+    Activate {
+        /// Target Family names or font file paths.
+        #[arg(required = true)]
+        targets: Vec<String>,
+        /// Activate for the current session only (no HKCU registry writes).
+        #[arg(long)]
+        session: bool,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Deactivate one or more font Families or font file paths without deleting files.
+    Deactivate {
+        /// Target Family names or font file paths.
+        #[arg(required = true)]
+        targets: Vec<String>,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect (and optionally repair) duplicate, orphan-numbered, or broken HKCU font entries.
+    RepairRegistry {
+        /// Apply the repair plan after writing a timestamped JSON backup (defaults to dry-run).
+        #[arg(long)]
+        apply: bool,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -128,7 +159,10 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
         Command::Status { json }
         | Command::Scan { json }
         | Command::ListFamilies { json, .. }
-        | Command::ListFaces { json, .. } => *json,
+        | Command::ListFaces { json, .. }
+        | Command::Activate { json, .. }
+        | Command::Deactivate { json, .. }
+        | Command::RepairRegistry { json, .. } => *json,
     };
 
     let service = open_service(cli.data_dir).map_err(|e| (want_json, e))?;
@@ -239,6 +273,77 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
                     page.offset,
                     page.has_more
                 );
+            }
+        }
+        Command::Activate {
+            targets,
+            session,
+            json,
+        } => {
+            let mode = if session {
+                ActivationMode::Session
+            } else {
+                ActivationMode::Persistent
+            };
+            let result = service
+                .activate_fonts(&targets, mode)
+                .map_err(|e| (json, e))?;
+            if json {
+                print_json(&result);
+            } else {
+                println!(
+                    "Activate (changed={}): {} activated, {} already active, {} skipped (system), {} errors",
+                    result.changed,
+                    result.activated.len(),
+                    result.already_active.len(),
+                    result.skipped_system.len(),
+                    result.errors.len()
+                );
+            }
+        }
+        Command::Deactivate { targets, json } => {
+            let result = service.deactivate_fonts(&targets).map_err(|e| (json, e))?;
+            if json {
+                print_json(&result);
+            } else {
+                println!(
+                    "Deactivate (changed={}): {} deactivated, {} already inactive, {} skipped (system), {} compacted, {} errors",
+                    result.changed,
+                    result.deactivated.len(),
+                    result.already_inactive.len(),
+                    result.skipped_system.len(),
+                    result.compacted_entries.len(),
+                    result.errors.len()
+                );
+            }
+        }
+        Command::RepairRegistry { apply, json } => {
+            let dry_run = !apply;
+            let report = service.repair_registry(dry_run).map_err(|e| (json, e))?;
+            if json {
+                print_json(&report);
+            } else {
+                println!(
+                    "Repair registry (dry_run={}): {} planned actions, {} applied",
+                    report.dry_run,
+                    report.actions.len(),
+                    report.applied_count
+                );
+                if let Some(ref backup) = report.backup_path {
+                    println!("Backup written to: {}", backup.display());
+                }
+                for action in &report.actions {
+                    match &action.new_value_name {
+                        Some(new_name) => println!(
+                            "  [{:?}] '{}' -> '{}' ({})",
+                            action.kind, action.value_name, new_name, action.reason
+                        ),
+                        None => println!(
+                            "  [{:?}] '{}' ({})",
+                            action.kind, action.value_name, action.reason
+                        ),
+                    }
+                }
             }
         }
     }

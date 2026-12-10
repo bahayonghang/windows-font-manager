@@ -1,5 +1,6 @@
 //! Unified Windows Font Manager service library (`ADR-0005`).
 
+pub mod activation;
 pub mod service;
 
 pub use service::{

@@ -87,7 +87,7 @@ pub struct DbCounts {
 }
 
 pub struct StateDb {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 impl StateDb {
