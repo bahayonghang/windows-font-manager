@@ -8,6 +8,7 @@ pub mod db;
 pub mod model;
 pub mod parser;
 pub mod paths;
+pub mod raster;
 pub mod scanner;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod test_fixtures;

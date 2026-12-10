@@ -1,0 +1,151 @@
+//! Live preview toolbar: Search input, Preview text input, `8–96 px` font size slider
+//! with tabular-numeral (`tnum`) readout, rescan button, and Grid / List / Specimen switcher.
+
+use std::sync::Arc;
+
+use gpui_kit::component::h_flex;
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::slider::{Slider, SliderState};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::shell::AppShell;
+use crate::theme::{self, SPACE_MD, SPACE_SM, SPACE_XL, TypeScale, UiTheme};
+use crate::views::ViewMode;
+
+pub const MIN_PREVIEW_SIZE: f32 = 8.0;
+pub const MAX_PREVIEW_SIZE: f32 = 96.0;
+
+/// Build the top live-preview toolbar inside the content surface.
+pub fn render_toolbar(
+    search: &Entity<InputState>,
+    preview_input: &Entity<InputState>,
+    size_slider: &Entity<SliderState>,
+    preview_size: f32,
+    view_mode: ViewMode,
+    scanning: bool,
+    cx: &mut Context<AppShell>,
+) -> impl IntoElement + use<> {
+    let t = cx.global::<UiTheme>().tokens;
+    let tnum = FontFeatures(Arc::new(vec![("tnum".into(), 1)]));
+
+    h_flex()
+        .px(px(SPACE_XL))
+        .py(px(SPACE_MD))
+        .gap(px(SPACE_MD))
+        .items_center()
+        .child(
+            div()
+                .w(px(200.))
+                .flex_shrink_0()
+                .child(Input::new(search).cleanable(true)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(160.))
+                .child(Input::new(preview_input).cleanable(true)),
+        )
+        .child(
+            h_flex()
+                .gap(px(SPACE_SM))
+                .items_center()
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .w(px(116.))
+                        .child(Slider::new(size_slider).accessibility_label("预览字号")),
+                )
+                .child(
+                    div()
+                        .w(px(44.))
+                        .text_right()
+                        .type_meta()
+                        .font_features(tnum)
+                        .text_color(t.muted.color())
+                        .child(format!("{} px", preview_size.round() as u32)),
+                ),
+        )
+        .child(render_rescan_button(scanning, cx))
+        .child(render_view_switch(view_mode, cx))
+}
+
+fn render_rescan_button(scanning: bool, cx: &mut Context<AppShell>) -> impl IntoElement {
+    let t = cx.global::<UiTheme>().tokens;
+    let hover = t.hover.color();
+    let label = if scanning {
+        "扫描中…"
+    } else {
+        "重新扫描"
+    };
+
+    div()
+        .id("btn-rescan")
+        .h(px(30.))
+        .px(px(SPACE_MD))
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .rounded(px(theme::RADIUS_CONTROL))
+        .bg(t.tile_bg.color())
+        .border_1()
+        .border_color(t.border.color())
+        .type_body()
+        .text_color(if scanning {
+            t.muted.color()
+        } else {
+            t.ink.color()
+        })
+        .when(!scanning, |el| {
+            el.cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.start_background_scan(cx);
+                }))
+        })
+        .child(label)
+}
+
+fn render_view_switch(view_mode: ViewMode, cx: &mut Context<AppShell>) -> impl IntoElement {
+    let t = cx.global::<UiTheme>().tokens;
+    let mut track = h_flex()
+        .p(px(2.))
+        .gap(px(2.))
+        .flex_shrink_0()
+        .rounded(px(theme::RADIUS_CONTROL))
+        .bg(t.tile_bg.color())
+        .border_1()
+        .border_color(t.border.color());
+
+    for mode in ViewMode::ALL {
+        let selected = view_mode == mode;
+        let hover = t.hover.color();
+        track = track.child(
+            div()
+                .id(mode.id())
+                .h(px(26.))
+                .px(px(SPACE_MD))
+                .flex()
+                .items_center()
+                .rounded(px(4.))
+                .type_body()
+                .cursor_pointer()
+                .text_color(if selected {
+                    t.ink.color()
+                } else {
+                    t.muted.color()
+                })
+                .when(selected, |el| {
+                    el.bg(t.card_bg.color())
+                        .border_1()
+                        .border_color(t.border.color())
+                })
+                .when(!selected, |el| el.hover(move |s| s.bg(hover)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.set_view_mode(mode, cx);
+                }))
+                .child(mode.label()),
+        );
+    }
+    track
+}

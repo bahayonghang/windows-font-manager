@@ -4,6 +4,7 @@
 //! zlib decompression, and `encoding_rs` for legacy GBK/Big5/Shift_JIS/EUC-KR
 //! `name` records.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::Read;
@@ -80,16 +81,10 @@ pub fn parse_font_bytes(
         ));
     }
 
-    let decompressed;
-    let sfnt_bytes: &[u8] = if &bytes[0..4] == WOFF1_MAGIC {
-        decompressed = decompress_woff1(bytes)?;
-        &decompressed
-    } else {
-        bytes
-    };
+    let sfnt_bytes = unwrap_sfnt_bytes(bytes)?;
 
     let _format = detect_format(bytes, format_hint)?;
-    let file_ref = FileRef::new(sfnt_bytes).map_err(|e| ParseError::InvalidFont(e.to_string()))?;
+    let file_ref = FileRef::new(&sfnt_bytes).map_err(|e| ParseError::InvalidFont(e.to_string()))?;
 
     let mut out = Vec::new();
     match file_ref {
@@ -132,8 +127,22 @@ fn detect_format(bytes: &[u8], hint: Option<FontFormat>) -> Result<FontFormat, P
     }
 }
 
+/// Unwrap a font container into raw SFNT/TTC bytes, decompressing WOFF 1.0 when needed.
+pub(crate) fn unwrap_sfnt_bytes(bytes: &[u8]) -> Result<Cow<'_, [u8]>, ParseError> {
+    if bytes.len() < 12 {
+        return Err(ParseError::InvalidFont(
+            "file too small (< 12 bytes)".into(),
+        ));
+    }
+    if &bytes[0..4] == WOFF1_MAGIC {
+        Ok(Cow::Owned(decompress_woff1(bytes)?))
+    } else {
+        Ok(Cow::Borrowed(bytes))
+    }
+}
+
 /// Reconstruct valid SFNT bytes in memory from a WOFF 1.0 stream.
-fn decompress_woff1(data: &[u8]) -> Result<Vec<u8>, ParseError> {
+pub(crate) fn decompress_woff1(data: &[u8]) -> Result<Vec<u8>, ParseError> {
     if data.len() < 44 {
         return Err(ParseError::InvalidWoff1("header truncated".into()));
     }

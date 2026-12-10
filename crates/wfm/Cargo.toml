@@ -16,6 +16,7 @@ name = "wfm"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.22"
 chrono.workspace = true
 clap.workspace = true
 font-core.workspace = true

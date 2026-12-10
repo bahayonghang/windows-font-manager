@@ -29,6 +29,8 @@ pub struct TestFontSpec {
     pub is_variable: bool,
     pub codepoints: Vec<u16>,
     pub gsub_features: Vec<[u8; 4]>,
+    /// Visual outline variant so synthetic faces (e.g. TTC index 0 vs 1) rasterize distinctly.
+    pub glyph_variant: u8,
 }
 
 impl TestFontSpec {
@@ -56,6 +58,7 @@ impl TestFontSpec {
                 .chain(b'a' as u16..=b'z' as u16)
                 .collect(),
             gsub_features: vec![*b"liga"],
+            glyph_variant: 0,
         }
     }
 
@@ -93,6 +96,11 @@ impl TestFontSpec {
 
     pub fn with_gbk_mac_mislabelled_family(mut self, gbk_bytes: Vec<u8>) -> Self {
         self.gbk_mac_mislabelled_family = Some(gbk_bytes);
+        self
+    }
+
+    pub fn with_glyph_variant(mut self, variant: u8) -> Self {
+        self.glyph_variant = variant;
         self
     }
 }
@@ -219,14 +227,19 @@ fn build_tables(spec: &TestFontSpec) -> Vec<([u8; 4], Vec<u8>)> {
     codepoints.sort_unstable();
     codepoints.dedup();
     let num_glyphs = (codepoints.len() + 1).max(2) as u16;
+    let (hmtx, loca, glyf) = build_hmtx_loca_glyf(spec, &codepoints, num_glyphs);
 
     let mut tables: Vec<([u8; 4], Vec<u8>)> = vec![
         (*b"OS/2", build_os2(spec.weight_class, spec.is_italic)),
         (*b"cmap", build_cmap_format4(&codepoints)),
+        (*b"glyf", glyf),
         (*b"head", build_head(spec.is_italic)),
-        (*b"hhea", build_hhea()),
+        (*b"hhea", build_hhea(num_glyphs)),
+        (*b"hmtx", hmtx),
+        (*b"loca", loca),
         (*b"maxp", build_maxp(num_glyphs)),
         (*b"name", build_name(spec)),
+        (*b"post", build_post()),
     ];
 
     if spec.is_variable {
@@ -297,19 +310,26 @@ fn build_head(is_italic: bool) -> Vec<u8> {
     write_u32_at(&mut buf, 4, 0x0001_0000); // fontRevision
     write_u32_at(&mut buf, 12, 0x5F0F_3CF5); // magicNumber
     write_u16_at(&mut buf, 18, 1000); // unitsPerEm
+    write_u16_at(&mut buf, 36, 0); // xMin
+    write_u16_at(&mut buf, 38, (-200i16) as u16); // yMin
+    write_u16_at(&mut buf, 40, 1000); // xMax
+    write_u16_at(&mut buf, 42, 800); // yMax
     let mac_style: u16 = if is_italic { 0x0002 } else { 0 };
     write_u16_at(&mut buf, 44, mac_style);
     write_u16_at(&mut buf, 46, 8); // lowestRecPPEM
     write_u16_at(&mut buf, 48, 2); // fontDirectionHint
+    write_u16_at(&mut buf, 50, 1); // indexToLocFormat = 1 (32-bit offsets)
     buf
 }
 
-fn build_hhea() -> Vec<u8> {
+fn build_hhea(num_glyphs: u16) -> Vec<u8> {
     let mut buf = vec![0u8; 36];
     write_u32_at(&mut buf, 0, 0x0001_0000);
     write_u16_at(&mut buf, 4, 800); // ascender
     write_u16_at(&mut buf, 6, (-200i16) as u16); // descender
-    write_u16_at(&mut buf, 34, 2); // numberOfHMetrics
+    write_u16_at(&mut buf, 8, 200); // lineGap
+    write_u16_at(&mut buf, 10, 1000); // advanceWidthMax
+    write_u16_at(&mut buf, 34, num_glyphs); // numberOfHMetrics
     buf
 }
 
@@ -317,6 +337,8 @@ fn build_maxp(num_glyphs: u16) -> Vec<u8> {
     let mut buf = vec![0u8; 32];
     write_u32_at(&mut buf, 0, 0x0001_0000);
     write_u16_at(&mut buf, 4, num_glyphs);
+    write_u16_at(&mut buf, 6, 16); // maxPoints
+    write_u16_at(&mut buf, 8, 4); // maxContours
     buf
 }
 
@@ -327,7 +349,185 @@ fn build_os2(weight_class: u16, is_italic: bool) -> Vec<u8> {
     write_u16_at(&mut buf, 6, 5); // usWidthClass = Medium
     let fs_selection: u16 = if is_italic { 0x0001 } else { 0x0040 };
     write_u16_at(&mut buf, 62, fs_selection);
+    write_u16_at(&mut buf, 68, 800); // sTypoAscender
+    write_u16_at(&mut buf, 70, (-200i16) as u16); // sTypoDescender
+    write_u16_at(&mut buf, 72, 200); // sTypoLineGap
+    write_u16_at(&mut buf, 74, 800); // usWinAscent
+    write_u16_at(&mut buf, 76, 200); // usWinDescent
     buf
+}
+
+fn build_post() -> Vec<u8> {
+    let mut buf = vec![0u8; 32];
+    write_u32_at(&mut buf, 0, 0x0003_0000); // format 3.0 (no glyph names)
+    write_u16_at(&mut buf, 8, (-100i16) as u16); // underlinePosition
+    write_u16_at(&mut buf, 10, 50); // underlineThickness
+    buf
+}
+
+fn build_hmtx_loca_glyf(
+    spec: &TestFontSpec,
+    codepoints: &[u16],
+    num_glyphs: u16,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let mut hmtx = Vec::with_capacity(num_glyphs as usize * 4);
+    let mut loca = Vec::with_capacity((num_glyphs as usize + 1) * 4);
+    let mut glyf = Vec::new();
+
+    // Glyph 0: .notdef hollow box (outer CW + inner CCW contour).
+    push_u32(&mut loca, glyf.len() as u32);
+    let notdef = build_simple_glyph(&[
+        vec![(60, 0), (60, 700), (460, 700), (460, 0)],
+        vec![(140, 80), (380, 80), (380, 620), (140, 620)],
+    ]);
+    glyf.extend_from_slice(&notdef);
+    while glyf.len() % 4 != 0 {
+        glyf.push(0);
+    }
+    push_u16(&mut hmtx, 540);
+    push_u16(&mut hmtx, 60);
+
+    // Subtle geometric differences per weight/italic/variant so TTC sub-faces
+    // always produce measurably distinct raster bitmaps.
+    let weight_extra = ((spec.weight_class.saturating_sub(400)) / 3).min(220) as i16;
+    let slant = if spec.is_italic { 140i16 } else { 0i16 };
+    let variant = spec.glyph_variant % 4;
+
+    for gid in 1..num_glyphs {
+        push_u32(&mut loca, glyf.len() as u32);
+        let cp = codepoints.get(gid as usize - 1).copied().unwrap_or(0);
+
+        if cp == 0x0020 {
+            // Space has no outline.
+            push_u16(&mut hmtx, 340);
+            push_u16(&mut hmtx, 0);
+            continue;
+        }
+
+        let is_wide = cp >= 0x3000;
+        let base_w: i16 = if is_wide { 700 } else { 320 };
+        let glyph_w = (base_w + weight_extra).min(860);
+        let advance = (glyph_w + 140) as u16;
+        let lsb: i16 = 60;
+
+        let contours = match variant {
+            0 => {
+                // Solid vertical/rectangular glyph scaled by weight + optional italic slant.
+                let y_top: i16 = if is_wide {
+                    740
+                } else {
+                    680 - ((gid % 3) as i16) * 40
+                };
+                vec![vec![
+                    (lsb, 0),
+                    (lsb + slant, y_top),
+                    (lsb + glyph_w + slant, y_top),
+                    (lsb + glyph_w, 0),
+                ]]
+            }
+            1 => {
+                // Distinct thick horizontal crossbar + upper bar (e.g. second TTC face).
+                vec![
+                    vec![
+                        (lsb, 420),
+                        (lsb + slant, 720),
+                        (lsb + glyph_w + slant, 720),
+                        (lsb + glyph_w, 420),
+                    ],
+                    vec![
+                        (lsb + 40, 0),
+                        (lsb + 40, 260),
+                        (lsb + glyph_w - 40, 260),
+                        (lsb + glyph_w - 40, 0),
+                    ],
+                ]
+            }
+            2 => {
+                // Diamond/chevron silhouette.
+                let mid_x = lsb + glyph_w / 2;
+                vec![vec![
+                    (mid_x + slant, 740),
+                    (lsb + glyph_w, 360),
+                    (mid_x, 0),
+                    (lsb, 360),
+                ]]
+            }
+            _ => {
+                // Hollow tall frame.
+                vec![
+                    vec![
+                        (lsb, 0),
+                        (lsb, 720),
+                        (lsb + glyph_w, 720),
+                        (lsb + glyph_w, 0),
+                    ],
+                    vec![
+                        (lsb + 70, 90),
+                        (lsb + glyph_w - 70, 90),
+                        (lsb + glyph_w - 70, 630),
+                        (lsb + 70, 630),
+                    ],
+                ]
+            }
+        };
+
+        let glyph_bytes = build_simple_glyph(&contours);
+        glyf.extend_from_slice(&glyph_bytes);
+        while glyf.len() % 4 != 0 {
+            glyf.push(0);
+        }
+        push_u16(&mut hmtx, advance);
+        push_u16(&mut hmtx, lsb as u16);
+    }
+
+    // Final sentinel offset in `loca`.
+    push_u32(&mut loca, glyf.len() as u32);
+    (hmtx, loca, glyf)
+}
+
+fn build_simple_glyph(contours: &[Vec<(i16, i16)>]) -> Vec<u8> {
+    let mut all_pts: Vec<(i16, i16)> = Vec::new();
+    let mut end_pts: Vec<u16> = Vec::new();
+    for contour in contours {
+        if contour.is_empty() {
+            continue;
+        }
+        all_pts.extend_from_slice(contour);
+        end_pts.push((all_pts.len() - 1) as u16);
+    }
+    if all_pts.is_empty() {
+        return Vec::new();
+    }
+
+    let x_min = all_pts.iter().map(|p| p.0).min().unwrap_or(0);
+    let y_min = all_pts.iter().map(|p| p.1).min().unwrap_or(0);
+    let x_max = all_pts.iter().map(|p| p.0).max().unwrap_or(0);
+    let y_max = all_pts.iter().map(|p| p.1).max().unwrap_or(0);
+
+    let mut out = Vec::new();
+    push_u16(&mut out, end_pts.len() as u16); // numberOfContours
+    push_u16(&mut out, x_min as u16);
+    push_u16(&mut out, y_min as u16);
+    push_u16(&mut out, x_max as u16);
+    push_u16(&mut out, y_max as u16);
+    for end in end_pts {
+        push_u16(&mut out, end);
+    }
+    push_u16(&mut out, 0); // instructionLength
+
+    // Every point is on-curve (0x01) with explicit 16-bit signed dx and dy.
+    out.extend(std::iter::repeat_n(0x01, all_pts.len()));
+    let mut prev_x = 0i16;
+    for &(x, _) in &all_pts {
+        push_u16(&mut out, x.wrapping_sub(prev_x) as u16);
+        prev_x = x;
+    }
+    let mut prev_y = 0i16;
+    for &(_, y) in &all_pts {
+        push_u16(&mut out, y.wrapping_sub(prev_y) as u16);
+        prev_y = y;
+    }
+    out
 }
 
 fn build_fvar() -> Vec<u8> {

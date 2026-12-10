@@ -11,9 +11,11 @@
 
 mod material;
 mod overlays;
+mod preview_cache;
 mod root;
 mod shell;
 mod theme;
+mod views;
 
 use font_core::model::AppearanceConfig;
 use font_core::paths::DataRoot;

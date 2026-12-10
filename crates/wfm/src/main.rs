@@ -12,7 +12,7 @@ use font_core::activator::ActivationMode;
 use font_core::db::{FaceFilter, FamilyFilter, FamilyScope};
 use font_core::paths::DataRoot;
 use serde::Serialize;
-use wfm::{FontService, PageParams, ServiceError};
+use wfm::{FontService, PageParams, RenderSpecimenRequest, ServiceError};
 use win_fonts::WinFontsActivator;
 
 #[derive(Debug, Parser)]
@@ -107,6 +107,36 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Render a PNG Specimen image for a Face (by family name or exact font file path).
+    RenderSpecimen {
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+        /// Target indexed Family name.
+        #[arg(long)]
+        family: Option<String>,
+        /// Direct path to a Font file (`.ttf`, `.otf`, `.ttc`, `.otc`, `.woff`).
+        #[arg(long)]
+        face_path: Option<PathBuf>,
+        /// Sub-face index inside a collection (default 0).
+        #[arg(long)]
+        face_index: Option<u32>,
+        /// Preview text to render (defaults to a script-appropriate pangram).
+        #[arg(long)]
+        text: Option<String>,
+        /// Font size in pixels (`8..=256`, default `36`).
+        #[arg(long, alias = "size-px", default_value_t = 36.0)]
+        size: f32,
+        /// Surface palette (`light`, `dark`, or `oled`).
+        #[arg(long, default_value = "light")]
+        theme: String,
+        /// Output PNG path (defaults to `<data_root>/previews/<hash>.png`).
+        #[arg(long, alias = "output-path")]
+        output: Option<PathBuf>,
+        /// Include base64-encoded PNG bytes in the JSON result.
+        #[arg(long)]
+        include_base64: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -162,7 +192,8 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
         | Command::ListFaces { json, .. }
         | Command::Activate { json, .. }
         | Command::Deactivate { json, .. }
-        | Command::RepairRegistry { json, .. } => *json,
+        | Command::RepairRegistry { json, .. }
+        | Command::RenderSpecimen { json, .. } => *json,
     };
 
     let service = open_service(cli.data_dir).map_err(|e| (want_json, e))?;
@@ -343,6 +374,44 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
                             action.kind, action.value_name, action.reason
                         ),
                     }
+                }
+            }
+        }
+        Command::RenderSpecimen {
+            json,
+            family,
+            face_path,
+            face_index,
+            text,
+            size,
+            theme,
+            output,
+            include_base64,
+        } => {
+            let req = RenderSpecimenRequest {
+                family,
+                face_path,
+                face_index,
+                text,
+                size_px: size,
+                theme,
+                output_path: output,
+                include_base64,
+            };
+            let res = service.render_specimen(&req).map_err(|e| (json, e))?;
+            if json {
+                print_json(&res);
+            } else {
+                println!(
+                    "Rendered specimen: {} ({}x{}) [{} / {}]",
+                    res.path.display(),
+                    res.width,
+                    res.height,
+                    res.family,
+                    res.style
+                );
+                if !res.missing_chars.is_empty() {
+                    println!("{}", res.coverage_note);
                 }
             }
         }

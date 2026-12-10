@@ -1,24 +1,30 @@
-//! Main window shell: title bar, sidebar, toolbar and real scanned font list.
+//! Main window shell: title bar, sidebar, live-preview toolbar, and virtualized font views.
 //!
-//! Connects directly to [`wfm::FontService`] (`ADR-0005`): reads cached SQLite
-//! state immediately on startup, runs one incremental scan on a background
-//! executor thread, and refreshes the UI once when complete (zero idle timers).
-//! Layout follows `DESIGN.md` (232 px sidebar, 3 px joined selection pill,
-//! neutral washes over Mica, no card shadows).
+//! Connects directly to [`wfm::FontService`] (`ADR-0005`) and [`PreviewCache`] (`ADR-0006`):
+//! reads cached SQLite state immediately on startup, runs one incremental scan on a
+//! background executor thread, rasterizes visible previews off the UI thread into a
+//! bounded 64 MiB LRU cache, and refreshes the UI only when background work completes
+//! (zero idle timers).
 
-use std::ops::Range;
 use std::sync::Arc;
 
 use font_core::db::{FamilyFilter, FamilyScope};
-use font_core::model::{FamilySummary, StatusSummary};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use font_core::model::{AppearanceConfig, FamilySummary, StatusSummary};
+use font_core::raster::{DEFAULT_CJK_PREVIEW_TEXT, DEFAULT_LATIN_PREVIEW_TEXT};
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use wfm::{FontService, MAX_LIMIT, PageParams, ServiceError};
 
 use crate::material;
+use crate::preview_cache::{
+    DEFAULT_CACHE_BYTES, PreviewCache, PreviewRequest, ink_channels_from_tint,
+};
 use crate::theme::{self, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, TypeScale, UiTheme};
+use crate::views::toolbar::{MAX_PREVIEW_SIZE, MIN_PREVIEW_SIZE, render_toolbar};
+use crate::views::{ViewMode, font_grid, font_list, render_preview_slot};
 
 /// Sidebar destinations. Mirrors the browse scopes in `GLOSSARY.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,34 +91,6 @@ impl Nav {
     }
 }
 
-/// How the font list is laid out.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ViewMode {
-    Grid,
-    List,
-    Specimen,
-}
-
-impl ViewMode {
-    const ALL: [ViewMode; 3] = [ViewMode::Grid, ViewMode::List, ViewMode::Specimen];
-
-    fn label(self) -> &'static str {
-        match self {
-            ViewMode::Grid => "卡片",
-            ViewMode::List => "列表",
-            ViewMode::Specimen => "样张",
-        }
-    }
-
-    fn id(self) -> &'static str {
-        match self {
-            ViewMode::Grid => "view-grid",
-            ViewMode::List => "view-list",
-            ViewMode::Specimen => "view-specimen",
-        }
-    }
-}
-
 /// Snapshot loaded from `FontService` for one UI view state.
 struct LoadedSnapshot {
     status: StatusSummary,
@@ -161,14 +139,22 @@ pub struct AppShell {
     view_mode: ViewMode,
     search: Entity<InputState>,
     search_query: String,
+    preview_input: Entity<InputState>,
+    preview_text: String,
+    size_slider: Entity<SliderState>,
+    preview_size: f32,
     service: Option<Arc<FontService>>,
     status: StatusSummary,
     families: Vec<FamilySummary>,
+    selected_family: Option<String>,
+    preview_cache: PreviewCache,
     scanning: bool,
     last_error: Option<String>,
     _appearance: Subscription,
     _activation: Subscription,
     _search_sub: Subscription,
+    _preview_sub: Subscription,
+    _slider_sub: Subscription,
 }
 
 impl AppShell {
@@ -177,7 +163,49 @@ impl AppShell {
         let initial_dark = cx.global::<UiTheme>().tokens.mode.is_dark();
         material::sync_dwm_dark_mode(window, initial_dark);
 
+        let (service, status, families, last_error, initial_appearance) =
+            match FontService::open_default() {
+                Ok(svc) => {
+                    let appearance_cfg = svc.config().appearance.clone();
+                    let svc = Arc::new(svc);
+                    match load_snapshot(&svc, Nav::Library, "") {
+                        Ok(snap) => (Some(svc), snap.status, snap.families, None, appearance_cfg),
+                        Err(err) => (
+                            Some(svc),
+                            StatusSummary::default(),
+                            Vec::new(),
+                            Some(err.to_string()),
+                            appearance_cfg,
+                        ),
+                    }
+                }
+                Err(err) => (
+                    None,
+                    StatusSummary::default(),
+                    Vec::new(),
+                    Some(err.to_string()),
+                    AppearanceConfig::default(),
+                ),
+            };
+
+        let initial_preview_text = initial_appearance.preview_text;
+        let initial_preview_size =
+            (initial_appearance.preview_size as f32).clamp(MIN_PREVIEW_SIZE, MAX_PREVIEW_SIZE);
+
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索字体名称"));
+        let preview_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("输入预览文本…")
+                .default_value(initial_preview_text.clone())
+        });
+        let size_slider = cx.new(|_| {
+            SliderState::new()
+                .min(MIN_PREVIEW_SIZE)
+                .max(MAX_PREVIEW_SIZE)
+                .step(1.0)
+                .default_value(initial_preview_size)
+        });
+
         // Moment 2: follow system light/dark switches and re-sync DWM dark mode.
         let appearance = window.observe_window_appearance(|window, cx| {
             let ui = cx.global::<UiTheme>();
@@ -195,47 +223,139 @@ impl AppShell {
             if matches!(event, InputEvent::Change) {
                 this.search_query = input.read(cx).value().to_string();
                 this.reload_cached();
+                this.preview_cache.bump_generation();
                 cx.notify();
             }
         });
 
-        let (service, status, families, last_error) = match FontService::open_default() {
-            Ok(svc) => {
-                let svc = Arc::new(svc);
-                match load_snapshot(&svc, Nav::Library, "") {
-                    Ok(snap) => (Some(svc), snap.status, snap.families, None),
-                    Err(err) => (
-                        Some(svc),
-                        StatusSummary::default(),
-                        Vec::new(),
-                        Some(err.to_string()),
-                    ),
+        let preview_sub = cx.subscribe(&preview_input, |this, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.preview_text = input.read(cx).value().to_string();
+                this.preview_cache.bump_generation();
+                cx.notify();
+            }
+        });
+
+        let slider_sub = cx.subscribe(&size_slider, |this, _, event: &SliderEvent, cx| {
+            let next_val = match event {
+                SliderEvent::Change(val) | SliderEvent::Release(val) => {
+                    val.end().round().clamp(MIN_PREVIEW_SIZE, MAX_PREVIEW_SIZE)
+                }
+            };
+            if (this.preview_size - next_val).abs() >= 0.5 {
+                this.preview_size = next_val;
+                this.preview_cache.bump_generation();
+                cx.notify();
+            }
+        });
+
+        let (preview_cache, completed_queue) = PreviewCache::new(DEFAULT_CACHE_BYTES);
+
+        // Single event-driven completion bridge: parks on Condvar when idle (zero polling timers).
+        cx.spawn(async move |this, cx| {
+            loop {
+                let batch = cx
+                    .background_executor()
+                    .spawn({
+                        let q = completed_queue.clone();
+                        async move { q.wait_drain_blocking() }
+                    })
+                    .await;
+                let Some(batch) = batch else {
+                    break;
+                };
+                let updated = this.update(cx, |shell, cx| {
+                    shell.preview_cache.ingest_completed(batch);
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
                 }
             }
-            Err(err) => (
-                None,
-                StatusSummary::default(),
-                Vec::new(),
-                Some(err.to_string()),
-            ),
-        };
+        })
+        .detach();
+
+        let selected_family = families.first().map(|f| f.family.clone());
 
         let mut shell = Self {
             nav: Nav::Library,
-            view_mode: ViewMode::List,
+            view_mode: ViewMode::Grid,
             search,
             search_query: String::new(),
+            preview_input,
+            preview_text: initial_preview_text,
+            size_slider,
+            preview_size: initial_preview_size,
             service,
             status,
             families,
+            selected_family,
+            preview_cache,
             scanning: false,
             last_error,
             _appearance: appearance,
             _activation: activation,
             _search_sub: search_sub,
+            _preview_sub: preview_sub,
+            _slider_sub: slider_sub,
         };
         shell.start_background_scan(cx);
         shell
+    }
+
+    pub fn families(&self) -> &[FamilySummary] {
+        &self.families
+    }
+
+    pub fn preview_size(&self) -> f32 {
+        self.preview_size
+    }
+
+    pub fn preview_cache_mut(&mut self) -> &mut PreviewCache {
+        &mut self.preview_cache
+    }
+
+    pub fn is_family_selected(&self, family: &str) -> bool {
+        self.selected_family.as_deref() == Some(family)
+    }
+
+    pub fn select_family(&mut self, family: String, cx: &mut Context<Self>) {
+        self.selected_family = Some(family);
+        cx.notify();
+    }
+
+    pub fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        if self.view_mode != mode {
+            self.view_mode = mode;
+            self.preview_cache.bump_generation();
+            cx.notify();
+        }
+    }
+
+    /// Resolve effective Preview text: user input if non-empty, otherwise script-aware default.
+    pub fn effective_preview_text(&self, family: &FamilySummary) -> String {
+        let trimmed = self.preview_text.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+        if family.localized_family.is_some() {
+            DEFAULT_CJK_PREVIEW_TEXT.to_owned()
+        } else {
+            DEFAULT_LATIN_PREVIEW_TEXT.to_owned()
+        }
+    }
+
+    fn apply_zoom_delta(&mut self, delta_px: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let next = (self.preview_size + delta_px)
+            .round()
+            .clamp(MIN_PREVIEW_SIZE, MAX_PREVIEW_SIZE);
+        if (next - self.preview_size).abs() >= 0.5 {
+            self.preview_size = next;
+            self.size_slider
+                .update(cx, |slider, cx| slider.set_value(next, window, cx));
+            self.preview_cache.bump_generation();
+            cx.notify();
+        }
     }
 
     fn reload_cached(&mut self) {
@@ -246,6 +366,13 @@ impl AppShell {
             Ok(snap) => {
                 self.status = snap.status;
                 self.families = snap.families;
+                if self
+                    .selected_family
+                    .as_deref()
+                    .is_none_or(|sel| !self.families.iter().any(|f| f.family == sel))
+                {
+                    self.selected_family = self.families.first().map(|f| f.family.clone());
+                }
                 self.last_error = None;
             }
             Err(err) => {
@@ -254,7 +381,7 @@ impl AppShell {
         }
     }
 
-    fn start_background_scan(&mut self, cx: &mut Context<Self>) {
+    pub fn start_background_scan(&mut self, cx: &mut Context<Self>) {
         if self.scanning {
             return;
         }
@@ -275,6 +402,7 @@ impl AppShell {
                 match scan_res {
                     Ok(_) => {
                         shell.reload_cached();
+                        shell.preview_cache.bump_generation();
                     }
                     Err(err) => {
                         shell.last_error = Some(err.to_string());
@@ -320,6 +448,7 @@ impl AppShell {
                 if this.nav != nav {
                     this.nav = nav;
                     this.reload_cached();
+                    this.preview_cache.bump_generation();
                     cx.notify();
                 }
             }))
@@ -396,83 +525,6 @@ impl AppShell {
             )
     }
 
-    fn view_switch(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = cx.global::<UiTheme>().tokens;
-        let mut track = h_flex()
-            .p(px(2.))
-            .gap(px(2.))
-            .rounded(px(theme::RADIUS_CONTROL))
-            .bg(t.tile_bg.color())
-            .border_1()
-            .border_color(t.border.color());
-        for mode in ViewMode::ALL {
-            let selected = self.view_mode == mode;
-            let hover = t.hover.color();
-            track = track.child(
-                div()
-                    .id(mode.id())
-                    .h(px(26.))
-                    .px(px(SPACE_MD))
-                    .flex()
-                    .items_center()
-                    .rounded(px(4.))
-                    .type_body()
-                    .cursor_pointer()
-                    .text_color(if selected {
-                        t.ink.color()
-                    } else {
-                        t.muted.color()
-                    })
-                    .when(selected, |el| {
-                        el.bg(t.card_bg.color())
-                            .border_1()
-                            .border_color(t.border.color())
-                    })
-                    .when(!selected, |el| el.hover(move |s| s.bg(hover)))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.view_mode = mode;
-                        cx.notify();
-                    }))
-                    .child(mode.label()),
-            );
-        }
-        track
-    }
-
-    fn rescan_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = cx.global::<UiTheme>().tokens;
-        let hover = t.hover.color();
-        let label = if self.scanning {
-            "扫描中…"
-        } else {
-            "重新扫描"
-        };
-        div()
-            .id("btn-rescan")
-            .h(px(30.))
-            .px(px(SPACE_MD))
-            .flex()
-            .items_center()
-            .rounded(px(theme::RADIUS_CONTROL))
-            .bg(t.tile_bg.color())
-            .border_1()
-            .border_color(t.border.color())
-            .type_body()
-            .text_color(if self.scanning {
-                t.muted.color()
-            } else {
-                t.ink.color()
-            })
-            .when(!self.scanning, |el| {
-                el.cursor_pointer()
-                    .hover(move |s| s.bg(hover))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.start_background_scan(cx);
-                    }))
-            })
-            .child(label)
-    }
-
     fn empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.global::<UiTheme>().tokens;
         let (title, body) = if self.nav == Nav::Trash {
@@ -506,138 +558,147 @@ impl AppShell {
             )
     }
 
-    fn render_family_row(&self, family: &FamilySummary, idx: usize, cx: &App) -> Div {
-        let t = cx.global::<UiTheme>().tokens;
-        let hover = t.hover.color();
-        let (status_label, status_accent) = if family.is_system() {
-            ("系统", false)
-        } else if family.is_active() {
-            ("已激活", true)
-        } else {
-            ("已停用", false)
+    fn render_specimen_view(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(family) = self
+            .selected_family
+            .as_deref()
+            .and_then(|sel| self.families.iter().find(|f| f.family == sel))
+            .or_else(|| self.families.first())
+            .cloned()
+        else {
+            return self.empty_state(cx).into_any_element();
         };
 
-        let mut badges = h_flex().gap(px(SPACE_XS)).items_center().flex_shrink_0();
-        for fmt in &family.formats {
-            badges = badges.child(
-                div()
-                    .px(px(SPACE_SM))
-                    .py(px(2.))
-                    .rounded(px(theme::RADIUS_CONTROL))
-                    .bg(t.tile_bg.color())
+        let t = cx.global::<UiTheme>().tokens;
+        let dpi = window.scale_factor();
+        let ink_channels = ink_channels_from_tint(t.ink);
+        let text = self.effective_preview_text(&family);
+        let tnum = FontFeatures(Arc::new(vec![("tnum".into(), 1)]));
+
+        let sizes = [14.0f32, 20.0, self.preview_size, 44.0, 64.0];
+        let mut waterfall = v_flex()
+            .id("specimen-waterfall")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(SPACE_XL))
+            .py(px(SPACE_LG))
+            .gap(px(SPACE_LG))
+            .child(
+                h_flex()
+                    .items_baseline()
+                    .gap(px(SPACE_MD))
+                    .child(
+                        div()
+                            .type_display()
+                            .text_color(t.ink.color())
+                            .child(family.family.clone()),
+                    )
+                    .when_some(family.localized_family.clone(), |el, loc| {
+                        el.child(div().type_title().text_color(t.muted.color()).child(loc))
+                    }),
+            );
+
+        for size_px in sizes {
+            let clamped = size_px.clamp(MIN_PREVIEW_SIZE, MAX_PREVIEW_SIZE);
+            let slot_height = (clamped * 1.45 + 10.0).clamp(32.0, 148.0);
+            let lookup = self.preview_cache.request_or_get(PreviewRequest {
+                face_id: family.sample_face_id.clone(),
+                text: text.clone(),
+                size_px: clamped,
+                dpi_scale: dpi,
+                ink_channels,
+                max_width_px: 880,
+                max_lines: 2,
+            });
+
+            waterfall = waterfall.child(
+                h_flex()
+                    .gap(px(SPACE_LG))
+                    .items_center()
+                    .px(px(SPACE_LG))
+                    .py(px(SPACE_SM))
+                    .rounded(px(theme::RADIUS_CARD))
+                    .bg(t.card_bg.color())
                     .border_1()
                     .border_color(t.border.color())
-                    .type_meta()
-                    .text_color(t.muted.color())
-                    .child(fmt.label()),
-            );
-        }
-        if family.has_variable {
-            badges = badges.child(
-                div()
-                    .px(px(SPACE_SM))
-                    .py(px(2.))
-                    .rounded(px(theme::RADIUS_CONTROL))
-                    .bg(t.selection.color())
-                    .type_meta()
-                    .text_color(t.accent_text.color())
-                    .child("可变"),
-            );
-        }
-
-        badges = badges
-            .child(
-                div()
-                    .px(px(SPACE_SM))
-                    .type_meta()
-                    .text_color(t.muted.color())
-                    .child(format!("{} 字重", family.face_count)),
-            )
-            .child(
-                div()
-                    .px(px(SPACE_SM))
-                    .py(px(2.))
-                    .rounded(px(theme::RADIUS_CONTROL))
-                    .bg(if status_accent {
-                        t.selection.color()
-                    } else {
-                        t.tile_bg.color()
-                    })
-                    .border_1()
-                    .border_color(t.border.color())
-                    .type_meta()
-                    .text_color(if status_accent {
-                        t.accent_text.color()
-                    } else {
-                        t.muted.color()
-                    })
-                    .child(status_label),
-            );
-
-        let mut title_row = h_flex().gap(px(SPACE_SM)).items_baseline().min_w_0().child(
-            div()
-                .type_title()
-                .text_color(t.ink.color())
-                .child(family.family.clone()),
-        );
-        if let Some(ref localized) = family.localized_family {
-            title_row = title_row.child(
-                div()
-                    .type_body()
-                    .text_color(t.muted.color())
-                    .child(localized.clone()),
+                    .child(
+                        div()
+                            .w(px(46.))
+                            .flex_shrink_0()
+                            .type_meta()
+                            .font_features(tnum.clone())
+                            .text_color(t.muted.color())
+                            .child(format!("{} px", clamped.round() as u32)),
+                    )
+                    .child(div().flex_1().min_w_0().child(render_preview_slot(
+                        lookup,
+                        slot_height,
+                        cx,
+                    ))),
             );
         }
 
-        div().px(px(SPACE_XL)).py(px(SPACE_XS)).child(
-            h_flex()
-                .id(("family-row", idx))
-                .h(px(52.))
-                .px(px(SPACE_LG))
-                .gap(px(SPACE_MD))
-                .items_center()
-                .justify_between()
-                .rounded(px(theme::RADIUS_CARD))
-                .bg(t.card_bg.color())
-                .border_1()
-                .border_color(t.border.color())
-                .hover(move |s| s.bg(hover))
-                .child(title_row)
-                .child(badges),
-        )
+        waterfall.into_any_element()
     }
 
-    fn content_area(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn content_area(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         if self.families.is_empty() {
             return self.empty_state(cx).into_any_element();
         }
         let count = self.families.len();
-        uniform_list(
-            "family-list",
-            count,
-            cx.processor(|this, range: Range<usize>, _window, cx| {
-                range
-                    .filter_map(|ix| {
-                        this.families
-                            .get(ix)
-                            .map(|f| this.render_family_row(f, ix, cx))
-                    })
-                    .collect()
-            }),
-        )
-        .flex_1()
-        .py(px(SPACE_SM))
-        .into_any_element()
+        let inner = match self.view_mode {
+            ViewMode::Grid => font_grid::render_font_grid(count, cx),
+            ViewMode::List => font_list::render_font_list(count, cx),
+            ViewMode::Specimen => self.render_specimen_view(window, cx),
+        };
+
+        // Ctrl + ScrollWheel adjusts live preview size smoothly within 8..=96 px.
+        div()
+            .id("content-zoom-host")
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                if !event.modifiers.control {
+                    return;
+                }
+                let delta_px = match event.delta {
+                    ScrollDelta::Lines(pt) => pt.y * 4.0,
+                    ScrollDelta::Pixels(pt) => f32::from(pt.y) / 16.0,
+                };
+                if delta_px.abs() > 0.01 {
+                    this.apply_zoom_delta(delta_px, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(inner)
+            .into_any_element()
     }
 }
 
 impl Render for AppShell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Release GPU textures for any LRU-evicted preview bitmaps before painting this frame.
+        self.preview_cache.drain_evicted(window);
+
         let t = cx.global::<UiTheme>().tokens;
         let title = div()
             .type_body()
             .text_color(t.ink.color())
             .child("字体管理器");
+
+        let toolbar = render_toolbar(
+            &self.search,
+            &self.preview_input,
+            &self.size_slider,
+            self.preview_size,
+            self.view_mode,
+            self.scanning,
+            cx,
+        );
+        let content = self.content_area(window, cx);
 
         v_flex()
             .size_full()
@@ -658,21 +719,7 @@ impl Render for AppShell {
                             .border_l_1()
                             .border_color(t.border.color())
                             .rounded_tl(px(theme::RADIUS_CARD))
-                            .child(
-                                h_flex()
-                                    .px(px(SPACE_XL))
-                                    .py(px(SPACE_MD))
-                                    .gap(px(SPACE_MD))
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .w(px(280.))
-                                            .child(Input::new(&self.search).cleanable(true)),
-                                    )
-                                    .child(div().flex_1())
-                                    .child(self.rescan_button(cx))
-                                    .child(self.view_switch(cx)),
-                            )
+                            .child(toolbar)
                             .when_some(self.last_error.clone(), |el, err| {
                                 el.child(
                                     div()
@@ -684,7 +731,7 @@ impl Render for AppShell {
                                 )
                             })
                             .child(div().h(px(1.)).bg(t.divider.color()))
-                            .child(self.content_area(cx)),
+                            .child(content),
                     ),
             )
     }

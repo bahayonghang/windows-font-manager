@@ -13,10 +13,13 @@ use font_core::activator::{
 use font_core::db::{DbError, FaceFilter, FamilyFilter, StateDb};
 use font_core::model::{Config, FaceSlim, FamilySummary, Page, ScanReport, StatusSummary};
 use font_core::paths::{DataRoot, PathError, normalize_path_key};
+use font_core::raster::RasterError;
 use font_core::scanner::{ScanFailure, ScanSourceDir, default_scan_sources, scan_sources};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use win_fonts::WinFontsActivator;
+
+use crate::specimen::{RenderSpecimenRequest, RenderSpecimenResult, execute_render_specimen};
 
 /// Default page size for paginated listings.
 pub const DEFAULT_LIMIT: usize = 50;
@@ -27,6 +30,18 @@ pub const MAX_LIMIT: usize = 200;
 pub enum ServiceError {
     #[error("invalid pagination limit {requested}: must be between 1 and {max}")]
     InvalidLimit { requested: usize, max: usize },
+    #[error("invalid specimen parameter: {0}")]
+    InvalidSpecimenArg(String),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("rasterization error: {0}")]
+    Raster(#[from] RasterError),
+    #[error("file I/O error at {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("data path error: {0}")]
     Path(#[from] PathError),
     #[error("database error: {0}")]
@@ -50,6 +65,10 @@ impl ServiceError {
             ServiceError::InvalidLimit { .. } => "invalid_limit",
             ServiceError::InvalidTarget(_) => "invalid_target",
             ServiceError::TargetNotFound(_) => "target_not_found",
+            ServiceError::InvalidSpecimenArg(_) => "invalid_argument",
+            ServiceError::NotFound(_) => "not_found",
+            ServiceError::Raster(_) => "raster_error",
+            ServiceError::Io { .. } => "io_error",
             ServiceError::Path(_) => "path_error",
             ServiceError::Db(_) => "db_error",
             ServiceError::Scan(_) => "scan_error",
@@ -232,5 +251,14 @@ impl FontService {
     /// Unload all session-activated fonts and clear session activation records in SQLite.
     pub fn cleanup_session_activations(&self) -> Result<usize, ServiceError> {
         crate::activation::cleanup_session_activations(&self.db, self.activator.as_ref())
+    }
+
+    /// Render a headless PNG **Specimen** for a **Face** (by `--family` or `--face-path`).
+    pub fn render_specimen(
+        &self,
+        req: &RenderSpecimenRequest,
+    ) -> Result<RenderSpecimenResult, ServiceError> {
+        let db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+        execute_render_specimen(&db, self.data_root.root(), req)
     }
 }
