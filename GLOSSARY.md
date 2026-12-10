@@ -75,8 +75,16 @@ A short user label attached to a **Family**.
 _Avoid_: category, label
 
 **Snapshot**:
-A saved record of which **Faces** were **Active** at one moment, which can be restored later.
+A saved record of which **Faces** were **Active** at one moment, identified by exact **Face** identity, which can be restored later.
 _Avoid_: profile, preset
+
+**Safety snapshot**:
+An automatic **Snapshot** captured immediately before a broad or destructive change, so the prior active set can be restored in one step.
+_Avoid_: auto-backup
+
+**License verdict**:
+The automatic or user-overridden usage classification of a **Family** (`free_commercial`, `free_personal`, `paid`, or `unknown`), paired with the source evidence it was derived from.
+_Avoid_: copyright status, license type
 
 ## Previewing
 
@@ -87,3 +95,13 @@ _Avoid_: sample, pangram
 **Specimen**:
 A large, multi-size showing of one **Face** for close inspection.
 _Avoid_: waterfall (that is one kind of specimen)
+
+## Agent control
+
+**Agent client**:
+An external AI Agent or script invoking the app through its CLI, MCP, or local HTTP surface, optionally carrying a client identity for permission scoping.
+_Avoid_: plugin, bot
+
+**Audit log**:
+The append-only record of state-changing actions taken on **Faces**, **Libraries**, curation data, or **Snapshots**, including the caller identity and outcome.
+_Avoid_: history, activity feed

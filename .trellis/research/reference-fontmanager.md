@@ -48,12 +48,12 @@ The core is small and fully Windows-native: scan three places, parse names, grou
 - Rows show format badge, family in its own face, style count, licence chip, star, and an activation toggle or a lock badge for System fonts.
 - Keyboard: Ctrl+K palette, `/` search, arrows / Home / End, Shift and Ctrl selection, Space toggles activation, F favourite, C compare, Del / Shift+Del, Ctrl+wheel zoom.
 
-## Open questions (need a decision, likely an ADR)
+## Resolved decisions (settled in v1.0 Spec #1 & ADRs, not yet implemented)
 
-1. **Preview rendering in GPUI.** GPUI's text system resolves fonts by family name, and `add_fonts` loads bytes into one collection with no unload and collisions when files share a family/style name. Options: (a) register per-face fonts with GPUI and accept the limits; (b) rasterise preview lines off-thread (e.g. `skrifa` + `swash`/`zeno`) into cached images painted by GPUI; (c) a DirectWrite custom font-file loader per face. Needs a spike measuring 2,000+ families, TTC, CJK, variable faces and memory.
-2. **Data root location**: next to the executable (portable) or `%LOCALAPPDATA%`.
-3. **Parser crate**: `ttf-parser` (reference choice, read-only, small) vs `skrifa`/`read-fonts` (also gives outlines for (1)(b)).
-4. **Live GUI + Agent single-writer coordination**: when an AI Agent runs CLI/MCP mutations while the GPUI window is open, should mutations forward to the running instance over loopback IPC/named pipe, or coordinate via file locks + watcher refresh?
+1. **Preview rendering in GPUI** -> Resolved in [ADR-0006](../../docs/adr/0006-off-thread-raster-preview.md): off-thread pure-Rust rasterization (`read-fonts`/`skrifa` + `swash`/`zeno`, plus `encoding_rs` for legacy CJK `name` tables) into a bounded LRU `RenderImage` cache keyed by exact `FaceId`, also powering Agent PNG Specimen export.
+2. **Data root location & storage** -> Resolved in [ADR-0007](../../docs/adr/0007-sqlite-state-and-data-root.md): SQLite `state.db` (WAL) + `config.json` + `Trash/` under `%LOCALAPPDATA%\WindowsFontManager\` by default, with `WFM_DATA_DIR` and `portable.flag` opt-in portable mode.
+3. **Parser crate** -> Resolved in [ADR-0006](../../docs/adr/0006-off-thread-raster-preview.md): unified `read-fonts`/`skrifa` (plus `encoding_rs`) for both metadata parsing and glyph rasterization.
+4. **Live GUI + Agent single-writer coordination** -> Resolved in [ADR-0005](../../docs/adr/0005-four-crate-dual-binary-service.md): four-crate workspace with dual binaries (`windows-font-manager.exe` + `wfm.exe`); active GUI or `wfm serve` hosts a local Named Pipe single-writer control plane for live refresh, falling back to file-locked direct execution when headless.
 
 ## Sources
 
