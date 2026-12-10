@@ -5,11 +5,14 @@ pub mod font_grid;
 pub mod font_list;
 pub mod toolbar;
 
+use font_core::activator::ActivationMode;
 use font_core::model::FamilySummary;
 use gpui_kit::component::h_flex;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::preview_cache::PreviewLookup;
+use crate::shell::AppShell;
 use crate::theme::{self, SPACE_SM, SPACE_XS, TypeScale, UiTheme};
 
 /// Supported font browser layout modes.
@@ -40,16 +43,11 @@ impl ViewMode {
     }
 }
 
-/// Format, Variable, face-count, and activation/source badges shared across List and Grid views.
-pub fn render_family_badges(family: &FamilySummary, cx: &App) -> Div {
+/// Format, Variable, face-count, and interactive activation / OS lock controls
+/// shared across List and Grid views.
+pub fn render_family_badges(family: &FamilySummary, idx: usize, cx: &mut Context<AppShell>) -> Div {
     let t = cx.global::<UiTheme>().tokens;
-    let (status_label, status_accent) = if family.is_system() {
-        ("系统", false)
-    } else if family.is_active() {
-        ("已激活", true)
-    } else {
-        ("已停用", false)
-    };
+    let hover = t.hover.color();
 
     let mut badges = h_flex().gap(px(SPACE_XS)).items_center().flex_shrink_0();
 
@@ -81,34 +79,99 @@ pub fn render_family_badges(family: &FamilySummary, cx: &App) -> Div {
         );
     }
 
-    badges = badges
-        .child(
+    badges = badges.child(
+        div()
+            .px(px(SPACE_XS))
+            .type_meta()
+            .text_color(t.muted.color())
+            .child(format!("{} 字重", family.face_count)),
+    );
+
+    if family.is_system() {
+        badges = badges.child(
             div()
-                .px(px(SPACE_XS))
-                .type_meta()
-                .text_color(t.muted.color())
-                .child(format!("{} 字重", family.face_count)),
-        )
-        .child(
-            div()
+                .id(("sys-lock", idx))
                 .px(px(SPACE_SM))
                 .py(px(2.))
                 .rounded(px(theme::RADIUS_CONTROL))
-                .bg(if status_accent {
+                .bg(t.tile_bg.color())
+                .border_1()
+                .border_color(t.border.color())
+                .type_meta()
+                .text_color(t.muted.color())
+                .cursor_not_allowed()
+                .child("OS 锁定"),
+        );
+    } else {
+        let active = family.is_active();
+        let family_name = family.family.clone();
+        let toggle_label = if active { "已激活" } else { "已停用" };
+
+        badges = badges.child(
+            div()
+                .id(("act-toggle", idx))
+                .px(px(SPACE_SM))
+                .py(px(2.))
+                .rounded(px(theme::RADIUS_CONTROL))
+                .bg(if active {
                     t.selection.color()
                 } else {
                     t.tile_bg.color()
                 })
                 .border_1()
-                .border_color(t.border.color())
+                .border_color(if active {
+                    t.accent.color()
+                } else {
+                    t.control_edge.color()
+                })
                 .type_meta()
-                .text_color(if status_accent {
+                .text_color(if active {
                     t.accent_text.color()
                 } else {
-                    t.muted.color()
+                    t.ink.color()
                 })
-                .child(status_label),
+                .cursor_pointer()
+                .when(!active, |el| el.hover(move |s| s.bg(hover)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_family_activation(
+                        family_name.clone(),
+                        active,
+                        ActivationMode::Persistent,
+                        cx,
+                    );
+                }))
+                .child(toggle_label),
         );
+
+        if !active {
+            let session_family = family.family.clone();
+            badges = badges.child(
+                div()
+                    .id(("act-session", idx))
+                    .px(px(SPACE_SM))
+                    .py(px(2.))
+                    .rounded(px(theme::RADIUS_CONTROL))
+                    .bg(t.tile_bg.color())
+                    .border_1()
+                    .border_color(t.border.color())
+                    .type_meta()
+                    .text_color(t.muted.color())
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_family_activation(
+                            session_family.clone(),
+                            false,
+                            ActivationMode::Session,
+                            cx,
+                        );
+                    }))
+                    .child("会话"),
+            );
+        }
+    }
 
     badges
 }

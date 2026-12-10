@@ -6,8 +6,10 @@
 //! bounded 64 MiB LRU cache, and refreshes the UI only when background work completes
 //! (zero idle timers).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
+use font_core::activator::ActivationMode;
 use font_core::db::{FamilyFilter, FamilyScope};
 use font_core::model::{AppearanceConfig, FamilySummary, StatusSummary};
 use font_core::raster::{DEFAULT_CJK_PREVIEW_TEXT, DEFAULT_LATIN_PREVIEW_TEXT};
@@ -147,8 +149,10 @@ pub struct AppShell {
     status: StatusSummary,
     families: Vec<FamilySummary>,
     selected_family: Option<String>,
+    selected_families: HashSet<String>,
     preview_cache: PreviewCache,
     scanning: bool,
+    last_notice: Option<String>,
     last_error: Option<String>,
     _appearance: Subscription,
     _activation: Subscription,
@@ -276,6 +280,10 @@ impl AppShell {
         .detach();
 
         let selected_family = families.first().map(|f| f.family.clone());
+        let mut selected_families = HashSet::new();
+        if let Some(ref f) = selected_family {
+            selected_families.insert(f.clone());
+        }
 
         let mut shell = Self {
             nav: Nav::Library,
@@ -290,8 +298,10 @@ impl AppShell {
             status,
             families,
             selected_family,
+            selected_families,
             preview_cache,
             scanning: false,
+            last_notice: None,
             last_error,
             _appearance: appearance,
             _activation: activation,
@@ -316,11 +326,154 @@ impl AppShell {
     }
 
     pub fn is_family_selected(&self, family: &str) -> bool {
-        self.selected_family.as_deref() == Some(family)
+        self.selected_families.contains(family)
     }
 
-    pub fn select_family(&mut self, family: String, cx: &mut Context<Self>) {
-        self.selected_family = Some(family);
+    pub fn handle_family_click(
+        &mut self,
+        family: String,
+        modifiers: Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        if modifiers.shift {
+            if let (Some(anchor), Some(target_idx)) = (
+                self.selected_family
+                    .as_deref()
+                    .and_then(|a| self.families.iter().position(|f| f.family == a)),
+                self.families.iter().position(|f| f.family == family),
+            ) {
+                let (lo, hi) = if anchor <= target_idx {
+                    (anchor, target_idx)
+                } else {
+                    (target_idx, anchor)
+                };
+                if !modifiers.control {
+                    self.selected_families.clear();
+                }
+                for fam in &self.families[lo..=hi] {
+                    self.selected_families.insert(fam.family.clone());
+                }
+            } else {
+                self.selected_families.insert(family.clone());
+                self.selected_family = Some(family);
+            }
+        } else if modifiers.control {
+            if !self.selected_families.remove(&family) {
+                self.selected_families.insert(family.clone());
+                self.selected_family = Some(family);
+            }
+        } else {
+            self.selected_families.clear();
+            self.selected_families.insert(family.clone());
+            self.selected_family = Some(family);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_family_activation(
+        &mut self,
+        family: String,
+        currently_active: bool,
+        mode: ActivationMode,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ref svc) = self.service else {
+            return;
+        };
+        let targets = [family];
+        let res = if currently_active {
+            svc.deactivate_fonts(&targets).map(|r| {
+                if !r.skipped_system.is_empty() {
+                    Some(format!(
+                        "已跳过 {} 个系统字体（只读保护）",
+                        r.skipped_system.len()
+                    ))
+                } else {
+                    None
+                }
+            })
+        } else {
+            svc.activate_fonts(&targets, mode).map(|r| {
+                if !r.skipped_system.is_empty() {
+                    Some(format!(
+                        "已跳过 {} 个系统字体（只读保护）",
+                        r.skipped_system.len()
+                    ))
+                } else if matches!(mode, ActivationMode::Session) && r.changed {
+                    Some("已启用会话激活（退出应用自动卸载）".to_string())
+                } else {
+                    None
+                }
+            })
+        };
+        match res {
+            Ok(notice) => {
+                self.last_notice = notice;
+                self.last_error = None;
+                self.reload_cached();
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn batch_set_activation(
+        &mut self,
+        activate: bool,
+        mode: ActivationMode,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ref svc) = self.service else {
+            return;
+        };
+        let targets: Vec<String> = self
+            .families
+            .iter()
+            .filter(|f| self.selected_families.contains(&f.family))
+            .map(|f| f.family.clone())
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let res = if activate {
+            svc.activate_fonts(&targets, mode).map(|r| {
+                format!(
+                    "批量激活完成：{} 项生效，{} 项已激活，{} 项系统跳过",
+                    r.activated.len(),
+                    r.already_active.len(),
+                    r.skipped_system.len()
+                )
+            })
+        } else {
+            svc.deactivate_fonts(&targets).map(|r| {
+                format!(
+                    "批量停用完成：{} 项停用，{} 项已停用，{} 项系统跳过",
+                    r.deactivated.len(),
+                    r.already_inactive.len(),
+                    r.skipped_system.len()
+                )
+            })
+        };
+        match res {
+            Ok(msg) => {
+                self.last_notice = Some(msg);
+                self.last_error = None;
+                self.reload_cached();
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn clear_multi_selection(&mut self, cx: &mut Context<Self>) {
+        self.selected_families.clear();
+        if let Some(ref f) = self.selected_family {
+            self.selected_families.insert(f.clone());
+        }
         cx.notify();
     }
 
@@ -394,7 +547,10 @@ impl AppShell {
         cx.spawn(async move |this, cx| {
             let scan_res = cx
                 .background_executor()
-                .spawn(async move { svc.scan() })
+                .spawn(async move {
+                    let _ = svc.reconcile_startup();
+                    svc.scan()
+                })
                 .await;
 
             let _ = this.update(cx, |shell, cx| {
@@ -676,6 +832,105 @@ impl AppShell {
             .child(inner)
             .into_any_element()
     }
+    fn render_batch_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.selected_families.len() <= 1 {
+            return None;
+        }
+        let t = cx.global::<UiTheme>().tokens;
+        let hover = t.hover.color();
+        let count = self.selected_families.len();
+        Some(
+            h_flex()
+                .px(px(SPACE_XL))
+                .py(px(SPACE_SM))
+                .gap(px(SPACE_SM))
+                .items_center()
+                .bg(t.bar_bg.color())
+                .border_b_1()
+                .border_color(t.divider.color())
+                .child(
+                    div()
+                        .type_body()
+                        .text_color(t.ink.color())
+                        .child(format!("已选中 {count} 个字族")),
+                )
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .id("batch-activate")
+                        .px(px(SPACE_MD))
+                        .py(px(SPACE_XS))
+                        .rounded(px(theme::RADIUS_CONTROL))
+                        .bg(t.accent.color())
+                        .type_meta()
+                        .text_color(t.on_accent.color())
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.batch_set_activation(true, ActivationMode::Persistent, cx);
+                        }))
+                        .child("批量激活"),
+                )
+                .child(
+                    div()
+                        .id("batch-session-activate")
+                        .px(px(SPACE_MD))
+                        .py(px(SPACE_XS))
+                        .rounded(px(theme::RADIUS_CONTROL))
+                        .bg(t.tile_bg.color())
+                        .border_1()
+                        .border_color(t.border.color())
+                        .type_meta()
+                        .text_color(t.ink.color())
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.batch_set_activation(true, ActivationMode::Session, cx);
+                        }))
+                        .child("会话激活"),
+                )
+                .child(
+                    div()
+                        .id("batch-deactivate")
+                        .px(px(SPACE_MD))
+                        .py(px(SPACE_XS))
+                        .rounded(px(theme::RADIUS_CONTROL))
+                        .bg(t.tile_bg.color())
+                        .border_1()
+                        .border_color(t.border.color())
+                        .type_meta()
+                        .text_color(t.ink.color())
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.batch_set_activation(false, ActivationMode::Persistent, cx);
+                        }))
+                        .child("批量停用"),
+                )
+                .child(
+                    div()
+                        .id("batch-clear")
+                        .px(px(SPACE_SM))
+                        .py(px(SPACE_XS))
+                        .rounded(px(theme::RADIUS_CONTROL))
+                        .type_meta()
+                        .text_color(t.muted.color())
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.clear_multi_selection(cx);
+                        }))
+                        .child("取消"),
+                ),
+        )
+    }
+}
+
+impl Drop for AppShell {
+    fn drop(&mut self) {
+        if let Some(ref svc) = self.service {
+            let _ = svc.cleanup_session_activations();
+        }
+    }
 }
 
 impl Render for AppShell {
@@ -720,6 +975,17 @@ impl Render for AppShell {
                             .border_color(t.border.color())
                             .rounded_tl(px(theme::RADIUS_CARD))
                             .child(toolbar)
+                            .when_some(self.render_batch_bar(cx), |el, bar| el.child(bar))
+                            .when_some(self.last_notice.clone(), |el, note| {
+                                el.child(
+                                    div()
+                                        .px(px(SPACE_XL))
+                                        .pb(px(SPACE_SM))
+                                        .type_meta()
+                                        .text_color(t.accent_text.color())
+                                        .child(note),
+                                )
+                            })
                             .when_some(self.last_error.clone(), |el, err| {
                                 el.child(
                                     div()

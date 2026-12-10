@@ -114,8 +114,8 @@ fn render_grid_card(
         })
         .cursor_pointer()
         .when(!selected, |el| el.hover(move |s| s.bg(hover)))
-        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            this.select_family(family_name.clone(), cx);
+        .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+            this.handle_family_click(family_name.clone(), ev.modifiers(), cx);
         }))
         .child(
             v_flex()
@@ -131,7 +131,7 @@ fn render_grid_card(
                         .text_color(t.ink.color())
                         .child(display_title),
                 )
-                .child(render_family_badges(family, cx)),
+                .child(render_family_badges(family, idx, cx)),
         )
         .child(render_preview_slot(lookup, slot_height, cx))
 }
