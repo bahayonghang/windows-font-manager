@@ -1,20 +1,35 @@
-//! Windows Font Manager: GPUI Kit shell on a Windows 11 Mica backdrop.
+//! Windows Font Manager: GPUI Kit shell on a Windows 11 Mica / Mica Alt / Opaque backdrop.
 //!
 //! Startup order matters (see `DESIGN.md` and design-atlas `gpui-windows.md`):
 //! 1. `gpui_kit::init` registers the component Root plugin.
 //! 2. Our [`root::MaterialPlugin`] registers *after* it, so its root background
-//!    (transparent under Mica, solid `window-bg` otherwise) wins.
-//! 3. The material is resolved once from OS facts before the window opens.
+//!    (transparent under Mica / Mica Alt, solid `window-bg` otherwise) wins.
+//! 3. Persisted [`font_core::model::AppearanceConfig`] and OS [`material::OsFacts`]
+//!    resolve the initial material before the window opens.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod material;
+mod overlays;
 mod root;
 mod shell;
 mod theme;
 
+use font_core::model::AppearanceConfig;
+use font_core::paths::DataRoot;
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
+
+fn load_startup_appearance() -> AppearanceConfig {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+    DataRoot::resolve(exe_dir.as_deref())
+        .ok()
+        .and_then(|root| root.load_config().ok())
+        .map(|cfg| cfg.appearance)
+        .unwrap_or_default()
+}
 
 fn main() {
     gpui_kit::application()
@@ -25,8 +40,9 @@ fn main() {
 
             let facts = material::probe();
             cx.set_reduce_motion(facts.reduce_motion);
-            let material = material::resolve(&facts);
-            theme::install(cx, cx.window_appearance(), material);
+            let appearance = load_startup_appearance();
+            let material =
+                theme::install_with_config(cx, cx.window_appearance(), &appearance, &facts);
             root::register(cx);
 
             let options = WindowOptions {

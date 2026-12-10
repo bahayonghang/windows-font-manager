@@ -5,7 +5,8 @@
 //! - `text_size(` or font-family string literals outside `src/theme.rs`
 //! - `FontWeight::MEDIUM` anywhere (collapses on stock DirectWrite + CJK faces)
 //! - `.dropdown_menu(` anywhere (library menu hard-codes a shadow that halos on Mica)
-//! - `Tooltip::new(` anywhere (until one flat-tooltip helper exists)
+//! - `Tooltip::new(` anywhere (use `overlays::flat_tooltip` instead)
+//! - `.shadow_sm(`/`.shadow_md(`/`.shadow_lg(`/`.shadow_xl(`/`.shadow_2xl(` anywhere (no drop shadows on Mica)
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -68,6 +69,26 @@ const COLOUR_CALLS: [&str; 10] = [
     "opaque_grey(",
 ];
 
+fn has_colour_call(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    COLOUR_CALLS.iter().any(|needle| {
+        code.match_indices(needle).any(|(idx, _)| {
+            idx == 0 || {
+                let prev = bytes[idx - 1];
+                !(prev.is_ascii_alphanumeric() || prev == b'_')
+            }
+        })
+    })
+}
+
+const SHADOW_CALLS: [&str; 5] = [
+    ".shadow_sm(",
+    ".shadow_md(",
+    ".shadow_lg(",
+    ".shadow_xl(",
+    ".shadow_2xl(",
+];
+
 #[test]
 fn style_guard() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -96,6 +117,9 @@ fn style_guard() {
             if code.contains("Tooltip::new(") {
                 flag("Tooltip::new( outside the flat-tooltip helper");
             }
+            if SHADOW_CALLS.iter().any(|s| code.contains(s)) {
+                flag("drop shadow helper is banned on native-glass surfaces; use .shadow_none()");
+            }
             if is_token_module {
                 continue;
             }
@@ -105,7 +129,7 @@ fn style_guard() {
             if code.contains(".font_family(\"") {
                 flag("font-family literal outside the token module");
             }
-            if has_hex_colour(code) || COLOUR_CALLS.iter().any(|c| code.contains(c)) {
+            if has_hex_colour(code) || has_colour_call(code) {
                 flag("colour literal outside the token module");
             }
         }
@@ -123,4 +147,13 @@ fn hex_detector_catches_literals_and_skips_attributes() {
     assert!(has_hex_colour("\"#005FB8\""));
     assert!(!has_hex_colour("#[derive(Debug)]"));
     assert!(!has_hex_colour("let n = 0x10;"));
+}
+
+#[test]
+fn colour_call_detector_respects_identifier_boundaries() {
+    assert!(has_colour_call("div().bg(red())"));
+    assert!(has_colour_call("gpui_kit::rgba(0x11223344)"));
+    assert!(has_colour_call("rgb(0x112233)"));
+    assert!(!has_colour_call("deferred(anchored().child(el))"));
+    assert!(!has_colour_call("let hovered = centered();"));
 }

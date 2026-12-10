@@ -1,7 +1,9 @@
 //! Root surface plugin: paints the window ground and sets the global text style.
 //!
 //! Registered after `gpui_kit::init`, so its `style` runs after the component
-//! plugin and replaces the opaque theme background (which would hide Mica).
+//! plugin and replaces the opaque theme background (which would hide Mica / Mica Alt).
+//! When the active material switches live to `Material::Opaque`, [`theme::root_ground`]
+//! immediately paints solid `window_bg` without restarting the window.
 
 use gpui_kit::base::{Root, RootPlugin};
 use gpui_kit::*;

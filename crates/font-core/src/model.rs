@@ -283,11 +283,127 @@ pub struct LibraryConfig {
     pub active: bool,
 }
 
+/// Theme mode preference persisted in `config.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeModePref {
+    #[default]
+    System,
+    Light,
+    Dark,
+    #[serde(alias = "black")]
+    Oled,
+}
+
+impl ThemeModePref {
+    pub const ALL: [Self; 4] = [Self::System, Self::Light, Self::Dark, Self::Oled];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+            Self::Oled => "oled",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "light" => Self::Light,
+            "dark" => Self::Dark,
+            "oled" | "black" => Self::Oled,
+            _ => Self::System,
+        }
+    }
+}
+
+/// Backdrop material preference persisted in `config.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackdropPref {
+    #[default]
+    Mica,
+    #[serde(alias = "mica-alt")]
+    MicaAlt,
+    #[serde(alias = "opaque")]
+    Solid,
+}
+
+impl BackdropPref {
+    pub const ALL: [Self; 3] = [Self::Mica, Self::MicaAlt, Self::Solid];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mica => "mica",
+            Self::MicaAlt => "mica_alt",
+            Self::Solid => "solid",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "mica_alt" | "mica-alt" => Self::MicaAlt,
+            "solid" | "opaque" => Self::Solid,
+            _ => Self::Mica,
+        }
+    }
+}
+
+/// Curated `style:native-glass` Colourway Dial accent presets persisted in `config.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AccentPreset {
+    #[default]
+    #[serde(alias = "fluent_blue")]
+    FluentBlue,
+    Terracotta,
+    Emerald,
+    Violet,
+    Rose,
+    Graphite,
+}
+
+impl AccentPreset {
+    pub const ALL: [Self; 6] = [
+        Self::FluentBlue,
+        Self::Terracotta,
+        Self::Emerald,
+        Self::Violet,
+        Self::Rose,
+        Self::Graphite,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FluentBlue => "fluent-blue",
+            Self::Terracotta => "terracotta",
+            Self::Emerald => "emerald",
+            Self::Violet => "violet",
+            Self::Rose => "rose",
+            Self::Graphite => "graphite",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "terracotta" => Self::Terracotta,
+            "emerald" => Self::Emerald,
+            "violet" => Self::Violet,
+            "rose" => Self::Rose,
+            "graphite" => Self::Graphite,
+            _ => Self::FluentBlue,
+        }
+    }
+}
+
 /// UI appearance and preview preferences persisted in `config.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppearanceConfig {
-    pub theme: String,
-    pub material: String,
+    pub theme: ThemeModePref,
+    #[serde(alias = "material")]
+    pub backdrop: BackdropPref,
+    pub accent_preset: AccentPreset,
     pub reduce_transparency: bool,
     pub preview_text: String,
     pub preview_size: u32,
@@ -296,8 +412,9 @@ pub struct AppearanceConfig {
 impl Default for AppearanceConfig {
     fn default() -> Self {
         Self {
-            theme: "system".into(),
-            material: "mica".into(),
+            theme: ThemeModePref::System,
+            backdrop: BackdropPref::Mica,
+            accent_preset: AccentPreset::FluentBlue,
             reduce_transparency: false,
             preview_text: "Sphinx of black quartz, judge my vow. 永和九年，岁在癸丑。".into(),
             preview_size: 28,
@@ -452,5 +569,59 @@ impl<T> Page<T> {
             next_offset,
             slim,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AccentPreset, AppearanceConfig, BackdropPref, Config, ThemeModePref};
+    use crate::paths::DataRoot;
+    use tempfile::TempDir;
+
+    #[test]
+    fn appearance_config_round_trips_through_config_json() {
+        let tmp = TempDir::new().unwrap();
+        let root = DataRoot::new(tmp.path().join("data"), true);
+        let mut cfg = root.ensure_initialized().unwrap();
+        assert_eq!(cfg.appearance, AppearanceConfig::default());
+
+        cfg.appearance.theme = ThemeModePref::Oled;
+        cfg.appearance.backdrop = BackdropPref::MicaAlt;
+        cfg.appearance.accent_preset = AccentPreset::Terracotta;
+        cfg.appearance.reduce_transparency = true;
+        cfg.appearance.preview_size = 36;
+        root.save_config(&cfg).unwrap();
+
+        let reloaded = root.load_config().unwrap();
+        assert_eq!(reloaded.appearance, cfg.appearance);
+
+        for preset in AccentPreset::ALL {
+            assert_eq!(AccentPreset::parse(preset.as_str()), preset);
+        }
+        for mode in ThemeModePref::ALL {
+            assert_eq!(ThemeModePref::parse(mode.as_str()), mode);
+        }
+        for backdrop in BackdropPref::ALL {
+            assert_eq!(BackdropPref::parse(backdrop.as_str()), backdrop);
+        }
+    }
+
+    #[test]
+    fn appearance_config_deserializes_legacy_material_and_black_aliases() {
+        let legacy = r#"{
+            "theme": "black",
+            "material": "mica-alt",
+            "reduce_transparency": false
+        }"#;
+        let parsed: AppearanceConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.theme, ThemeModePref::Oled);
+        assert_eq!(parsed.backdrop, BackdropPref::MicaAlt);
+        assert_eq!(parsed.accent_preset, AccentPreset::FluentBlue);
+        assert_eq!(parsed.preview_size, 28);
+
+        let full_cfg = Config::default_for_library_dir(std::path::PathBuf::from("Library"));
+        let json = serde_json::to_string(&full_cfg).unwrap();
+        let decoded: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, full_cfg);
     }
 }

@@ -17,7 +17,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use wfm::{FontService, MAX_LIMIT, PageParams, ServiceError};
 
-use crate::material::Material;
+use crate::material;
 use crate::theme::{self, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, TypeScale, UiTheme};
 
 /// Sidebar destinations. Mirrors the browse scopes in `GLOSSARY.md`.
@@ -167,17 +167,28 @@ pub struct AppShell {
     scanning: bool,
     last_error: Option<String>,
     _appearance: Subscription,
+    _activation: Subscription,
     _search_sub: Subscription,
 }
 
 impl AppShell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // Moment 1: sync DWM immersive dark mode before the first frame paints.
+        let initial_dark = cx.global::<UiTheme>().tokens.mode.is_dark();
+        material::sync_dwm_dark_mode(window, initial_dark);
+
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索字体名称"));
-        // Follow the system light/dark switch; the material stays as resolved.
+        // Moment 2: follow system light/dark switches and re-sync DWM dark mode.
         let appearance = window.observe_window_appearance(|window, cx| {
-            let material = cx.global::<UiTheme>().material;
-            theme::install(cx, window.appearance(), material);
-            window.refresh();
+            let ui = cx.global::<UiTheme>();
+            let config = ui.appearance.clone();
+            let facts = ui.facts;
+            theme::apply_appearance(window, cx, &config, &facts);
+        });
+        // Moment 3: re-sync DWM dark mode whenever window activation changes.
+        let activation = cx.observe_window_activation(window, |_this, window, cx| {
+            let is_dark = cx.global::<UiTheme>().tokens.mode.is_dark();
+            material::sync_dwm_dark_mode(window, is_dark);
         });
 
         let search_sub = cx.subscribe(&search, |this, input, event: &InputEvent, cx| {
@@ -220,6 +231,7 @@ impl AppShell {
             scanning: false,
             last_error,
             _appearance: appearance,
+            _activation: activation,
             _search_sub: search_sub,
         };
         shell.start_background_scan(cx);
@@ -323,10 +335,7 @@ impl AppShell {
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let ui = cx.global::<UiTheme>();
         let t = ui.tokens;
-        let material = match ui.material {
-            Material::Mica => "Mica",
-            Material::Opaque => "不透明",
-        };
+        let material = ui.material.label();
         let status_line = if self.scanning {
             "正在扫描字体…".to_string()
         } else {

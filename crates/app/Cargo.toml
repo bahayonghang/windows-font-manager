@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 font-core.workspace = true
 gpui-kit.workspace = true
+raw-window-handle = "0.6"
 wfm.workspace = true
 
 [dev-dependencies]
@@ -23,6 +24,8 @@ tempfile.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Wdk_System_SystemServices",
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_System_SystemInformation",
     "Win32_UI_Accessibility",
     "Win32_UI_WindowsAndMessaging",

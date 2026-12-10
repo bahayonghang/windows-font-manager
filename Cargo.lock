@@ -319,6 +319,7 @@ version = "0.1.0"
 dependencies = [
  "font-core",
  "gpui-kit",
+ "raw-window-handle",
  "tempfile",
  "wfm",
  "windows 0.62.2",
