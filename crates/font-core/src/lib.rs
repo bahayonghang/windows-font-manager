@@ -7,9 +7,11 @@ pub mod activator;
 pub mod curation;
 pub mod db;
 pub mod importer;
+pub mod license;
 pub mod model;
 pub mod parser;
 pub mod paths;
+pub mod query;
 pub mod raster;
 pub mod scanner;
 pub mod snapshot;
@@ -18,12 +20,17 @@ pub mod test_fixtures;
 pub mod trash;
 
 pub use importer::{DuplicateEntry, ImportError, ImportReport, ImportedFile, SkippedEntry};
+pub use license::LicenseAssessment;
 pub use model::{
     AgentPolicyConfig, AppearanceConfig, Config, Face, FaceId, FaceSlim, FamilySummary, FontFormat,
     HttpApiConfig, LibraryConfig, LicenseSource, LicenseVerdict, Page, ScanError, ScanReport,
     Source, StatusSummary, SystemConfig, TagColorKey,
 };
 pub use paths::DataRoot;
+pub use query::{
+    FaceQueryResult, FamilyQueryResult, FamilyScope, LicenseCoverage, LicenseFilter,
+    QueryParseError, ScopeCounts, SortOrder,
+};
 pub use trash::{
     MoveToTrashResult, PurgeTrashResult, RestoreFromTrashResult, RestoredTrashItem, TrashItem,
 };

@@ -2,6 +2,7 @@
 //! and shared preview/badge building blocks.
 
 pub mod collections;
+pub mod filter_popover;
 pub mod font_grid;
 pub mod font_list;
 pub mod snapshots;
@@ -9,7 +10,7 @@ pub mod toolbar;
 pub mod trash;
 
 use font_core::activator::ActivationMode;
-use font_core::model::FamilySummary;
+use font_core::model::{FamilySummary, LicenseVerdict, TagColorKey};
 use gpui_kit::component::h_flex;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -52,8 +53,13 @@ pub fn render_family_badges(family: &FamilySummary, idx: usize, cx: &mut Context
     let t = cx.global::<UiTheme>().tokens;
     let hover = t.hover.color();
 
-    let mut badges = h_flex().gap(px(SPACE_XS)).items_center().flex_shrink_0();
+    let mut badges = h_flex()
+        .flex_wrap()
+        .gap(px(SPACE_XS))
+        .items_center()
+        .flex_shrink_0();
     badges = badges.child(collections::render_favorite_star_button(family, idx, cx));
+    badges = badges.child(render_license_chip(family.license_verdict, t));
 
     if let Some(first_fmt) = family.formats.first() {
         badges = badges.child(
@@ -178,6 +184,27 @@ pub fn render_family_badges(family: &FamilySummary, idx: usize, cx: &mut Context
     }
 
     badges
+}
+
+/// Color-coded **License verdict** chip using only WCAG-verified `theme.rs` tokens.
+pub fn render_license_chip(verdict: LicenseVerdict, t: theme::Tokens) -> Div {
+    let (label, badge) = match verdict {
+        LicenseVerdict::FreeCommercial => ("商用免费", t.success()),
+        LicenseVerdict::FreePersonal => ("个人免费", t.warning()),
+        LicenseVerdict::Paid => ("付费", t.danger_badge()),
+        LicenseVerdict::Unknown => ("未知", t.tag_tint(TagColorKey::Gray)),
+    };
+    div()
+        .px(px(SPACE_SM))
+        .py(px(2.))
+        .rounded(px(theme::RADIUS_CONTROL))
+        .bg(badge.bg.color())
+        .border_1()
+        .border_color(badge.border.color())
+        .shadow_none()
+        .type_meta()
+        .text_color(badge.fg.color())
+        .child(label)
 }
 
 /// Render a rasterized preview bitmap or crisp loading/error placeholder inside a bounded slot.

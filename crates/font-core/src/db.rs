@@ -7,14 +7,24 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
 
+use crate::license::{LicenseAssessment, LicenseFaceInput, LicenseSource as DetailLicenseSource};
 use crate::model::{
     Face, FaceId, FaceSlim, FamilySummary, FontFormat, LicenseSource, LicenseVerdict, Source,
 };
+pub use crate::query::{
+    FaceQueryResult, FamilyQueryResult, FamilyScope, LicenseCoverage, LicenseFilter, ScopeCounts,
+    SortOrder,
+};
+use crate::query::{
+    matches_opentype_feature, matches_script, merge_cmap_ranges, ranges_contain_all_chars,
+};
 
 pub const SCHEMA_VERSION: i64 = 1;
+const RECENT_IMPORT_WINDOW_DAYS: i64 = 30;
 
 #[derive(Debug, Error)]
 pub enum DbError {
@@ -47,30 +57,35 @@ pub struct ScannedFileRecord {
     pub file_hash: Option<String>,
 }
 
-/// Browse scopes matching the GUI sidebar and CLI filters.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum FamilyScope {
-    #[default]
-    All,
-    Active,
-    Inactive,
-    System,
-    Favorites,
-}
-
-/// Filter criteria for `list_families`.
-#[derive(Debug, Clone, Default)]
+/// Filter criteria for `list_families` / `query_families`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FamilyFilter {
     pub scope: FamilyScope,
     pub search: Option<String>,
+    pub format: Option<FontFormat>,
+    pub variable_only: bool,
+    pub contains_chars: Option<String>,
+    pub script: Option<String>,
+    pub opentype_feature: Option<String>,
+    pub license: Option<LicenseFilter>,
+    pub sort: SortOrder,
 }
 
-/// Filter criteria for `list_faces`.
-#[derive(Debug, Clone, Default)]
+/// Filter criteria for `list_faces` / `query_faces`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FaceFilter {
     pub family: Option<String>,
     pub source: Option<Source>,
     pub active: Option<bool>,
+    pub scope: FamilyScope,
+    pub search: Option<String>,
+    pub format: Option<FontFormat>,
+    pub variable_only: bool,
+    pub contains_chars: Option<String>,
+    pub script: Option<String>,
+    pub opentype_feature: Option<String>,
+    pub license: Option<LicenseFilter>,
+    pub sort: SortOrder,
 }
 
 /// Aggregate counts powering `status` and the sidebar badges.
@@ -269,9 +284,47 @@ impl StateDb {
             CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_log(timestamp);",
         )?;
 
+        self.ensure_column("family_curation", "license_override", "TEXT")?;
+        self.ensure_column("family_curation", "license_override_reason", "TEXT")?;
+        self.ensure_column(
+            "family_curation",
+            "auto_license_verdict",
+            "TEXT NOT NULL DEFAULT 'unknown'",
+        )?;
+        self.ensure_column(
+            "family_curation",
+            "auto_license_source",
+            "TEXT NOT NULL DEFAULT 'none'",
+        )?;
+        self.ensure_column(
+            "family_curation",
+            "auto_license_evidence",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+        self.ensure_column(
+            "family_curation",
+            "license_evidence",
+            "TEXT NOT NULL DEFAULT ''",
+        )?;
+
         self.conn.execute(
             "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?1)",
             params![SCHEMA_VERSION.to_string()],
+        )?;
+        Ok(())
+    }
+
+    fn ensure_column(&self, table: &str, column: &str, definition: &str) -> Result<(), DbError> {
+        let mut stmt = self.conn.prepare(&format!("PRAGMA table_info({table})"))?;
+        let cols = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for col in cols {
+            if col? == column {
+                return Ok(());
+            }
+        }
+        self.conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+            [],
         )?;
         Ok(())
     }
@@ -468,16 +521,30 @@ impl StateDb {
         license_source: LicenseSource,
     ) -> Result<(), DbError> {
         let now = chrono::Utc::now().to_rfc3339();
+        let override_val = match license_source {
+            LicenseSource::Manual => Some(license_verdict.as_str()),
+            LicenseSource::Auto => None,
+        };
+        let evidence = match license_source {
+            LicenseSource::Manual => "Manual override",
+            LicenseSource::Auto => "",
+        };
         self.conn.execute(
             "INSERT INTO family_curation (
-                family, favorite, rating, notes, license_verdict, license_source, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                family, favorite, rating, notes, license_verdict, license_source,
+                license_override, license_evidence, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
             ON CONFLICT(family) DO UPDATE SET
                 favorite = excluded.favorite,
                 rating = excluded.rating,
                 notes = excluded.notes,
                 license_verdict = excluded.license_verdict,
                 license_source = excluded.license_source,
+                license_override = excluded.license_override,
+                license_evidence = CASE
+                    WHEN excluded.license_override IS NOT NULL THEN excluded.license_evidence
+                    ELSE family_curation.auto_license_evidence
+                END,
                 updated_at = excluded.updated_at",
             params![
                 family,
@@ -486,10 +553,372 @@ impl StateDb {
                 notes,
                 license_verdict.as_str(),
                 license_source.as_str(),
+                override_val,
+                evidence,
                 now,
             ],
         )?;
         Ok(())
+    }
+
+    /// Set or clear a manual **License verdict** override for a **Family**.
+    ///
+    /// - `Some(verdict)` persists the override and always beats the automatic verdict.
+    /// - `None` clears the override and immediately reverts to the stored automatic verdict.
+    pub fn set_license_override(
+        &mut self,
+        family: &str,
+        verdict: Option<LicenseVerdict>,
+        reason: Option<&str>,
+    ) -> Result<LicenseAssessment, DbError> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let existing_auto: Option<(String, String, String)> = self
+            .conn
+            .query_row(
+                "SELECT auto_license_verdict, auto_license_source, auto_license_evidence
+                 FROM family_curation WHERE family = ?1",
+                params![family],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+
+        match verdict {
+            Some(v) => {
+                let clean_reason = reason.map(str::trim).filter(|s| !s.is_empty());
+                let evidence = clean_reason.unwrap_or("Manual override").to_owned();
+                self.conn.execute(
+                    "INSERT INTO family_curation (
+                        family, favorite, rating, notes,
+                        license_verdict, license_source, license_override, license_override_reason,
+                        license_evidence, updated_at
+                    ) VALUES (?1, 0, 0, NULL, ?2, 'manual', ?2, ?3, ?4, ?5)
+                    ON CONFLICT(family) DO UPDATE SET
+                        license_verdict = excluded.license_verdict,
+                        license_source = 'manual',
+                        license_override = excluded.license_override,
+                        license_override_reason = excluded.license_override_reason,
+                        license_evidence = excluded.license_evidence,
+                        updated_at = excluded.updated_at",
+                    params![family, v.as_str(), clean_reason, evidence, now],
+                )?;
+                Ok(LicenseAssessment {
+                    verdict: v,
+                    source: DetailLicenseSource::ManualOverride,
+                    evidence,
+                })
+            }
+            None => {
+                let fallback = match existing_auto {
+                    Some((v_str, s_str, ev)) => LicenseAssessment {
+                        verdict: LicenseVerdict::parse(&v_str),
+                        source: DetailLicenseSource::parse(&s_str),
+                        evidence: if ev.is_empty() {
+                            LicenseAssessment::default().evidence
+                        } else {
+                            ev
+                        },
+                    },
+                    None => LicenseAssessment::default(),
+                };
+                self.conn.execute(
+                    "INSERT INTO family_curation (
+                        family, favorite, rating, notes,
+                        license_verdict, license_source, license_override, license_override_reason,
+                        license_evidence, updated_at
+                    ) VALUES (?1, 0, 0, NULL, ?2, 'auto', NULL, NULL, ?3, ?4)
+                    ON CONFLICT(family) DO UPDATE SET
+                        license_verdict = excluded.license_verdict,
+                        license_source = 'auto',
+                        license_override = NULL,
+                        license_override_reason = NULL,
+                        license_evidence = excluded.license_evidence,
+                        updated_at = excluded.updated_at",
+                    params![family, fallback.verdict.as_str(), fallback.evidence, now],
+                )?;
+                Ok(fallback)
+            }
+        }
+    }
+
+    /// Read the effective **LicenseAssessment** (verdict, detailed source, evidence) for a **Family**.
+    pub fn get_family_license_assessment(
+        &self,
+        family: &str,
+    ) -> Result<LicenseAssessment, DbError> {
+        struct CurationLicenseRow {
+            override_verdict: Option<String>,
+            override_reason: Option<String>,
+            auto_verdict: String,
+            auto_source: String,
+            auto_evidence: String,
+            eff_verdict: String,
+            eff_source: String,
+            eff_evidence: String,
+        }
+
+        let row = self
+            .conn
+            .query_row(
+                "SELECT
+                    license_override, license_override_reason,
+                    auto_license_verdict, auto_license_source, auto_license_evidence,
+                    license_verdict, license_source, license_evidence
+                 FROM family_curation WHERE family = ?1",
+                params![family],
+                |r| {
+                    Ok(CurationLicenseRow {
+                        override_verdict: r.get(0)?,
+                        override_reason: r.get(1)?,
+                        auto_verdict: r.get(2)?,
+                        auto_source: r.get(3)?,
+                        auto_evidence: r.get(4)?,
+                        eff_verdict: r.get(5)?,
+                        eff_source: r.get(6)?,
+                        eff_evidence: r.get(7)?,
+                    })
+                },
+            )
+            .optional()?;
+
+        let Some(CurationLicenseRow {
+            override_verdict,
+            override_reason,
+            auto_verdict,
+            auto_source,
+            auto_evidence,
+            eff_verdict,
+            eff_source,
+            eff_evidence,
+        }) = row
+        else {
+            return Ok(LicenseAssessment::default());
+        };
+
+        if let Some(ov) = override_verdict {
+            let evidence = override_reason
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| (!eff_evidence.is_empty()).then_some(eff_evidence))
+                .unwrap_or_else(|| "Manual override".into());
+            return Ok(LicenseAssessment {
+                verdict: LicenseVerdict::parse(&ov),
+                source: DetailLicenseSource::ManualOverride,
+                evidence,
+            });
+        }
+        if eff_source == "manual" {
+            return Ok(LicenseAssessment {
+                verdict: LicenseVerdict::parse(&eff_verdict),
+                source: DetailLicenseSource::ManualOverride,
+                evidence: if eff_evidence.is_empty() {
+                    "Manual override".into()
+                } else {
+                    eff_evidence
+                },
+            });
+        }
+        Ok(LicenseAssessment {
+            verdict: LicenseVerdict::parse(&auto_verdict),
+            source: DetailLicenseSource::parse(&auto_source),
+            evidence: if auto_evidence.is_empty() {
+                LicenseAssessment::default().evidence
+            } else {
+                auto_evidence
+            },
+        })
+    }
+
+    /// Persist auto-computed license assessments for indexed families without clobbering
+    /// any manual overrides in `family_curation`.
+    pub fn upsert_auto_license_verdicts(
+        &mut self,
+        assessments: &[(String, LicenseAssessment)],
+    ) -> Result<(), DbError> {
+        if assessments.is_empty() {
+            return Ok(());
+        }
+        let now = chrono::Utc::now().to_rfc3339();
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO family_curation (
+                    family, favorite, rating, notes,
+                    license_verdict, license_source, license_evidence,
+                    auto_license_verdict, auto_license_source, auto_license_evidence,
+                    updated_at
+                ) VALUES (?1, 0, 0, NULL, ?2, 'auto', ?3, ?2, ?4, ?3, ?5)
+                ON CONFLICT(family) DO UPDATE SET
+                    auto_license_verdict = excluded.auto_license_verdict,
+                    auto_license_source = excluded.auto_license_source,
+                    auto_license_evidence = excluded.auto_license_evidence,
+                    license_verdict = CASE
+                        WHEN family_curation.license_override IS NOT NULL
+                             OR family_curation.license_source = 'manual'
+                        THEN family_curation.license_verdict
+                        ELSE excluded.license_verdict
+                    END,
+                    license_source = CASE
+                        WHEN family_curation.license_override IS NOT NULL
+                             OR family_curation.license_source = 'manual'
+                        THEN family_curation.license_source
+                        ELSE 'auto'
+                    END,
+                    license_evidence = CASE
+                        WHEN family_curation.license_override IS NOT NULL
+                             OR family_curation.license_source = 'manual'
+                        THEN family_curation.license_evidence
+                        ELSE excluded.license_evidence
+                    END,
+                    updated_at = excluded.updated_at",
+            )?;
+            for (family, assessment) in assessments {
+                stmt.execute(params![
+                    family,
+                    assessment.verdict.as_str(),
+                    assessment.evidence,
+                    assessment.source.as_str(),
+                    now,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Load per-family face metadata inputs needed by the automatic license classifier.
+    pub fn load_family_license_inputs(
+        &self,
+    ) -> Result<HashMap<String, Vec<LicenseFaceInput>>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT family, original_path, copyright, license_text, license_url, manufacturer
+             FROM faces
+             ORDER BY family ASC, original_path ASC, face_index ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let family: String = row.get(0)?;
+            let original_path: String = row.get(1)?;
+            let copyright: Option<String> = row.get(2)?;
+            let license_text: Option<String> = row.get(3)?;
+            let license_url: Option<String> = row.get(4)?;
+            let manufacturer: Option<String> = row.get(5)?;
+            Ok((
+                family,
+                LicenseFaceInput {
+                    path: PathBuf::from(original_path),
+                    copyright,
+                    license_text,
+                    license_url,
+                    manufacturer,
+                },
+            ))
+        })?;
+        let mut out: HashMap<String, Vec<LicenseFaceInput>> = HashMap::new();
+        for r in rows {
+            let (fam, input) = r?;
+            out.entry(fam).or_default().push(input);
+        }
+        Ok(out)
+    }
+
+    /// Aggregate all indexed faces into **FamilySummary** records, apply multi-dimensional
+    /// filters, compute **LicenseCoverage**, sort, and paginate.
+    pub fn query_families(
+        &self,
+        filter: &FamilyFilter,
+        limit: usize,
+        offset: usize,
+    ) -> Result<FamilyQueryResult, DbError> {
+        let all = self.load_all_family_records()?;
+        let search_lc = filter
+            .search
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        let contains_chars = filter
+            .contains_chars
+            .as_deref()
+            .filter(|s| s.chars().any(|c| !c.is_whitespace()));
+        let script_q = filter
+            .script
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let feature_q = filter
+            .opentype_feature
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let mut filtered: Vec<FamilyRecord> = all
+            .into_iter()
+            .filter(|rec| match filter.scope {
+                FamilyScope::All => true,
+                FamilyScope::Favorites => rec.summary.favorite,
+                FamilyScope::RecentImports => rec.is_recent_import,
+                FamilyScope::Active => rec.summary.active_face_count > 0,
+                FamilyScope::SessionActive => rec.session_active_face_count > 0,
+                FamilyScope::Inactive => rec.summary.active_face_count == 0,
+                FamilyScope::System => rec.summary.sources.contains(&Source::System),
+                FamilyScope::Collection(id) => rec.collection_ids.contains(&id),
+                FamilyScope::Tag(id) => rec.tag_ids.contains(&id),
+            })
+            .filter(|rec| match &search_lc {
+                None => true,
+                Some(q) => {
+                    rec.summary.family.to_lowercase().contains(q)
+                        || rec
+                            .summary
+                            .localized_family
+                            .as_deref()
+                            .is_some_and(|loc| loc.to_lowercase().contains(q))
+                        || rec
+                            .postscript_names
+                            .iter()
+                            .any(|ps| ps.to_lowercase().contains(q))
+                }
+            })
+            .filter(|rec| match filter.format {
+                None => true,
+                Some(fmt) => rec.summary.formats.contains(&fmt),
+            })
+            .filter(|rec| !filter.variable_only || rec.summary.has_variable)
+            .filter(|rec| match contains_chars {
+                None => true,
+                Some(chars) => ranges_contain_all_chars(&rec.cmap_ranges, chars),
+            })
+            .filter(|rec| match script_q {
+                None => true,
+                Some(s) => matches_script(&rec.scripts, s),
+            })
+            .filter(|rec| match feature_q {
+                None => true,
+                Some(f) => matches_opentype_feature(&rec.opentype_features, f),
+            })
+            .filter(|rec| match filter.license {
+                None => true,
+                Some(lic) => lic.matches(rec.summary.license_verdict),
+            })
+            .collect();
+
+        let mut coverage = LicenseCoverage::default();
+        for rec in &filtered {
+            coverage.record(rec.summary.face_count, rec.summary.license_verdict);
+        }
+
+        sort_family_records(&mut filtered, filter.sort);
+
+        let total = filtered.len();
+        let items = filtered
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|r| r.summary)
+            .collect();
+        Ok(FamilyQueryResult {
+            items,
+            total,
+            coverage,
+        })
     }
 
     /// Aggregate all indexed faces into **FamilySummary** records, apply filters, and paginate.
@@ -499,55 +928,63 @@ impl StateDb {
         limit: usize,
         offset: usize,
     ) -> Result<(Vec<FamilySummary>, usize), DbError> {
-        let all = self.load_all_families()?;
+        let res = self.query_families(filter, limit, offset)?;
+        Ok((res.items, res.total))
+    }
+
+    /// Query slim **Face** records with full multi-dimensional filters, coverage, sort, and pagination.
+    pub fn query_faces(
+        &self,
+        filter: &FaceFilter,
+        limit: usize,
+        offset: usize,
+    ) -> Result<FaceQueryResult, DbError> {
+        let families = self.load_all_family_records()?;
+        let family_map: HashMap<String, &FamilyRecord> = families
+            .iter()
+            .map(|r| (r.summary.family.clone(), r))
+            .collect();
+
         let search_lc = filter
             .search
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_lowercase);
+        let contains_chars = filter
+            .contains_chars
+            .as_deref()
+            .filter(|s| s.chars().any(|c| !c.is_whitespace()));
+        let script_q = filter
+            .script
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let feature_q = filter
+            .opentype_feature
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let recent_cutoff = Utc::now() - Duration::days(RECENT_IMPORT_WINDOW_DAYS);
 
-        let filtered: Vec<FamilySummary> = all
-            .into_iter()
-            .filter(|fam| match filter.scope {
-                FamilyScope::All => true,
-                FamilyScope::Active => fam.active_face_count > 0,
-                FamilyScope::Inactive => fam.active_face_count == 0,
-                FamilyScope::System => fam.sources.contains(&Source::System),
-                FamilyScope::Favorites => fam.favorite,
-            })
-            .filter(|fam| match &search_lc {
-                None => true,
-                Some(q) => {
-                    fam.family.to_lowercase().contains(q)
-                        || fam
-                            .localized_family
-                            .as_deref()
-                            .is_some_and(|loc| loc.to_lowercase().contains(q))
-                }
-            })
-            .collect();
+        struct FaceRow {
+            slim: FaceSlim,
+            verdict: LicenseVerdict,
+            family_face_count: usize,
+            mtime: (i64, u32),
+            updated_at: String,
+        }
 
-        let total = filtered.len();
-        let page = filtered.into_iter().skip(offset).take(limit).collect();
-        Ok((page, total))
-    }
-
-    /// List slim **Face** records with optional filters and pagination.
-    pub fn list_faces(
-        &self,
-        filter: &FaceFilter,
-        limit: usize,
-        offset: usize,
-    ) -> Result<(Vec<FaceSlim>, usize), DbError> {
         let mut stmt = self.conn.prepare(
             "SELECT
-                original_path, face_index, source, format,
-                family, localized_family, style, postscript_name,
-                active, session_only, is_variable, weight_class, is_italic,
-                glyph_count, char_count, cjk_count, scripts_json
-             FROM faces
-             ORDER BY family COLLATE NOCASE ASC, weight_class ASC, style COLLATE NOCASE ASC, face_index ASC",
+                f.original_path, f.face_index, f.source, f.format,
+                f.family, f.localized_family, f.style, f.postscript_name,
+                f.active, f.session_only, f.is_variable, f.weight_class, f.is_italic,
+                f.glyph_count, f.char_count, f.cjk_count,
+                f.scripts_json, f.opentype_features_json, f.cmap_ranges_json,
+                ff.mtime_secs, ff.mtime_nanos, ff.updated_at
+             FROM faces f
+             JOIN font_files ff ON ff.normalized_path = f.normalized_path",
         )?;
 
         let rows = stmt.query_map([], |row| {
@@ -568,6 +1005,11 @@ impl StateDb {
             let char_count: i64 = row.get(14)?;
             let cjk_count: i64 = row.get(15)?;
             let scripts_json: String = row.get(16)?;
+            let features_json: String = row.get(17)?;
+            let cmap_json: String = row.get(18)?;
+            let mtime_secs: i64 = row.get(19)?;
+            let mtime_nanos: i64 = row.get(20)?;
+            let updated_at: String = row.get(21)?;
             Ok((
                 FaceSlim {
                     id: FaceId {
@@ -591,13 +1033,26 @@ impl StateDb {
                     scripts: Vec::new(),
                 },
                 scripts_json,
+                features_json,
+                cmap_json,
+                (mtime_secs, mtime_nanos.max(0) as u32),
+                updated_at,
             ))
         })?;
 
-        let mut all = Vec::new();
+        let mut matched: Vec<FaceRow> = Vec::new();
         for item in rows {
-            let (mut face, scripts_json) = item?;
+            let (mut face, scripts_json, features_json, cmap_json, mtime, updated_at) = item?;
             face.scripts = serde_json::from_str(&scripts_json).unwrap_or_default();
+            let features: Vec<String> = serde_json::from_str(&features_json).unwrap_or_default();
+            let cmap: Vec<(u32, u32)> = serde_json::from_str(&cmap_json).unwrap_or_default();
+
+            let fam_rec = family_map.get(&face.family).copied();
+            let verdict = fam_rec
+                .map(|r| r.summary.license_verdict)
+                .unwrap_or(LicenseVerdict::Unknown);
+            let family_face_count = fam_rec.map(|r| r.summary.face_count).unwrap_or(1);
+
             if let Some(ref fam) = filter.family
                 && !face.family.eq_ignore_ascii_case(fam)
             {
@@ -613,12 +1068,147 @@ impl StateDb {
             {
                 continue;
             }
-            all.push(face);
+            let scope_ok = match filter.scope {
+                FamilyScope::All => true,
+                FamilyScope::Favorites => fam_rec.is_some_and(|r| r.summary.favorite),
+                FamilyScope::RecentImports => {
+                    face.source == Source::Library
+                        && is_recent_timestamp(&updated_at, mtime.0, recent_cutoff)
+                }
+                FamilyScope::Active => face.active,
+                FamilyScope::SessionActive => face.active && face.session_only,
+                FamilyScope::Inactive => !face.active,
+                FamilyScope::System => face.source == Source::System,
+                FamilyScope::Collection(id) => {
+                    fam_rec.is_some_and(|r| r.collection_ids.contains(&id))
+                }
+                FamilyScope::Tag(id) => fam_rec.is_some_and(|r| r.tag_ids.contains(&id)),
+            };
+            if !scope_ok {
+                continue;
+            }
+            if let Some(ref q) = search_lc {
+                let hit = face.family.to_lowercase().contains(q)
+                    || face
+                        .localized_family
+                        .as_deref()
+                        .is_some_and(|loc| loc.to_lowercase().contains(q))
+                    || face
+                        .postscript_name
+                        .as_deref()
+                        .is_some_and(|ps| ps.to_lowercase().contains(q));
+                if !hit {
+                    continue;
+                }
+            }
+            if let Some(fmt) = filter.format
+                && face.format != fmt
+            {
+                continue;
+            }
+            if filter.variable_only && !face.is_variable {
+                continue;
+            }
+            if let Some(chars) = contains_chars
+                && !ranges_contain_all_chars(&cmap, chars)
+            {
+                continue;
+            }
+            if let Some(s) = script_q
+                && !matches_script(&face.scripts, s)
+            {
+                continue;
+            }
+            if let Some(feat) = feature_q
+                && !matches_opentype_feature(&features, feat)
+            {
+                continue;
+            }
+            if let Some(lic) = filter.license
+                && !lic.matches(verdict)
+            {
+                continue;
+            }
+
+            matched.push(FaceRow {
+                slim: face,
+                verdict,
+                family_face_count,
+                mtime,
+                updated_at,
+            });
         }
 
-        let total = all.len();
-        let page = all.into_iter().skip(offset).take(limit).collect();
-        Ok((page, total))
+        let mut coverage = LicenseCoverage::default();
+        for row in &matched {
+            coverage.record(1, row.verdict);
+        }
+
+        let cmp_face_base = |a: &FaceRow, b: &FaceRow| {
+            a.slim
+                .family
+                .to_lowercase()
+                .cmp(&b.slim.family.to_lowercase())
+                .then_with(|| a.slim.family.cmp(&b.slim.family))
+                .then_with(|| a.slim.weight_class.cmp(&b.slim.weight_class))
+                .then_with(|| {
+                    a.slim
+                        .style
+                        .to_lowercase()
+                        .cmp(&b.slim.style.to_lowercase())
+                })
+                .then_with(|| a.slim.id.index.cmp(&b.slim.id.index))
+        };
+
+        matched.sort_by(|a, b| match filter.sort {
+            SortOrder::NameAsc => cmp_face_base(a, b),
+            SortOrder::NameDesc => b
+                .slim
+                .family
+                .to_lowercase()
+                .cmp(&a.slim.family.to_lowercase())
+                .then_with(|| b.slim.family.cmp(&a.slim.family))
+                .then_with(|| a.slim.weight_class.cmp(&b.slim.weight_class))
+                .then_with(|| a.slim.id.index.cmp(&b.slim.id.index)),
+            SortOrder::FacesDesc => b
+                .family_face_count
+                .cmp(&a.family_face_count)
+                .then_with(|| cmp_face_base(a, b)),
+            SortOrder::RecentDesc => b
+                .mtime
+                .cmp(&a.mtime)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| cmp_face_base(a, b)),
+            SortOrder::ActiveFirst => b
+                .slim
+                .active
+                .cmp(&a.slim.active)
+                .then_with(|| cmp_face_base(a, b)),
+        });
+
+        let total = matched.len();
+        let items = matched
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|r| r.slim)
+            .collect();
+        Ok(FaceQueryResult {
+            items,
+            total,
+            coverage,
+        })
+    }
+
+    /// List slim **Face** records with optional filters and pagination.
+    pub fn list_faces(
+        &self,
+        filter: &FaceFilter,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<FaceSlim>, usize), DbError> {
+        let res = self.query_faces(filter, limit, offset)?;
+        Ok((res.items, res.total))
     }
 
     /// Compute aggregate counts for `status` and the sidebar badges.
@@ -629,29 +1219,53 @@ impl StateDb {
         let total_faces: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM faces", [], |row| row.get(0))?;
-        let trash_count: i64 =
-            self.conn
-                .query_row("SELECT COUNT(*) FROM trash_items", [], |row| row.get(0))?;
-
-        let families = self.load_all_families()?;
-        let total_families = families.len();
-        let active_families = families.iter().filter(|f| f.active_face_count > 0).count();
-        let inactive_families = total_families.saturating_sub(active_families);
-        let system_families = families
-            .iter()
-            .filter(|f| f.sources.contains(&Source::System))
-            .count();
-        let favorite_families = families.iter().filter(|f| f.favorite).count();
+        let scopes = self.scope_counts()?;
 
         Ok(DbCounts {
             total_files: total_files.max(0) as usize,
             total_faces: total_faces.max(0) as usize,
-            total_families,
-            active_families,
-            inactive_families,
-            system_families,
-            favorite_families,
-            trash_count: trash_count.max(0) as usize,
+            total_families: scopes.all,
+            active_families: scopes.active,
+            inactive_families: scopes.inactive,
+            system_families: scopes.system,
+            favorite_families: scopes.favorites,
+            trash_count: scopes.trash,
+        })
+    }
+
+    /// Compute live counts for all GUI browse scopes (including `RecentImports` & `SessionActive`).
+    pub fn scope_counts(&self) -> Result<ScopeCounts, DbError> {
+        let trash_count: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM trash_items", [], |row| row.get(0))?;
+        let families = self.load_all_family_records()?;
+
+        let all = families.len();
+        let favorites = families.iter().filter(|f| f.summary.favorite).count();
+        let recent_imports = families.iter().filter(|f| f.is_recent_import).count();
+        let active = families
+            .iter()
+            .filter(|f| f.summary.active_face_count > 0)
+            .count();
+        let session_active = families
+            .iter()
+            .filter(|f| f.session_active_face_count > 0)
+            .count();
+        let inactive = all.saturating_sub(active);
+        let system = families
+            .iter()
+            .filter(|f| f.summary.sources.contains(&Source::System))
+            .count();
+
+        Ok(ScopeCounts {
+            all,
+            favorites,
+            recent_imports,
+            active,
+            session_active,
+            inactive,
+            system,
+            trash: trash_count.max(0) as usize,
         })
     }
 
@@ -668,13 +1282,14 @@ impl StateDb {
         Ok(found.is_some())
     }
 
-    fn load_all_families(&self) -> Result<Vec<FamilySummary>, DbError> {
-        // Load curation map.
+    fn load_all_family_records(&self) -> Result<Vec<FamilyRecord>, DbError> {
+        // Load curation map (manual override always wins over auto verdict).
         let mut curation: HashMap<String, (bool, u8, LicenseVerdict, LicenseSource)> =
             HashMap::new();
         {
             let mut stmt = self.conn.prepare(
-                "SELECT family, favorite, rating, license_verdict, license_source FROM family_curation",
+                "SELECT family, favorite, rating, license_verdict, license_source, license_override
+                 FROM family_curation",
             )?;
             let rows = stmt.query_map([], |row| {
                 let family: String = row.get(0)?;
@@ -682,13 +1297,21 @@ impl StateDb {
                 let rating: i64 = row.get(2)?;
                 let verdict: String = row.get(3)?;
                 let source: String = row.get(4)?;
+                let override_v: Option<String> = row.get(5)?;
+                let (eff_verdict, eff_source) = match override_v {
+                    Some(ov) => (LicenseVerdict::parse(&ov), LicenseSource::Manual),
+                    None => (
+                        LicenseVerdict::parse(&verdict),
+                        LicenseSource::parse(&source),
+                    ),
+                };
                 Ok((
                     family,
                     (
                         favorite != 0,
                         rating.clamp(0, 5) as u8,
-                        LicenseVerdict::parse(&verdict),
-                        LicenseSource::parse(&source),
+                        eff_verdict,
+                        eff_source,
                     ),
                 ))
             })?;
@@ -698,47 +1321,85 @@ impl StateDb {
             }
         }
 
-        // Load tags map.
+        // Load tags map (names and tag IDs).
         let mut family_tags: HashMap<String, Vec<String>> = HashMap::new();
+        let mut family_tag_ids: HashMap<String, HashSet<i64>> = HashMap::new();
         {
             let mut stmt = self.conn.prepare(
-                "SELECT ft.family, t.name
+                "SELECT ft.family, t.id, t.name
                  FROM family_tags ft
                  JOIN tags t ON t.id = ft.tag_id
                  ORDER BY t.name COLLATE NOCASE ASC",
             )?;
             let rows = stmt.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
             })?;
             for r in rows {
-                let (fam, tag) = r?;
-                family_tags
-                    .entry(fam.trim().to_lowercase())
+                let (fam, tag_id, tag) = r?;
+                let norm = fam.trim().to_lowercase();
+                family_tag_ids
+                    .entry(norm.clone())
                     .or_default()
-                    .push(tag);
+                    .insert(tag_id);
+                family_tags.entry(norm).or_default().push(tag);
             }
         }
 
-        // Aggregate faces by family name.
+        // Load collection memberships.
+        let mut family_collections: HashMap<String, HashSet<i64>> = HashMap::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT family, collection_id FROM collection_families")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for r in rows {
+                let (fam, col_id) = r?;
+                family_collections
+                    .entry(fam.trim().to_lowercase())
+                    .or_default()
+                    .insert(col_id);
+            }
+        }
+
+        let recent_cutoff = Utc::now() - Duration::days(RECENT_IMPORT_WINDOW_DAYS);
+
         struct Acc {
             family: String,
             localized_family: Option<String>,
             face_count: usize,
             active_face_count: usize,
+            session_active_face_count: usize,
             sources: BTreeSet<Source>,
             formats: BTreeSet<FontFormat>,
             has_variable: bool,
             sample_face_id: FaceId,
             sample_score: i32,
+            postscript_names: BTreeSet<String>,
+            scripts: BTreeSet<String>,
+            opentype_features: BTreeSet<String>,
+            cmap_ranges: Vec<(u32, u32)>,
+            max_mtime: (i64, u32),
+            max_updated_at: String,
+            is_recent_import: bool,
         }
 
         let mut grouped: HashMap<String, Acc> = HashMap::new();
         {
             let mut stmt = self.conn.prepare(
                 "SELECT
-                    family, localized_family, original_path, face_index,
-                    source, format, active, is_variable, weight_class, is_italic
-                 FROM faces",
+                    f.family, f.localized_family, f.original_path, f.face_index,
+                    f.source, f.format, f.active, f.session_only, f.is_variable,
+                    f.weight_class, f.is_italic, f.postscript_name,
+                    f.scripts_json, f.opentype_features_json, f.cmap_ranges_json,
+                    ff.mtime_secs, ff.mtime_nanos, ff.updated_at
+                 FROM faces f
+                 JOIN font_files ff ON ff.normalized_path = f.normalized_path",
             )?;
             let rows = stmt.query_map([], |row| {
                 let family: String = row.get(0)?;
@@ -748,9 +1409,17 @@ impl StateDb {
                 let source_s: String = row.get(4)?;
                 let format_s: String = row.get(5)?;
                 let active: i32 = row.get(6)?;
-                let is_variable: i32 = row.get(7)?;
-                let weight_class: i64 = row.get(8)?;
-                let is_italic: i32 = row.get(9)?;
+                let session_only: i32 = row.get(7)?;
+                let is_variable: i32 = row.get(8)?;
+                let weight_class: i64 = row.get(9)?;
+                let is_italic: i32 = row.get(10)?;
+                let postscript_name: Option<String> = row.get(11)?;
+                let scripts_json: String = row.get(12)?;
+                let features_json: String = row.get(13)?;
+                let cmap_json: String = row.get(14)?;
+                let mtime_secs: i64 = row.get(15)?;
+                let mtime_nanos: i64 = row.get(16)?;
+                let updated_at: String = row.get(17)?;
                 Ok((
                     family,
                     localized_family,
@@ -761,9 +1430,16 @@ impl StateDb {
                     Source::parse(&source_s).unwrap_or(Source::Library),
                     FontFormat::parse(&format_s).unwrap_or(FontFormat::Ttf),
                     active != 0,
+                    session_only != 0,
                     is_variable != 0,
                     weight_class as i32,
                     is_italic != 0,
+                    postscript_name,
+                    scripts_json,
+                    features_json,
+                    cmap_json,
+                    (mtime_secs, mtime_nanos.max(0) as u32),
+                    updated_at,
                 ))
             })?;
 
@@ -775,26 +1451,45 @@ impl StateDb {
                     source,
                     format,
                     active,
+                    session_only,
                     is_variable,
                     weight_class,
                     is_italic,
+                    postscript_name,
+                    scripts_json,
+                    features_json,
+                    cmap_json,
+                    mtime,
+                    updated_at,
                 ) = r?;
-                // Prefer non-italic Regular (weight ~400) as sample face.
+
                 let score = (weight_class - 400).abs() + if is_italic { 1000 } else { 0 };
                 let entry = grouped.entry(family.clone()).or_insert_with(|| Acc {
                     family,
                     localized_family: localized_family.clone(),
                     face_count: 0,
                     active_face_count: 0,
+                    session_active_face_count: 0,
                     sources: BTreeSet::new(),
                     formats: BTreeSet::new(),
                     has_variable: false,
                     sample_face_id: face_id.clone(),
                     sample_score: score,
+                    postscript_names: BTreeSet::new(),
+                    scripts: BTreeSet::new(),
+                    opentype_features: BTreeSet::new(),
+                    cmap_ranges: Vec::new(),
+                    max_mtime: mtime,
+                    max_updated_at: updated_at.clone(),
+                    is_recent_import: false,
                 });
+
                 entry.face_count += 1;
                 if active {
                     entry.active_face_count += 1;
+                    if session_only {
+                        entry.session_active_face_count += 1;
+                    }
                 }
                 entry.sources.insert(source);
                 entry.formats.insert(format);
@@ -806,10 +1501,35 @@ impl StateDb {
                     entry.sample_face_id = face_id;
                     entry.sample_score = score;
                 }
+                if let Some(ps) = postscript_name
+                    && !ps.trim().is_empty()
+                {
+                    entry.postscript_names.insert(ps);
+                }
+                if let Ok(scripts) = serde_json::from_str::<Vec<String>>(&scripts_json) {
+                    entry.scripts.extend(scripts);
+                }
+                if let Ok(features) = serde_json::from_str::<Vec<String>>(&features_json) {
+                    entry.opentype_features.extend(features);
+                }
+                if let Ok(ranges) = serde_json::from_str::<Vec<(u32, u32)>>(&cmap_json) {
+                    entry.cmap_ranges.extend(ranges);
+                }
+                if mtime > entry.max_mtime {
+                    entry.max_mtime = mtime;
+                }
+                if updated_at > entry.max_updated_at {
+                    entry.max_updated_at = updated_at.clone();
+                }
+                if source == Source::Library
+                    && is_recent_timestamp(&updated_at, mtime.0, recent_cutoff)
+                {
+                    entry.is_recent_import = true;
+                }
             }
         }
 
-        let mut families: Vec<FamilySummary> = grouped
+        let mut records: Vec<FamilyRecord> = grouped
             .into_values()
             .map(|acc| {
                 let norm_family = acc.family.trim().to_lowercase();
@@ -818,30 +1538,101 @@ impl StateDb {
                     .copied()
                     .unwrap_or((false, 0, LicenseVerdict::Unknown, LicenseSource::Auto));
                 let tags = family_tags.remove(&norm_family).unwrap_or_default();
-                FamilySummary {
-                    family: acc.family,
-                    localized_family: acc.localized_family,
-                    face_count: acc.face_count,
-                    active_face_count: acc.active_face_count,
-                    sources: acc.sources.into_iter().collect(),
-                    formats: acc.formats.into_iter().collect(),
-                    has_variable: acc.has_variable,
-                    favorite,
-                    rating,
-                    license_verdict,
-                    license_source,
-                    tags,
-                    sample_face_id: acc.sample_face_id,
+                let tag_ids = family_tag_ids.remove(&norm_family).unwrap_or_default();
+                let collection_ids = family_collections.remove(&norm_family).unwrap_or_default();
+                FamilyRecord {
+                    summary: FamilySummary {
+                        family: acc.family,
+                        localized_family: acc.localized_family,
+                        face_count: acc.face_count,
+                        active_face_count: acc.active_face_count,
+                        sources: acc.sources.into_iter().collect(),
+                        formats: acc.formats.into_iter().collect(),
+                        has_variable: acc.has_variable,
+                        favorite,
+                        rating,
+                        license_verdict,
+                        license_source,
+                        tags,
+                        sample_face_id: acc.sample_face_id,
+                    },
+                    session_active_face_count: acc.session_active_face_count,
+                    postscript_names: acc.postscript_names.into_iter().collect(),
+                    scripts: acc.scripts.into_iter().collect(),
+                    opentype_features: acc.opentype_features.into_iter().collect(),
+                    cmap_ranges: merge_cmap_ranges(acc.cmap_ranges),
+                    max_mtime: acc.max_mtime,
+                    max_updated_at: acc.max_updated_at,
+                    is_recent_import: acc.is_recent_import,
+                    collection_ids,
+                    tag_ids,
                 }
             })
             .collect();
 
-        families.sort_by(|a, b| {
-            a.family
-                .to_lowercase()
-                .cmp(&b.family.to_lowercase())
-                .then_with(|| a.family.cmp(&b.family))
-        });
-        Ok(families)
+        sort_family_records(&mut records, SortOrder::NameAsc);
+        Ok(records)
     }
+}
+
+struct FamilyRecord {
+    summary: FamilySummary,
+    session_active_face_count: usize,
+    postscript_names: Vec<String>,
+    scripts: Vec<String>,
+    opentype_features: Vec<String>,
+    cmap_ranges: Vec<(u32, u32)>,
+    max_mtime: (i64, u32),
+    max_updated_at: String,
+    is_recent_import: bool,
+    collection_ids: HashSet<i64>,
+    tag_ids: HashSet<i64>,
+}
+
+fn sort_family_records(records: &mut [FamilyRecord], sort: SortOrder) {
+    let cmp_name_asc = |a: &FamilyRecord, b: &FamilyRecord| {
+        a.summary
+            .family
+            .to_lowercase()
+            .cmp(&b.summary.family.to_lowercase())
+            .then_with(|| a.summary.family.cmp(&b.summary.family))
+    };
+    records.sort_by(|a, b| match sort {
+        SortOrder::NameAsc => cmp_name_asc(a, b),
+        SortOrder::NameDesc => b
+            .summary
+            .family
+            .to_lowercase()
+            .cmp(&a.summary.family.to_lowercase())
+            .then_with(|| b.summary.family.cmp(&a.summary.family)),
+        SortOrder::FacesDesc => b
+            .summary
+            .face_count
+            .cmp(&a.summary.face_count)
+            .then_with(|| cmp_name_asc(a, b)),
+        SortOrder::RecentDesc => b
+            .max_mtime
+            .cmp(&a.max_mtime)
+            .then_with(|| b.max_updated_at.cmp(&a.max_updated_at))
+            .then_with(|| cmp_name_asc(a, b)),
+        SortOrder::ActiveFirst => b
+            .summary
+            .is_active()
+            .cmp(&a.summary.is_active())
+            .then_with(|| {
+                b.summary
+                    .active_face_count
+                    .cmp(&a.summary.active_face_count)
+            })
+            .then_with(|| cmp_name_asc(a, b)),
+    });
+}
+
+fn is_recent_timestamp(updated_at: &str, mtime_secs: i64, cutoff: DateTime<Utc>) -> bool {
+    if let Ok(dt) = DateTime::parse_from_rfc3339(updated_at)
+        && dt.with_timezone(&Utc) >= cutoff
+    {
+        return true;
+    }
+    mtime_secs >= cutoff.timestamp()
 }

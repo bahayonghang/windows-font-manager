@@ -15,6 +15,7 @@ use thiserror::Error;
 use walkdir::WalkDir;
 
 use crate::db::{DbError, ScannedFileRecord, StateDb};
+use crate::license::assess_family_license;
 use crate::model::{Config, Face, FaceId, FontFormat, ScanError, ScanReport, Source};
 use crate::parser::parse_font_bytes;
 use crate::paths::normalize_path_key;
@@ -235,6 +236,14 @@ pub fn scan_sources(
     }
 
     let removed_files = db.remove_missing_files(&seen_keys)?;
+    let excluded_roots: Vec<PathBuf> = sources.iter().map(|s| s.path.clone()).collect();
+    let family_inputs = db.load_family_license_inputs()?;
+    let mut assessments = Vec::with_capacity(family_inputs.len());
+    for (family, inputs) in family_inputs {
+        let assessment = assess_family_license(&inputs, &excluded_roots);
+        assessments.push((family, assessment));
+    }
+    db.upsert_auto_license_verdicts(&assessments)?;
     let counts = db.status_counts()?;
     Ok(ScanReport {
         total_files,

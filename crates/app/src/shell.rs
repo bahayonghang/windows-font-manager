@@ -11,8 +11,9 @@ use std::sync::Arc;
 
 use font_core::activator::ActivationMode;
 use font_core::curation::{CollectionRecord, TagRecord, normalize_family_key};
-use font_core::db::{FamilyFilter, FamilyScope};
-use font_core::model::{AppearanceConfig, FamilySummary, StatusSummary, TagColorKey};
+use font_core::db::FamilyScope;
+use font_core::model::{AppearanceConfig, FamilySummary, FontFormat, StatusSummary, TagColorKey};
+use font_core::query::{LicenseCoverage, LicenseFilter, ScopeCounts, SortOrder};
 use font_core::raster::{DEFAULT_CJK_PREVIEW_TEXT, DEFAULT_LATIN_PREVIEW_TEXT};
 use font_core::snapshot::{SnapshotApplyMode, SnapshotSummary};
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -30,6 +31,7 @@ use crate::theme::{self, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, TypeS
 use crate::views::collections::{
     CurationModalKind, render_collections_section, render_curation_modal, render_tags_section,
 };
+use crate::views::filter_popover::{FilterState, render_filter_popover, render_sort_popover};
 use crate::views::snapshots::render_snapshots_section;
 use crate::views::toolbar::{MAX_PREVIEW_SIZE, MIN_PREVIEW_SIZE, render_toolbar};
 use crate::views::trash::{
@@ -43,17 +45,21 @@ use crate::views::{ViewMode, font_grid, font_list, render_preview_slot};
 pub enum Nav {
     Library,
     Favorites,
+    RecentImports,
     Active,
+    SessionActive,
     Inactive,
     System,
     Trash,
 }
 
 impl Nav {
-    const BROWSE: [Nav; 5] = [
+    const BROWSE: [Nav; 7] = [
         Nav::Library,
         Nav::Favorites,
+        Nav::RecentImports,
         Nav::Active,
+        Nav::SessionActive,
         Nav::Inactive,
         Nav::System,
     ];
@@ -62,7 +68,9 @@ impl Nav {
         match self {
             Nav::Library => "全部字体",
             Nav::Favorites => "收藏",
+            Nav::RecentImports => "最近导入",
             Nav::Active => "已激活",
+            Nav::SessionActive => "会话激活",
             Nav::Inactive => "已停用",
             Nav::System => "系统字体",
             Nav::Trash => "回收站",
@@ -73,7 +81,9 @@ impl Nav {
         match self {
             Nav::Library => "nav-library",
             Nav::Favorites => "nav-favorites",
+            Nav::RecentImports => "nav-recent-imports",
             Nav::Active => "nav-active",
+            Nav::SessionActive => "nav-session-active",
             Nav::Inactive => "nav-inactive",
             Nav::System => "nav-system",
             Nav::Trash => "nav-trash",
@@ -84,21 +94,25 @@ impl Nav {
         match self {
             Nav::Library => Some(FamilyScope::All),
             Nav::Favorites => Some(FamilyScope::Favorites),
+            Nav::RecentImports => Some(FamilyScope::RecentImports),
             Nav::Active => Some(FamilyScope::Active),
+            Nav::SessionActive => Some(FamilyScope::SessionActive),
             Nav::Inactive => Some(FamilyScope::Inactive),
             Nav::System => Some(FamilyScope::System),
             Nav::Trash => None,
         }
     }
 
-    fn count(self, status: &StatusSummary) -> usize {
+    fn count(self, counts: &ScopeCounts) -> usize {
         match self {
-            Nav::Library => status.total_families,
-            Nav::Favorites => status.favorite_families,
-            Nav::Active => status.active_families,
-            Nav::Inactive => status.inactive_families,
-            Nav::System => status.system_families,
-            Nav::Trash => status.trash_count,
+            Nav::Library => counts.all,
+            Nav::Favorites => counts.favorites,
+            Nav::RecentImports => counts.recent_imports,
+            Nav::Active => counts.active,
+            Nav::SessionActive => counts.session_active,
+            Nav::Inactive => counts.inactive,
+            Nav::System => counts.system,
+            Nav::Trash => counts.trash,
         }
     }
 }
@@ -106,10 +120,12 @@ impl Nav {
 /// Snapshot loaded from `FontService` for one UI view state.
 struct LoadedSnapshot {
     status: StatusSummary,
+    scope_counts: ScopeCounts,
     families: Vec<FamilySummary>,
     collections: Vec<CollectionRecord>,
     tags: Vec<TagRecord>,
     snapshots: Vec<SnapshotSummary>,
+    coverage: LicenseCoverage,
 }
 
 /// Page through `FontService::list_families` without bypassing service limits.
@@ -117,18 +133,21 @@ fn load_snapshot(
     service: &FontService,
     nav: Nav,
     search: &str,
+    filter_state: &FilterState,
 ) -> Result<LoadedSnapshot, ServiceError> {
-    load_snapshot_filtered(service, nav, search, None, None)
+    load_snapshot_filtered(service, nav, search, filter_state, None, None)
 }
 
 fn load_snapshot_filtered(
     service: &FontService,
     nav: Nav,
     search: &str,
+    filter_state: &FilterState,
     collection_filter: Option<&str>,
     tag_filter: Option<&str>,
 ) -> Result<LoadedSnapshot, ServiceError> {
     let status = service.status()?;
+    let scope_counts = service.scope_counts()?;
     let collections = service.list_collections().unwrap_or_default();
     let tags = service.list_tags().unwrap_or_default();
     let snapshots = service
@@ -139,33 +158,31 @@ fn load_snapshot_filtered(
     let Some(scope) = nav.scope() else {
         return Ok(LoadedSnapshot {
             status,
+            scope_counts,
             families: Vec::new(),
             collections,
             tags,
             snapshots,
+            coverage: LicenseCoverage::default(),
         });
     };
 
-    let filter = FamilyFilter {
-        scope,
-        search: if search.trim().is_empty() {
-            None
-        } else {
-            Some(search.trim().to_owned())
-        },
-    };
+    let filter = filter_state.to_family_filter(scope, search);
 
     let mut families = Vec::new();
     let mut offset = 0usize;
-    loop {
+    let coverage = loop {
         let page =
             service.list_families(&filter, PageParams::new(Some(MAX_LIMIT), Some(offset)))?;
-        families.extend(page.items);
-        match page.next_offset {
-            Some(next) if page.has_more => offset = next,
-            _ => break,
+        let cov = page.coverage;
+        let has_more = page.has_more;
+        let next_offset = page.next_offset;
+        families.extend(page.into_items());
+        match next_offset {
+            Some(next) if has_more => offset = next,
+            _ => break cov,
         }
-    }
+    };
 
     if let Some(col_name) = collection_filter
         && let Some(col) = collections
@@ -186,10 +203,12 @@ fn load_snapshot_filtered(
 
     Ok(LoadedSnapshot {
         status,
+        scope_counts,
         families,
         collections,
         tags,
         snapshots,
+        coverage,
     })
 }
 
@@ -202,8 +221,19 @@ pub struct AppShell {
     preview_text: String,
     size_slider: Entity<SliderState>,
     preview_size: f32,
+    filter_state: FilterState,
+    contains_chars_input: Entity<InputState>,
+    opentype_feature_input: Entity<InputState>,
+    filter_popover_anchor: Option<Point<Pixels>>,
+    sort_popover_anchor: Option<Point<Pixels>>,
+    filter_popover_focus: FocusHandle,
+    sort_popover_focus: FocusHandle,
+    filter_trigger_focus: FocusHandle,
+    sort_trigger_focus: FocusHandle,
     service: Option<Arc<FontService>>,
     status: StatusSummary,
+    scope_counts: ScopeCounts,
+    coverage: LicenseCoverage,
     families: Vec<FamilySummary>,
     collections: Vec<CollectionRecord>,
     tags: Vec<TagRecord>,
@@ -225,6 +255,8 @@ pub struct AppShell {
     _search_sub: Subscription,
     _preview_sub: Subscription,
     _slider_sub: Subscription,
+    _contains_chars_sub: Subscription,
+    _opentype_feature_sub: Subscription,
 }
 
 impl AppShell {
@@ -233,37 +265,44 @@ impl AppShell {
         let initial_dark = cx.global::<UiTheme>().tokens.mode.is_dark();
         material::sync_dwm_dark_mode(window, initial_dark);
 
+        let initial_filter = FilterState::default();
         let (
             service,
             status,
+            scope_counts,
             families,
             collections,
             tags,
             snapshots,
+            coverage,
             last_error,
             initial_appearance,
         ) = match FontService::open_default() {
             Ok(svc) => {
                 let appearance_cfg = svc.config().appearance.clone();
                 let svc = Arc::new(svc);
-                match load_snapshot(&svc, Nav::Library, "") {
+                match load_snapshot(&svc, Nav::Library, "", &initial_filter) {
                     Ok(snap) => (
                         Some(svc),
                         snap.status,
+                        snap.scope_counts,
                         snap.families,
                         snap.collections,
                         snap.tags,
                         snap.snapshots,
+                        snap.coverage,
                         None,
                         appearance_cfg,
                     ),
                     Err(err) => (
                         Some(svc),
                         StatusSummary::default(),
+                        ScopeCounts::default(),
                         Vec::new(),
                         Vec::new(),
                         Vec::new(),
                         Vec::new(),
+                        LicenseCoverage::default(),
                         Some(err.to_string()),
                         appearance_cfg,
                     ),
@@ -272,10 +311,12 @@ impl AppShell {
             Err(err) => (
                 None,
                 StatusSummary::default(),
+                ScopeCounts::default(),
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
                 Vec::new(),
+                LicenseCoverage::default(),
                 Some(err.to_string()),
                 AppearanceConfig::default(),
             ),
@@ -285,13 +326,17 @@ impl AppShell {
         let initial_preview_size =
             (initial_appearance.preview_size as f32).clamp(MIN_PREVIEW_SIZE, MAX_PREVIEW_SIZE);
 
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索字体名称"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索字体 / PostScript"));
         let modal_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入名称…"));
         let preview_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("输入预览文本…")
                 .default_value(initial_preview_text.clone())
         });
+        let contains_chars_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("例如：永和九年"));
+        let opentype_feature_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("例如：liga, tnum, smcp"));
         let size_slider = cx.new(|_| {
             SliderState::new()
                 .min(MIN_PREVIEW_SIZE)
@@ -329,6 +374,30 @@ impl AppShell {
                 cx.notify();
             }
         });
+
+        let contains_chars_sub = cx.subscribe(
+            &contains_chars_input,
+            |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.filter_state.contains_chars = input.read(cx).value().to_string();
+                    this.reload_cached();
+                    this.preview_cache.bump_generation();
+                    cx.notify();
+                }
+            },
+        );
+
+        let opentype_feature_sub = cx.subscribe(
+            &opentype_feature_input,
+            |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.filter_state.opentype_feature = input.read(cx).value().to_string();
+                    this.reload_cached();
+                    this.preview_cache.bump_generation();
+                    cx.notify();
+                }
+            },
+        );
 
         let slider_sub = cx.subscribe(&size_slider, |this, _, event: &SliderEvent, cx| {
             let next_val = match event {
@@ -386,8 +455,19 @@ impl AppShell {
             preview_text: initial_preview_text,
             size_slider,
             preview_size: initial_preview_size,
+            filter_state: initial_filter,
+            contains_chars_input,
+            opentype_feature_input,
+            filter_popover_anchor: None,
+            sort_popover_anchor: None,
+            filter_popover_focus: cx.focus_handle(),
+            sort_popover_focus: cx.focus_handle(),
+            filter_trigger_focus: cx.focus_handle(),
+            sort_trigger_focus: cx.focus_handle(),
             service,
             status,
+            scope_counts,
+            coverage,
             families,
             collections,
             tags,
@@ -409,6 +489,8 @@ impl AppShell {
             _search_sub: search_sub,
             _preview_sub: preview_sub,
             _slider_sub: slider_sub,
+            _contains_chars_sub: contains_chars_sub,
+            _opentype_feature_sub: opentype_feature_sub,
         };
         shell.start_background_scan(cx);
         shell
@@ -887,6 +969,110 @@ impl AppShell {
         }
     }
 
+    pub fn toggle_filter_popover(
+        &mut self,
+        click_pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sort_popover_anchor = None;
+        if self.filter_popover_anchor.is_some() {
+            self.filter_popover_anchor = None;
+        } else {
+            self.filter_popover_anchor = Some(Point::new(click_pos.x, click_pos.y + px(16.)));
+            window.focus(&self.filter_popover_focus, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_sort_popover(
+        &mut self,
+        click_pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.filter_popover_anchor = None;
+        if self.sort_popover_anchor.is_some() {
+            self.sort_popover_anchor = None;
+        } else {
+            self.sort_popover_anchor = Some(Point::new(click_pos.x, click_pos.y + px(16.)));
+            window.focus(&self.sort_popover_focus, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn close_popovers(&mut self, cx: &mut Context<Self>) {
+        if self.filter_popover_anchor.is_some() || self.sort_popover_anchor.is_some() {
+            self.filter_popover_anchor = None;
+            self.sort_popover_anchor = None;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_format_filter(&mut self, fmt: FontFormat, cx: &mut Context<Self>) {
+        self.filter_state.format = if self.filter_state.format == Some(fmt) {
+            None
+        } else {
+            Some(fmt)
+        };
+        self.reload_cached();
+        self.preview_cache.bump_generation();
+        cx.notify();
+    }
+
+    pub fn toggle_variable_filter(&mut self, cx: &mut Context<Self>) {
+        self.filter_state.variable_only = !self.filter_state.variable_only;
+        self.reload_cached();
+        self.preview_cache.bump_generation();
+        cx.notify();
+    }
+
+    pub fn toggle_script_filter(&mut self, script: &'static str, cx: &mut Context<Self>) {
+        let already = self
+            .filter_state
+            .script
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case(script));
+        self.filter_state.script = if already {
+            None
+        } else {
+            Some(script.to_owned())
+        };
+        self.reload_cached();
+        self.preview_cache.bump_generation();
+        cx.notify();
+    }
+
+    pub fn toggle_license_filter(&mut self, license: LicenseFilter, cx: &mut Context<Self>) {
+        self.filter_state.license = if self.filter_state.license == Some(license) {
+            None
+        } else {
+            Some(license)
+        };
+        self.reload_cached();
+        self.preview_cache.bump_generation();
+        cx.notify();
+    }
+
+    pub fn set_sort_order(&mut self, order: SortOrder, cx: &mut Context<Self>) {
+        self.filter_state.sort = order;
+        self.sort_popover_anchor = None;
+        self.reload_cached();
+        self.preview_cache.bump_generation();
+        cx.notify();
+    }
+
+    pub fn clear_all_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter_state.clear_filters();
+        self.contains_chars_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.opentype_feature_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.reload_cached();
+        self.preview_cache.bump_generation();
+        cx.notify();
+    }
+
     /// Resolve effective Preview text: user input if non-empty, otherwise script-aware default.
     pub fn effective_preview_text(&self, family: &FamilySummary) -> String {
         let trimmed = self.preview_text.trim();
@@ -938,15 +1124,18 @@ impl AppShell {
             svc,
             self.nav,
             &self.search_query,
+            &self.filter_state,
             self.active_collection_filter.as_deref(),
             self.active_tag_filter.as_deref(),
         ) {
             Ok(snap) => {
                 self.status = snap.status;
+                self.scope_counts = snap.scope_counts;
                 self.families = snap.families;
                 self.collections = snap.collections;
                 self.tags = snap.tags;
                 self.snapshots = snap.snapshots;
+                self.coverage = snap.coverage;
                 if self
                     .selected_family
                     .as_deref()
@@ -1002,7 +1191,7 @@ impl AppShell {
         let t = cx.global::<UiTheme>().tokens;
         let selected = self.nav == nav;
         let hover = t.hover.color();
-        let count = nav.count(&self.status);
+        let count = nav.count(&self.scope_counts);
         div()
             .id(nav.id())
             .relative()
@@ -1129,8 +1318,11 @@ impl AppShell {
             )
         } else if self.scanning {
             ("正在扫描字体", "正在索引系统、用户与字体库目录，请稍候…")
-        } else if !self.search_query.trim().is_empty() {
-            ("没有匹配的字体", "尝试更换搜索词或切换左侧筛选分组。")
+        } else if !self.search_query.trim().is_empty() || self.filter_state.has_active_filters() {
+            (
+                "没有匹配的字体",
+                "尝试更换搜索词、放宽多维筛选条件或切换左侧浏览分组。",
+            )
         } else {
             (
                 "还没有字体",
@@ -1417,9 +1609,36 @@ impl Render for AppShell {
             self.preview_size,
             self.view_mode,
             self.scanning,
+            self.filter_state.active_filter_count(),
+            self.filter_popover_anchor.is_some(),
+            self.filter_state.sort,
+            self.sort_popover_anchor.is_some(),
+            &self.filter_trigger_focus,
+            &self.sort_trigger_focus,
             cx,
         );
         let content = self.content_area(window, cx);
+        let filter_popover = self.filter_popover_anchor.map(|anchor| {
+            render_filter_popover(
+                anchor,
+                self.filter_popover_focus.clone(),
+                self.filter_trigger_focus.clone(),
+                &self.filter_state,
+                self.coverage,
+                &self.contains_chars_input,
+                &self.opentype_feature_input,
+                cx,
+            )
+        });
+        let sort_popover = self.sort_popover_anchor.map(|anchor| {
+            render_sort_popover(
+                anchor,
+                self.sort_popover_focus.clone(),
+                self.sort_trigger_focus.clone(),
+                self.filter_state.sort,
+                cx,
+            )
+        });
 
         let confirm_dialog = render_trash_confirm_dialog(self, cx);
         let modal = self
@@ -1477,6 +1696,8 @@ impl Render for AppShell {
             )
             .when_some(confirm_dialog, |el, dlg| el.child(dlg))
             .when_some(modal, |el, dialog| el.child(dialog))
+            .when_some(filter_popover, |el, pop| el.child(pop))
+            .when_some(sort_popover, |el, pop| el.child(pop))
     }
 }
 
@@ -1485,15 +1706,17 @@ mod tests {
     use std::fs;
     use std::sync::Arc;
 
-    use font_core::activator::InMemoryFontActivator;
+    use font_core::activator::{ActivationMode, InMemoryFontActivator};
     use font_core::model::{Source, TagColorKey};
     use font_core::paths::DataRoot;
+    use font_core::query::{LicenseFilter, SortOrder};
     use font_core::scanner::ScanSourceDir;
     use font_core::test_fixtures::{TestFontSpec, build_ttf};
     use tempfile::TempDir;
     use wfm::FontService;
 
     use super::{Nav, load_snapshot, load_snapshot_filtered};
+    use crate::views::filter_popover::FilterState;
 
     #[test]
     fn load_snapshot_reads_real_scanned_families_and_sidebar_counts() {
@@ -1535,14 +1758,29 @@ mod tests {
         .unwrap();
         svc.scan().unwrap();
 
-        let all = load_snapshot(&svc, Nav::Library, "").unwrap();
-        assert_eq!(Nav::Library.count(&all.status), 2);
-        assert_eq!(Nav::System.count(&all.status), 1);
-        assert_eq!(Nav::Active.count(&all.status), 1);
-        assert_eq!(Nav::Inactive.count(&all.status), 1);
+        let default_filter = FilterState::default();
+        let all = load_snapshot(&svc, Nav::Library, "", &default_filter).unwrap();
+        assert_eq!(Nav::Library.count(&all.scope_counts), 2);
+        assert_eq!(Nav::RecentImports.count(&all.scope_counts), 1);
+        assert_eq!(Nav::System.count(&all.scope_counts), 1);
+        assert_eq!(Nav::Active.count(&all.scope_counts), 1);
+        assert_eq!(Nav::SessionActive.count(&all.scope_counts), 0);
+        assert_eq!(Nav::Inactive.count(&all.scope_counts), 1);
         assert_eq!(all.families.len(), 2);
+        assert_eq!(
+            all.coverage.classified + all.coverage.unclassified,
+            all.coverage.faces
+        );
 
-        let searched = load_snapshot(&svc, Nav::Library, "定制").unwrap();
+        // Session activate CustomFont and verify live SessionActive scope count.
+        svc.activate_fonts(&["CustomFont".into()], ActivationMode::Session)
+            .unwrap();
+        let session = load_snapshot(&svc, Nav::SessionActive, "", &default_filter).unwrap();
+        assert_eq!(Nav::SessionActive.count(&session.scope_counts), 1);
+        assert_eq!(session.families.len(), 1);
+        assert_eq!(session.families[0].family, "CustomFont");
+
+        let searched = load_snapshot(&svc, Nav::Library, "定制", &default_filter).unwrap();
         assert_eq!(searched.families.len(), 1);
         assert_eq!(searched.families[0].family, "CustomFont");
         assert!(searched.families[0].has_variable);
@@ -1553,14 +1791,40 @@ mod tests {
         svc.create_tag("Display", TagColorKey::Amber).unwrap();
         svc.attach_tag("CustomFont", "Display").unwrap();
 
-        let by_col = load_snapshot_filtered(&svc, Nav::Library, "", Some("Poster"), None).unwrap();
+        let by_col = load_snapshot_filtered(
+            &svc,
+            Nav::Library,
+            "",
+            &default_filter,
+            Some("Poster"),
+            None,
+        )
+        .unwrap();
         assert_eq!(by_col.families.len(), 1);
         assert_eq!(by_col.families[0].family, "CustomFont");
         assert_eq!(by_col.collections.len(), 1);
 
-        let by_tag = load_snapshot_filtered(&svc, Nav::Library, "", None, Some("Display")).unwrap();
+        let by_tag = load_snapshot_filtered(
+            &svc,
+            Nav::Library,
+            "",
+            &default_filter,
+            None,
+            Some("Display"),
+        )
+        .unwrap();
         assert_eq!(by_tag.families.len(), 1);
         assert_eq!(by_tag.families[0].family, "CustomFont");
         assert_eq!(by_tag.tags.len(), 1);
+
+        let free_desc = FilterState {
+            license: Some(LicenseFilter::Free),
+            sort: SortOrder::NameDesc,
+            ..Default::default()
+        };
+        assert_eq!(free_desc.active_filter_count(), 1);
+        let filtered = load_snapshot(&svc, Nav::Library, "", &free_desc).unwrap();
+        assert_eq!(filtered.families.len(), 2);
+        assert_eq!(filtered.families[0].family, "SysFont");
     }
 }

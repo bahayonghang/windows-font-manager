@@ -15,11 +15,13 @@ use font_core::curation::{
 };
 use font_core::db::{DbError, FaceFilter, FamilyFilter, StateDb};
 use font_core::importer::ImportError;
+use font_core::license::LicenseAssessment;
 use font_core::model::{
-    Config, FaceSlim, FamilySummary, LibraryConfig, Page, ScanReport, Source, StatusSummary,
-    TagColorKey,
+    Config, FaceSlim, FamilySummary, LibraryConfig, LicenseVerdict, ScanReport, Source,
+    StatusSummary, TagColorKey,
 };
 use font_core::paths::{DataRoot, PathError, normalize_path_key};
+use font_core::query::{QueryParseError, ScopeCounts};
 use font_core::raster::RasterError;
 use font_core::scanner::{ScanFailure, ScanSourceDir, scan_sources};
 use font_core::snapshot::{
@@ -36,6 +38,7 @@ use crate::import_service::{
     ImportFontsResult, LibraryListResult, RemoveLibraryResult, SwitchLibraryResult,
     normalize_config_active_library, resolve_scan_sources,
 };
+use crate::query_service::QueryPage;
 use crate::specimen::{RenderSpecimenRequest, RenderSpecimenResult, execute_render_specimen};
 
 /// Default page size for paginated listings.
@@ -49,6 +52,8 @@ pub enum ServiceError {
     InvalidLimit { requested: usize, max: usize },
     #[error("invalid specimen parameter: {0}")]
     InvalidSpecimenArg(String),
+    #[error("{0}")]
+    InvalidQuery(#[from] QueryParseError),
     #[error("not found: {0}")]
     NotFound(String),
     #[error("rasterization error: {0}")]
@@ -88,7 +93,9 @@ impl ServiceError {
             ServiceError::InvalidLimit { .. } => "invalid_limit",
             ServiceError::InvalidTarget(_) => "invalid_target",
             ServiceError::TargetNotFound(_) => "target_not_found",
-            ServiceError::InvalidSpecimenArg(_) => "invalid_argument",
+            ServiceError::InvalidSpecimenArg(_) | ServiceError::InvalidQuery(_) => {
+                "invalid_argument"
+            }
             ServiceError::NotFound(_) => "not_found",
             ServiceError::Raster(_) => "raster_error",
             ServiceError::Io { .. } => "io_error",
@@ -312,28 +319,45 @@ impl FontService {
         Ok(scan_sources(&mut db, &sources, &active_keys)?)
     }
 
-    /// Return a paginated, slim listing of **Families**.
+    /// Return a paginated, slim listing of **Families** with face-level **LicenseCoverage**.
     pub fn list_families(
         &self,
         filter: &FamilyFilter,
         page: PageParams,
-    ) -> Result<Page<FamilySummary>, ServiceError> {
-        let (limit, offset) = page.resolve()?;
-        let db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        let (items, total) = db.list_families(filter, limit, offset)?;
-        Ok(Page::new(items, total, limit, offset, true))
+    ) -> Result<QueryPage<FamilySummary>, ServiceError> {
+        crate::query_service::list_families(&self.db, filter, page)
     }
 
-    /// Return a paginated, slim listing of **Faces**.
+    /// Return a paginated, slim listing of **Faces** with face-level **LicenseCoverage**.
     pub fn list_faces(
         &self,
         filter: &FaceFilter,
         page: PageParams,
-    ) -> Result<Page<FaceSlim>, ServiceError> {
-        let (limit, offset) = page.resolve()?;
-        let db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        let (items, total) = db.list_faces(filter, limit, offset)?;
-        Ok(Page::new(items, total, limit, offset, true))
+    ) -> Result<QueryPage<FaceSlim>, ServiceError> {
+        crate::query_service::list_faces(&self.db, filter, page)
+    }
+
+    /// Compute live counts across all GUI browse scopes (including `RecentImports` & `SessionActive`).
+    pub fn scope_counts(&self) -> Result<ScopeCounts, ServiceError> {
+        crate::query_service::scope_counts(&self.db)
+    }
+
+    /// Set (`Some`) or clear (`None`) a per-family manual **License verdict** override.
+    ///
+    /// Manual overrides always beat automatic verdicts and survive re-scans; passing `None`
+    /// immediately reverts the family to its stored automatic verdict.
+    pub fn set_license_override(
+        &self,
+        family: &str,
+        verdict: Option<LicenseVerdict>,
+        reason: Option<String>,
+    ) -> Result<LicenseAssessment, ServiceError> {
+        crate::query_service::set_license_override(&self.db, family, verdict, reason)
+    }
+
+    /// Read the effective **LicenseAssessment** (verdict, provenance, and evidence) for a **Family**.
+    pub fn get_family_license(&self, family: &str) -> Result<LicenseAssessment, ServiceError> {
+        crate::query_service::get_family_license(&self.db, family)
     }
 
     /// Activate one or more target Families or font file paths in place.

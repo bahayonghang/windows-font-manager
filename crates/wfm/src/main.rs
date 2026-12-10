@@ -10,12 +10,14 @@ use std::sync::Arc;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use font_core::activator::ActivationMode;
 use font_core::curation::parse_tag_color_key;
-use font_core::db::{FaceFilter, FamilyFilter, FamilyScope};
 use font_core::model::TagColorKey;
 use font_core::paths::DataRoot;
+use font_core::query::parse_license_verdict_strict;
 use font_core::snapshot::SnapshotApplyMode;
 use serde::Serialize;
-use wfm::{CurationSetRequest, FontService, PageParams, RenderSpecimenRequest, ServiceError};
+use wfm::{
+    CurationSetRequest, FontService, PageParams, QueryArgs, RenderSpecimenRequest, ServiceError,
+};
 use win_fonts::WinFontsActivator;
 
 #[derive(Debug, Parser)]
@@ -33,6 +35,54 @@ struct Cli {
     command: Command,
 }
 
+/// Shared query/filter/sort flags for `list-families` and `list-faces`.
+#[derive(Debug, Args)]
+struct CliQueryFlags {
+    /// Filter by browse scope (`all`, `favorites`, `recent_imports`, `active`, `session_active`, `inactive`, `system`).
+    #[arg(long)]
+    scope: Option<String>,
+    /// Case-insensitive substring search across English family, localized family, and PostScript name.
+    #[arg(long)]
+    search: Option<String>,
+    /// Filter by container format (`ttf`, `otf`, `ttc`, `otc`, `woff`).
+    #[arg(long)]
+    format: Option<String>,
+    /// Keep only variable fonts.
+    #[arg(long)]
+    variable: bool,
+    /// Keep only fonts whose cmap covers EVERY non-whitespace character in this string.
+    #[arg(long)]
+    contains_chars: Option<String>,
+    /// Case-insensitive script filter (e.g. `Latin`, `Han`, `CJK`, `Cyrillic`, `Greek`, `Arabic`).
+    #[arg(long)]
+    script: Option<String>,
+    /// Case-insensitive OpenType feature tag filter (e.g. `liga`, `kern`, `tnum`, `smcp`, `ss01`, `vert`).
+    #[arg(long)]
+    opentype_feature: Option<String>,
+    /// Filter by License verdict (`free`, `free_commercial`, `free_personal`, `paid`, `unknown`).
+    #[arg(long)]
+    license: Option<String>,
+    /// Result sort order (`name_asc`, `name_desc`, `faces_desc`, `recent_desc`, `active_first`).
+    #[arg(long)]
+    sort: Option<String>,
+}
+
+impl From<CliQueryFlags> for QueryArgs {
+    fn from(f: CliQueryFlags) -> Self {
+        Self {
+            scope: f.scope,
+            search: f.search,
+            format: f.format,
+            variable: f.variable,
+            contains_chars: f.contains_chars,
+            script: f.script,
+            opentype_feature: f.opentype_feature,
+            license: f.license,
+            sort: f.sort,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Show data root status and font counts.
@@ -47,7 +97,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// List indexed font Families (paginated, slim projection by default).
+    /// List indexed font Families (paginated, slim projection with license coverage).
     ListFamilies {
         /// Output structured JSON.
         #[arg(long)]
@@ -58,14 +108,10 @@ enum Command {
         /// Zero-based pagination offset.
         #[arg(long)]
         offset: Option<usize>,
-        /// Filter by browse scope.
-        #[arg(long, value_enum, default_value_t = CliScope::All)]
-        scope: CliScope,
-        /// Case-insensitive family name substring filter.
-        #[arg(long)]
-        search: Option<String>,
+        #[command(flatten)]
+        query: CliQueryFlags,
     },
-    /// List indexed font Faces (paginated, slim projection by default).
+    /// List indexed font Faces (paginated, slim projection with license coverage).
     ListFaces {
         /// Output structured JSON.
         #[arg(long)]
@@ -79,6 +125,26 @@ enum Command {
         /// Filter to faces belonging to a specific Family name.
         #[arg(long)]
         family: Option<String>,
+        #[command(flatten)]
+        query: CliQueryFlags,
+    },
+    /// Set or clear a manual License verdict override for a Family.
+    SetLicense {
+        /// Target Family name.
+        #[arg(long)]
+        family: String,
+        /// Manual verdict (`free_commercial`, `free_personal`, `paid`, `unknown`).
+        #[arg(long)]
+        verdict: Option<String>,
+        /// Optional human-readable reason for the manual override.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Clear the manual override and revert to the automatic verdict.
+        #[arg(long)]
+        clear: bool,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Activate one or more font Families or font file paths in place.
     Activate {
@@ -425,27 +491,6 @@ enum SnapshotCommand {
     },
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum CliScope {
-    All,
-    Active,
-    Inactive,
-    System,
-    Favorites,
-}
-
-impl From<CliScope> for FamilyScope {
-    fn from(s: CliScope) -> Self {
-        match s {
-            CliScope::All => FamilyScope::All,
-            CliScope::Active => FamilyScope::Active,
-            CliScope::Inactive => FamilyScope::Inactive,
-            CliScope::System => FamilyScope::System,
-            CliScope::Favorites => FamilyScope::Favorites,
-        }
-    }
-}
-
 #[derive(Debug, Serialize)]
 struct ErrorEnvelope<'a> {
     ok: bool,
@@ -476,6 +521,7 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
         | Command::Scan { json }
         | Command::ListFamilies { json, .. }
         | Command::ListFaces { json, .. }
+        | Command::SetLicense { json, .. }
         | Command::Activate { json, .. }
         | Command::Deactivate { json, .. }
         | Command::RepairRegistry { json, .. }
@@ -551,13 +597,11 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
             json,
             limit,
             offset,
-            scope,
-            search,
+            query,
         } => {
-            let filter = FamilyFilter {
-                scope: scope.into(),
-                search,
-            };
+            let filter = QueryArgs::from(query)
+                .into_family_filter()
+                .map_err(|e| (json, e))?;
             let page = service
                 .list_families(&filter, PageParams::new(limit, offset))
                 .map_err(|e| (json, e))?;
@@ -566,18 +610,29 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
             } else {
                 for fam in &page.items {
                     match &fam.localized_family {
-                        Some(loc) => {
-                            println!("{} ({}) - {} faces", fam.family, loc, fam.face_count)
-                        }
-                        None => println!("{} - {} faces", fam.family, fam.face_count),
+                        Some(loc) => println!(
+                            "{} ({}) - {} faces [{}]",
+                            fam.family,
+                            loc,
+                            fam.face_count,
+                            fam.license_verdict.as_str()
+                        ),
+                        None => println!(
+                            "{} - {} faces [{}]",
+                            fam.family,
+                            fam.face_count,
+                            fam.license_verdict.as_str()
+                        ),
                     }
                 }
                 println!(
-                    "Showing {}/{} families (offset {}, has_more={})",
+                    "Showing {}/{} families (offset {}, has_more={}, license coverage: {}/{} classified)",
                     page.items.len(),
                     page.total,
                     page.offset,
-                    page.has_more
+                    page.has_more,
+                    page.coverage.classified,
+                    page.coverage.faces
                 );
             }
         }
@@ -586,11 +641,11 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
             limit,
             offset,
             family,
+            query,
         } => {
-            let filter = FaceFilter {
-                family,
-                ..Default::default()
-            };
+            let filter = QueryArgs::from(query)
+                .into_face_filter(family)
+                .map_err(|e| (json, e))?;
             let page = service
                 .list_faces(&filter, PageParams::new(limit, offset))
                 .map_err(|e| (json, e))?;
@@ -608,11 +663,52 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
                     );
                 }
                 println!(
-                    "Showing {}/{} faces (offset {}, has_more={})",
+                    "Showing {}/{} faces (offset {}, has_more={}, license coverage: {}/{} classified)",
                     page.items.len(),
                     page.total,
                     page.offset,
-                    page.has_more
+                    page.has_more,
+                    page.coverage.classified,
+                    page.coverage.faces
+                );
+            }
+        }
+        Command::SetLicense {
+            family,
+            verdict,
+            reason,
+            clear,
+            json,
+        } => {
+            let parsed_verdict = if clear {
+                None
+            } else {
+                let raw = verdict.ok_or_else(|| {
+                    (
+                        json,
+                        ServiceError::InvalidTarget(
+                            "provide --verdict <free_commercial|free_personal|paid|unknown> or --clear"
+                                .into(),
+                        ),
+                    )
+                })?;
+                Some(
+                    parse_license_verdict_strict(&raw)
+                        .map_err(|e| (json, ServiceError::from(e)))?,
+                )
+            };
+            let assessment = service
+                .set_license_override(&family, parsed_verdict, reason)
+                .map_err(|e| (json, e))?;
+            if json {
+                print_json(&assessment);
+            } else {
+                println!(
+                    "{}: {} ({}) - {}",
+                    family,
+                    assessment.verdict.as_str(),
+                    assessment.source.as_str(),
+                    assessment.evidence
                 );
             }
         }
