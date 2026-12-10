@@ -7,12 +7,15 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use font_core::activator::ActivationMode;
+use font_core::curation::parse_tag_color_key;
 use font_core::db::{FaceFilter, FamilyFilter, FamilyScope};
+use font_core::model::TagColorKey;
 use font_core::paths::DataRoot;
+use font_core::snapshot::SnapshotApplyMode;
 use serde::Serialize;
-use wfm::{FontService, PageParams, RenderSpecimenRequest, ServiceError};
+use wfm::{CurationSetRequest, FontService, PageParams, RenderSpecimenRequest, ServiceError};
 use win_fonts::WinFontsActivator;
 
 #[derive(Debug, Parser)]
@@ -193,6 +196,21 @@ enum Command {
         #[command(subcommand)]
         action: LibraryAction,
     },
+    /// Manage family-keyed curation (favorites, ratings, notes, tags, collections).
+    Curation {
+        #[command(subcommand)]
+        action: CurationCommand,
+    },
+    /// Manage and activate font Collections (switch or merge).
+    Collection {
+        #[command(subcommand)]
+        action: CollectionCommand,
+    },
+    /// Manage exact-FaceId Snapshots (take, apply, list, delete, import/export).
+    Snapshot {
+        #[command(subcommand)]
+        action: SnapshotCommand,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -215,6 +233,195 @@ enum LibraryAction {
     Remove {
         /// ID of the Library to detach.
         id: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CurationCommand {
+    /// List curation summary (slim by default; pass --full to expand tags, collections, and notes).
+    List {
+        /// Expand tags, collections, and notes.
+        #[arg(long)]
+        full: bool,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Update favorite, rating (0..=5), note, tags, or collection memberships for a Family.
+    Set(Box<CurationSetArgs>),
+}
+
+#[derive(Debug, Args)]
+struct CurationSetArgs {
+    /// Target Family name.
+    #[arg(long)]
+    family: Option<String>,
+    /// Set favorite flag (`true` or `false`).
+    #[arg(long)]
+    favorite: Option<bool>,
+    /// Set star rating (`1..=5`, or `0` to clear rating without clearing favorite).
+    #[arg(long)]
+    rating: Option<u8>,
+    /// Set note text (empty string clears the note).
+    #[arg(long)]
+    note: Option<String>,
+    /// Create a new Tag with `--color <key>` (semantic color key, never raw hex).
+    #[arg(long)]
+    create_tag: Option<String>,
+    /// Semantic Tag color key (`blue`, `green`, `amber`, `red`, `purple`, `gray`).
+    #[arg(long)]
+    color: Option<String>,
+    /// Attach an existing Tag to `--family`.
+    #[arg(long = "add-tag")]
+    add_tags: Vec<String>,
+    /// Detach a Tag from `--family`.
+    #[arg(long = "remove-tag")]
+    remove_tags: Vec<String>,
+    /// Create a new Collection.
+    #[arg(long = "create-collection")]
+    create_collections: Vec<String>,
+    /// Add `--family` to a Collection.
+    #[arg(long = "add-collection")]
+    add_collections: Vec<String>,
+    /// Remove `--family` from a Collection.
+    #[arg(long = "remove-collection")]
+    remove_collections: Vec<String>,
+    /// Output structured JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum CollectionCommand {
+    /// Switch active library fonts to match this Collection (captures automatic Safety snapshot first).
+    Switch {
+        /// Collection name.
+        name: String,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Merge this Collection into currently active fonts without deactivating others.
+    Merge {
+        /// Collection name.
+        name: String,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List all Collections.
+    List {
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a new Collection.
+    Create {
+        /// Collection name.
+        name: String,
+        /// Optional description.
+        #[arg(long)]
+        description: Option<String>,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rename an existing Collection.
+    Rename {
+        /// Current collection name.
+        name: String,
+        /// New collection name.
+        new_name: String,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete a Collection.
+    Delete {
+        /// Collection name.
+        name: String,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliSnapshotMode {
+    Switch,
+    Merge,
+}
+
+impl From<CliSnapshotMode> for SnapshotApplyMode {
+    fn from(m: CliSnapshotMode) -> Self {
+        match m {
+            CliSnapshotMode::Switch => SnapshotApplyMode::Switch,
+            CliSnapshotMode::Merge => SnapshotApplyMode::Merge,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum SnapshotCommand {
+    /// List stored Snapshots (slim by default; pass --full to include exact FaceId entries).
+    List {
+        /// Include exact FaceId entries for every snapshot.
+        #[arg(long)]
+        full: bool,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Capture a full (currently active non-system faces) or partial (`--families`) Snapshot.
+    Take {
+        /// Snapshot name (overwrites if existing, reporting previous_summary).
+        name: String,
+        /// Optional comma-separated list of Family names for a partial snapshot.
+        #[arg(long, value_delimiter = ',')]
+        families: Option<Vec<String>>,
+        /// Optional human-readable description.
+        #[arg(long)]
+        description: Option<String>,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Apply a Snapshot by exact FaceId (`switch` captures Safety snapshot if deactivating).
+    Apply {
+        /// Snapshot name.
+        name: String,
+        /// Apply mode (`switch` or `merge`, defaults to `switch`).
+        #[arg(long, value_enum, default_value_t = CliSnapshotMode::Switch)]
+        mode: CliSnapshotMode,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete a Snapshot by name.
+    Delete {
+        /// Snapshot name.
+        name: String,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export a Snapshot to a JSON file.
+    Export {
+        /// Snapshot name.
+        name: String,
+        /// Destination JSON file path.
+        path: PathBuf,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Import a Snapshot from a JSON file.
+    Import {
+        /// Source JSON file path.
+        path: PathBuf,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -277,6 +484,26 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
         | Command::Trash { json, .. }
         | Command::EmptyTrash { json }
         | Command::Library { json, .. } => *json,
+        Command::Curation { action } => match action {
+            CurationCommand::List { json, .. } => *json,
+            CurationCommand::Set(args) => args.json,
+        },
+        Command::Collection { action } => match action {
+            CollectionCommand::Switch { json, .. }
+            | CollectionCommand::Merge { json, .. }
+            | CollectionCommand::List { json }
+            | CollectionCommand::Create { json, .. }
+            | CollectionCommand::Rename { json, .. }
+            | CollectionCommand::Delete { json, .. } => *json,
+        },
+        Command::Snapshot { action } => match action {
+            SnapshotCommand::List { json, .. }
+            | SnapshotCommand::Take { json, .. }
+            | SnapshotCommand::Apply { json, .. }
+            | SnapshotCommand::Delete { json, .. }
+            | SnapshotCommand::Export { json, .. }
+            | SnapshotCommand::Import { json, .. } => *json,
+        },
     };
 
     let service = open_service(cli.data_dir).map_err(|e| (want_json, e))?;
@@ -645,6 +872,247 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
                     println!(
                         "Detached Library [{}] {} (disk files untouched)",
                         res.removed.id, res.removed.name
+                    );
+                }
+            }
+        },
+        Command::Curation { action } => match action {
+            CurationCommand::List { full, json } => {
+                let res = service.list_curation(full).map_err(|e| (json, e))?;
+                if json {
+                    print_json(&res);
+                } else {
+                    println!(
+                        "Curation (slim={}): {} favorites, {} rated, {} tags, {} collections, {} notes",
+                        res.slim,
+                        res.favorites_count,
+                        res.rated_count,
+                        res.tags_count,
+                        res.collections_count,
+                        res.notes_count
+                    );
+                }
+            }
+            CurationCommand::Set(args) => {
+                let CurationSetArgs {
+                    family,
+                    favorite,
+                    rating,
+                    note,
+                    create_tag,
+                    color,
+                    add_tags,
+                    remove_tags,
+                    create_collections,
+                    add_collections,
+                    remove_collections,
+                    json,
+                } = *args;
+                let mut create_tags = Vec::new();
+                if let Some(tag_name) = create_tag {
+                    let color_key = match color {
+                        Some(raw) => parse_tag_color_key(&raw)
+                            .map_err(|e| (json, ServiceError::Curation(e)))?,
+                        None => TagColorKey::Blue,
+                    };
+                    create_tags.push((tag_name, color_key));
+                }
+                let req = CurationSetRequest {
+                    family,
+                    favorite,
+                    rating,
+                    note,
+                    create_tags,
+                    add_tags,
+                    remove_tags,
+                    create_collections,
+                    add_collections,
+                    remove_collections,
+                };
+                let res = service.set_curation(&req).map_err(|e| (json, e))?;
+                if json {
+                    print_json(&res);
+                } else if let Some(ref fam) = res.family {
+                    println!(
+                        "Updated curation for '{}': favorite={}, rating={}, tags=[{}], collections=[{}]",
+                        fam.family,
+                        fam.favorite,
+                        fam.rating,
+                        fam.tags.join(", "),
+                        fam.collections.join(", ")
+                    );
+                } else {
+                    println!(
+                        "Updated curation: created {} tags, {} collections",
+                        res.created_tags.len(),
+                        res.created_collections.len()
+                    );
+                }
+            }
+        },
+        Command::Collection { action } => match action {
+            CollectionCommand::Switch { name, json } => {
+                let res = service.switch_collection(&name).map_err(|e| (json, e))?;
+                if json {
+                    print_json(&res);
+                } else {
+                    println!(
+                        "Switched to collection '{}': {} activated, {} deactivated, safety_snapshot={:?}",
+                        res.collection,
+                        res.activated.len(),
+                        res.deactivated.len(),
+                        res.safety_snapshot
+                    );
+                }
+            }
+            CollectionCommand::Merge { name, json } => {
+                let res = service.merge_collection(&name).map_err(|e| (json, e))?;
+                if json {
+                    print_json(&res);
+                } else {
+                    println!(
+                        "Merged collection '{}': {} activated, {} already active",
+                        res.collection,
+                        res.activated.len(),
+                        res.already_active.len()
+                    );
+                }
+            }
+            CollectionCommand::List { json } => {
+                let cols = service.list_collections().map_err(|e| (json, e))?;
+                if json {
+                    print_json(&cols);
+                } else {
+                    for col in &cols {
+                        println!("{} ({} families)", col.name, col.families.len());
+                    }
+                }
+            }
+            CollectionCommand::Create {
+                name,
+                description,
+                json,
+            } => {
+                let col = service
+                    .create_collection(&name, description.as_deref())
+                    .map_err(|e| (json, e))?;
+                if json {
+                    print_json(&col);
+                } else {
+                    println!("Created collection '{}'", col.name);
+                }
+            }
+            CollectionCommand::Rename {
+                name,
+                new_name,
+                json,
+            } => {
+                let col = service
+                    .rename_collection(&name, &new_name)
+                    .map_err(|e| (json, e))?;
+                if json {
+                    print_json(&col);
+                } else {
+                    println!("Renamed collection to '{}'", col.name);
+                }
+            }
+            CollectionCommand::Delete { name, json } => {
+                service.delete_collection(&name).map_err(|e| (json, e))?;
+                if json {
+                    print_json(&serde_json::json!({ "deleted": name }));
+                } else {
+                    println!("Deleted collection '{name}'");
+                }
+            }
+        },
+        Command::Snapshot { action } => match action {
+            SnapshotCommand::List { full, json } => {
+                let list = service.list_snapshots(full).map_err(|e| (json, e))?;
+                if json {
+                    print_json(&list);
+                } else {
+                    println!("Snapshots ({} total, slim={}):", list.total, list.slim);
+                    for snap in &list.snapshots {
+                        println!(
+                            "  {} ({} faces, safety={}, created={})",
+                            snap.name, snap.face_count, snap.is_safety, snap.created_at
+                        );
+                    }
+                }
+            }
+            SnapshotCommand::Take {
+                name,
+                families,
+                description,
+                json,
+            } => {
+                let res = service
+                    .take_snapshot(&name, families.as_deref(), description.as_deref())
+                    .map_err(|e| (json, e))?;
+                if json {
+                    print_json(&res);
+                } else {
+                    println!(
+                        "Captured snapshot '{}' ({} faces, overwritten={})",
+                        res.snapshot.name, res.snapshot.face_count, res.overwritten
+                    );
+                }
+            }
+            SnapshotCommand::Apply { name, mode, json } => {
+                let res = service
+                    .apply_snapshot(&name, mode.into())
+                    .map_err(|e| (json, e))?;
+                if json {
+                    print_json(&res);
+                } else {
+                    println!(
+                        "Applied snapshot '{}' ({}): {} activated, {} deactivated, {} missing, safety_snapshot={:?}",
+                        res.snapshot,
+                        res.mode.as_str(),
+                        res.activated.len(),
+                        res.deactivated.len(),
+                        res.missing_files.len(),
+                        res.safety_snapshot
+                    );
+                }
+            }
+            SnapshotCommand::Delete { name, json } => {
+                let deleted = service.delete_snapshot(&name).map_err(|e| (json, e))?;
+                if json {
+                    print_json(&deleted);
+                } else {
+                    println!(
+                        "Deleted snapshot '{}' ({} faces)",
+                        deleted.name, deleted.face_count
+                    );
+                }
+            }
+            SnapshotCommand::Export { name, path, json } => {
+                let exported = service
+                    .export_snapshot_json(&name, &path)
+                    .map_err(|e| (json, e))?;
+                if json {
+                    print_json(&serde_json::json!({
+                        "snapshot": exported,
+                        "path": path,
+                    }));
+                } else {
+                    println!(
+                        "Exported snapshot '{}' ({} faces) to {}",
+                        exported.name,
+                        exported.face_count,
+                        path.display()
+                    );
+                }
+            }
+            SnapshotCommand::Import { path, json } => {
+                let imported = service.import_snapshot_json(&path).map_err(|e| (json, e))?;
+                if json {
+                    print_json(&imported);
+                } else {
+                    println!(
+                        "Imported snapshot '{}' ({} faces, overwritten={})",
+                        imported.snapshot.name, imported.snapshot.face_count, imported.overwritten
                     );
                 }
             }

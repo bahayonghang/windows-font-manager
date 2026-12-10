@@ -10,9 +10,11 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use font_core::activator::ActivationMode;
+use font_core::curation::{CollectionRecord, TagRecord, normalize_family_key};
 use font_core::db::{FamilyFilter, FamilyScope};
-use font_core::model::{AppearanceConfig, FamilySummary, StatusSummary};
+use font_core::model::{AppearanceConfig, FamilySummary, StatusSummary, TagColorKey};
 use font_core::raster::{DEFAULT_CJK_PREVIEW_TEXT, DEFAULT_LATIN_PREVIEW_TEXT};
+use font_core::snapshot::{SnapshotApplyMode, SnapshotSummary};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{TitleBar, h_flex, v_flex};
@@ -25,6 +27,10 @@ use crate::preview_cache::{
     DEFAULT_CACHE_BYTES, PreviewCache, PreviewRequest, ink_channels_from_tint,
 };
 use crate::theme::{self, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, TypeScale, UiTheme};
+use crate::views::collections::{
+    CurationModalKind, render_collections_section, render_curation_modal, render_tags_section,
+};
+use crate::views::snapshots::render_snapshots_section;
 use crate::views::toolbar::{MAX_PREVIEW_SIZE, MIN_PREVIEW_SIZE, render_toolbar};
 use crate::views::trash::{
     TrashAndLibraryState, handle_external_paths_drop, move_families_to_trash, render_import_button,
@@ -101,6 +107,9 @@ impl Nav {
 struct LoadedSnapshot {
     status: StatusSummary,
     families: Vec<FamilySummary>,
+    collections: Vec<CollectionRecord>,
+    tags: Vec<TagRecord>,
+    snapshots: Vec<SnapshotSummary>,
 }
 
 /// Page through `FontService::list_families` without bypassing service limits.
@@ -109,11 +118,31 @@ fn load_snapshot(
     nav: Nav,
     search: &str,
 ) -> Result<LoadedSnapshot, ServiceError> {
+    load_snapshot_filtered(service, nav, search, None, None)
+}
+
+fn load_snapshot_filtered(
+    service: &FontService,
+    nav: Nav,
+    search: &str,
+    collection_filter: Option<&str>,
+    tag_filter: Option<&str>,
+) -> Result<LoadedSnapshot, ServiceError> {
     let status = service.status()?;
+    let collections = service.list_collections().unwrap_or_default();
+    let tags = service.list_tags().unwrap_or_default();
+    let snapshots = service
+        .list_snapshots(false)
+        .map(|s| s.snapshots)
+        .unwrap_or_default();
+
     let Some(scope) = nav.scope() else {
         return Ok(LoadedSnapshot {
             status,
             families: Vec::new(),
+            collections,
+            tags,
+            snapshots,
         });
     };
 
@@ -137,7 +166,31 @@ fn load_snapshot(
             _ => break,
         }
     }
-    Ok(LoadedSnapshot { status, families })
+
+    if let Some(col_name) = collection_filter
+        && let Some(col) = collections
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(col_name))
+    {
+        let allowed: HashSet<String> = col
+            .families
+            .iter()
+            .map(|f| normalize_family_key(f))
+            .collect();
+        families.retain(|f| allowed.contains(&normalize_family_key(&f.family)));
+    }
+
+    if let Some(tag_name) = tag_filter {
+        families.retain(|f| f.tags.iter().any(|t| t.eq_ignore_ascii_case(tag_name)));
+    }
+
+    Ok(LoadedSnapshot {
+        status,
+        families,
+        collections,
+        tags,
+        snapshots,
+    })
 }
 
 pub struct AppShell {
@@ -152,6 +205,14 @@ pub struct AppShell {
     service: Option<Arc<FontService>>,
     status: StatusSummary,
     families: Vec<FamilySummary>,
+    collections: Vec<CollectionRecord>,
+    tags: Vec<TagRecord>,
+    snapshots: Vec<SnapshotSummary>,
+    active_collection_filter: Option<String>,
+    active_tag_filter: Option<String>,
+    modal_kind: Option<CurationModalKind>,
+    modal_input: Entity<InputState>,
+    modal_tag_color: TagColorKey,
     selected_family: Option<String>,
     selected_families: HashSet<String>,
     preview_cache: PreviewCache,
@@ -172,36 +233,60 @@ impl AppShell {
         let initial_dark = cx.global::<UiTheme>().tokens.mode.is_dark();
         material::sync_dwm_dark_mode(window, initial_dark);
 
-        let (service, status, families, last_error, initial_appearance) =
-            match FontService::open_default() {
-                Ok(svc) => {
-                    let appearance_cfg = svc.config().appearance.clone();
-                    let svc = Arc::new(svc);
-                    match load_snapshot(&svc, Nav::Library, "") {
-                        Ok(snap) => (Some(svc), snap.status, snap.families, None, appearance_cfg),
-                        Err(err) => (
-                            Some(svc),
-                            StatusSummary::default(),
-                            Vec::new(),
-                            Some(err.to_string()),
-                            appearance_cfg,
-                        ),
-                    }
+        let (
+            service,
+            status,
+            families,
+            collections,
+            tags,
+            snapshots,
+            last_error,
+            initial_appearance,
+        ) = match FontService::open_default() {
+            Ok(svc) => {
+                let appearance_cfg = svc.config().appearance.clone();
+                let svc = Arc::new(svc);
+                match load_snapshot(&svc, Nav::Library, "") {
+                    Ok(snap) => (
+                        Some(svc),
+                        snap.status,
+                        snap.families,
+                        snap.collections,
+                        snap.tags,
+                        snap.snapshots,
+                        None,
+                        appearance_cfg,
+                    ),
+                    Err(err) => (
+                        Some(svc),
+                        StatusSummary::default(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Some(err.to_string()),
+                        appearance_cfg,
+                    ),
                 }
-                Err(err) => (
-                    None,
-                    StatusSummary::default(),
-                    Vec::new(),
-                    Some(err.to_string()),
-                    AppearanceConfig::default(),
-                ),
-            };
+            }
+            Err(err) => (
+                None,
+                StatusSummary::default(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Some(err.to_string()),
+                AppearanceConfig::default(),
+            ),
+        };
 
         let initial_preview_text = initial_appearance.preview_text;
         let initial_preview_size =
             (initial_appearance.preview_size as f32).clamp(MIN_PREVIEW_SIZE, MAX_PREVIEW_SIZE);
 
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索字体名称"));
+        let modal_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入名称…"));
         let preview_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("输入预览文本…")
@@ -304,6 +389,14 @@ impl AppShell {
             service,
             status,
             families,
+            collections,
+            tags,
+            snapshots,
+            active_collection_filter: None,
+            active_tag_filter: None,
+            modal_kind: None,
+            modal_input,
+            modal_tag_color: TagColorKey::Blue,
             selected_family,
             selected_families,
             preview_cache,
@@ -485,6 +578,307 @@ impl AppShell {
         cx.notify();
     }
 
+    pub fn toggle_family_favorite(&mut self, family: String, cx: &mut Context<Self>) {
+        let Some(ref svc) = self.service else {
+            return;
+        };
+        match svc.toggle_favorite(&family) {
+            Ok(updated) => {
+                self.last_notice = Some(if updated.favorite {
+                    format!("已收藏字族「{}」", updated.family)
+                } else {
+                    format!("已取消收藏「{}」", updated.family)
+                });
+                self.last_error = None;
+                self.reload_cached();
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub fn set_family_rating(&mut self, family: String, rating: u8, cx: &mut Context<Self>) {
+        let Some(ref svc) = self.service else {
+            return;
+        };
+        match svc.set_rating(&family, rating) {
+            Ok(_) => {
+                self.last_error = None;
+                self.reload_cached();
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub fn set_family_note(&mut self, family: String, note: String, cx: &mut Context<Self>) {
+        let Some(ref svc) = self.service else {
+            return;
+        };
+        match svc.set_note(&family, &note) {
+            Ok(_) => {
+                self.last_notice = Some("已更新字族备注".into());
+                self.last_error = None;
+                self.reload_cached();
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn open_curation_modal(
+        &mut self,
+        kind: CurationModalKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.modal_kind = Some(kind);
+        self.modal_input = cx.new(|cx| InputState::new(window, cx).placeholder(kind.placeholder()));
+        cx.notify();
+    }
+
+    pub fn close_curation_modal(&mut self, cx: &mut Context<Self>) {
+        self.modal_kind = None;
+        cx.notify();
+    }
+
+    pub fn set_modal_tag_color(&mut self, color: TagColorKey, cx: &mut Context<Self>) {
+        self.modal_tag_color = color;
+        cx.notify();
+    }
+
+    pub fn confirm_curation_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(kind) = self.modal_kind else {
+            return;
+        };
+        let name = self.modal_input.read(cx).value().trim().to_owned();
+        if name.is_empty() {
+            self.last_error = Some("名称不能为空".into());
+            cx.notify();
+            return;
+        }
+        let Some(ref svc) = self.service else {
+            return;
+        };
+        let res = match kind {
+            CurationModalKind::CreateCollection => svc
+                .create_collection(&name, None)
+                .map(|c| format!("已创建分组「{}」", c.name)),
+            CurationModalKind::CreateTag => svc
+                .create_tag(&name, self.modal_tag_color)
+                .map(|t| format!("已创建标签「{}」", t.name)),
+            CurationModalKind::TakeSnapshot => svc.take_snapshot(&name, None, None).map(|r| {
+                if r.overwritten {
+                    format!(
+                        "已覆盖快照「{}」（{} 个字重）",
+                        r.snapshot.name, r.snapshot.face_count
+                    )
+                } else {
+                    format!(
+                        "已保存快照「{}」（{} 个字重）",
+                        r.snapshot.name, r.snapshot.face_count
+                    )
+                }
+            }),
+        };
+        match res {
+            Ok(msg) => {
+                self.modal_kind = None;
+                self.last_notice = Some(msg);
+                self.last_error = None;
+                self.reload_cached();
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn add_family_to_collection(
+        &mut self,
+        collection_name: String,
+        family: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ref svc) = self.service else {
+            return;
+        };
+        match svc.add_to_collection(&collection_name, &family) {
+            Ok(col) => {
+                self.last_notice = Some(format!("已将「{family}」加入分组「{}」", col.name));
+                self.last_error = None;
+                self.reload_cached();
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_collection_filter(&mut self, collection_name: String, cx: &mut Context<Self>) {
+        if self
+            .active_collection_filter
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case(&collection_name))
+        {
+            self.active_collection_filter = None;
+        } else {
+            self.active_collection_filter = Some(collection_name);
+            self.nav = Nav::Library;
+        }
+        self.reload_cached();
+        self.preview_cache.bump_generation();
+        cx.notify();
+    }
+
+    pub fn toggle_tag_filter(&mut self, tag_name: String, cx: &mut Context<Self>) {
+        if self
+            .active_tag_filter
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case(&tag_name))
+        {
+            self.active_tag_filter = None;
+        } else {
+            self.active_tag_filter = Some(tag_name);
+            self.nav = Nav::Library;
+        }
+        self.reload_cached();
+        self.preview_cache.bump_generation();
+        cx.notify();
+    }
+
+    pub fn apply_collection(
+        &mut self,
+        collection_name: String,
+        mode: SnapshotApplyMode,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ref svc) = self.service else {
+            return;
+        };
+        let res = match mode {
+            SnapshotApplyMode::Switch => svc.switch_collection(&collection_name),
+            SnapshotApplyMode::Merge => svc.merge_collection(&collection_name),
+        };
+        match res {
+            Ok(r) => {
+                let safety_suffix = r
+                    .safety_snapshot
+                    .as_deref()
+                    .map(|s| format!("（已自动保存安全快照：{s}）"))
+                    .unwrap_or_default();
+                self.last_notice = Some(format!(
+                    "分组「{}」已{}：激活 {}、停用 {}{}",
+                    r.collection,
+                    if mode == SnapshotApplyMode::Switch {
+                        "切换"
+                    } else {
+                        "合并"
+                    },
+                    r.activated.len(),
+                    r.deactivated.len(),
+                    safety_suffix
+                ));
+                self.last_error = None;
+                self.reload_cached();
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn delete_collection(&mut self, collection_name: String, cx: &mut Context<Self>) {
+        let Some(ref svc) = self.service else {
+            return;
+        };
+        match svc.delete_collection(&collection_name) {
+            Ok(()) => {
+                if self
+                    .active_collection_filter
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(&collection_name))
+                {
+                    self.active_collection_filter = None;
+                }
+                self.last_notice = Some(format!("已删除分组「{collection_name}」"));
+                self.last_error = None;
+                self.reload_cached();
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn apply_snapshot(
+        &mut self,
+        snapshot_name: String,
+        mode: SnapshotApplyMode,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ref svc) = self.service else {
+            return;
+        };
+        match svc.apply_snapshot(&snapshot_name, mode) {
+            Ok(r) => {
+                let safety_suffix = r
+                    .safety_snapshot
+                    .as_deref()
+                    .map(|s| format!("（已自动保存安全快照：{s}）"))
+                    .unwrap_or_default();
+                self.last_notice = Some(format!(
+                    "快照「{}」已{}：激活 {}、停用 {}、缺失 {}{}",
+                    r.snapshot,
+                    if mode == SnapshotApplyMode::Switch {
+                        "切换"
+                    } else {
+                        "合并"
+                    },
+                    r.activated.len(),
+                    r.deactivated.len(),
+                    r.missing_files.len(),
+                    safety_suffix
+                ));
+                self.last_error = None;
+                self.reload_cached();
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn delete_snapshot(&mut self, snapshot_name: String, cx: &mut Context<Self>) {
+        let Some(ref svc) = self.service else {
+            return;
+        };
+        match svc.delete_snapshot(&snapshot_name) {
+            Ok(deleted) => {
+                self.last_notice = Some(format!("已删除快照「{}」", deleted.name));
+                self.last_error = None;
+                self.reload_cached();
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
     pub fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
         if self.view_mode != mode {
             self.view_mode = mode;
@@ -540,10 +934,19 @@ impl AppShell {
             return;
         };
         self.trash_state.refresh_from_service(svc);
-        match load_snapshot(svc, self.nav, &self.search_query) {
+        match load_snapshot_filtered(
+            svc,
+            self.nav,
+            &self.search_query,
+            self.active_collection_filter.as_deref(),
+            self.active_tag_filter.as_deref(),
+        ) {
             Ok(snap) => {
                 self.status = snap.status;
                 self.families = snap.families;
+                self.collections = snap.collections;
+                self.tags = snap.tags;
+                self.snapshots = snap.snapshots;
                 if self
                     .selected_family
                     .as_deref()
@@ -626,8 +1029,13 @@ impl AppShell {
             })
             .when(!selected, |el| el.hover(move |s| s.bg(hover)))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                if this.nav != nav {
+                if this.nav != nav
+                    || this.active_collection_filter.is_some()
+                    || this.active_tag_filter.is_some()
+                {
                     this.nav = nav;
+                    this.active_collection_filter = None;
+                    this.active_tag_filter = None;
                     this.reload_cached();
                     this.preview_cache.bump_generation();
                     cx.notify();
@@ -665,7 +1073,7 @@ impl AppShell {
             .flex_shrink_0()
             .px(px(SPACE_SM))
             .pb(px(SPACE_MD))
-            .gap(px(SPACE_LG))
+            .gap(px(SPACE_MD))
             .child(
                 v_flex()
                     .gap(px(SPACE_SM))
@@ -675,23 +1083,23 @@ impl AppShell {
             .child(browse)
             .child(
                 v_flex()
-                    .gap(px(SPACE_XS))
-                    .child(
-                        div()
-                            .px(px(SPACE_MD))
-                            .type_meta()
-                            .text_color(t.muted.color())
-                            .child("分组"),
-                    )
-                    .child(
-                        div()
-                            .px(px(SPACE_MD))
-                            .type_meta()
-                            .text_color(t.muted.color())
-                            .child("还没有分组"),
-                    ),
+                    .id("sidebar-curation-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .gap(px(SPACE_LG))
+                    .child(render_collections_section(
+                        &self.collections,
+                        self.active_collection_filter.as_deref(),
+                        cx,
+                    ))
+                    .child(render_tags_section(
+                        &self.tags,
+                        self.active_tag_filter.as_deref(),
+                        cx,
+                    ))
+                    .child(render_snapshots_section(&self.snapshots, cx)),
             )
-            .child(div().flex_1())
             .child(self.nav_item(Nav::Trash, cx))
             .child(
                 v_flex()
@@ -1014,6 +1422,9 @@ impl Render for AppShell {
         let content = self.content_area(window, cx);
 
         let confirm_dialog = render_trash_confirm_dialog(self, cx);
+        let modal = self
+            .modal_kind
+            .map(|kind| render_curation_modal(kind, &self.modal_input, self.modal_tag_color, cx));
 
         v_flex()
             .id("app-shell-root")
@@ -1065,6 +1476,7 @@ impl Render for AppShell {
                     ),
             )
             .when_some(confirm_dialog, |el, dlg| el.child(dlg))
+            .when_some(modal, |el, dialog| el.child(dialog))
     }
 }
 
@@ -1074,14 +1486,14 @@ mod tests {
     use std::sync::Arc;
 
     use font_core::activator::InMemoryFontActivator;
-    use font_core::model::Source;
+    use font_core::model::{Source, TagColorKey};
     use font_core::paths::DataRoot;
     use font_core::scanner::ScanSourceDir;
     use font_core::test_fixtures::{TestFontSpec, build_ttf};
     use tempfile::TempDir;
     use wfm::FontService;
 
-    use super::{Nav, load_snapshot};
+    use super::{Nav, load_snapshot, load_snapshot_filtered};
 
     #[test]
     fn load_snapshot_reads_real_scanned_families_and_sidebar_counts() {
@@ -1134,5 +1546,21 @@ mod tests {
         assert_eq!(searched.families.len(), 1);
         assert_eq!(searched.families[0].family, "CustomFont");
         assert!(searched.families[0].has_variable);
+
+        // Filtering by Collection and Tag works cleanly through load_snapshot_filtered.
+        svc.create_collection("Poster", None).unwrap();
+        svc.add_to_collection("Poster", "CustomFont").unwrap();
+        svc.create_tag("Display", TagColorKey::Amber).unwrap();
+        svc.attach_tag("CustomFont", "Display").unwrap();
+
+        let by_col = load_snapshot_filtered(&svc, Nav::Library, "", Some("Poster"), None).unwrap();
+        assert_eq!(by_col.families.len(), 1);
+        assert_eq!(by_col.families[0].family, "CustomFont");
+        assert_eq!(by_col.collections.len(), 1);
+
+        let by_tag = load_snapshot_filtered(&svc, Nav::Library, "", None, Some("Display")).unwrap();
+        assert_eq!(by_tag.families.len(), 1);
+        assert_eq!(by_tag.families[0].family, "CustomFont");
+        assert_eq!(by_tag.tags.len(), 1);
     }
 }

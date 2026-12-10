@@ -4,6 +4,7 @@
 //! `LicenseVerdict`, etc.) and stays strictly free of UI and Win32 (`ADR-0003` / `ADR-0005`).
 
 pub mod activator;
+pub mod curation;
 pub mod db;
 pub mod importer;
 pub mod model;
@@ -11,6 +12,7 @@ pub mod parser;
 pub mod paths;
 pub mod raster;
 pub mod scanner;
+pub mod snapshot;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod test_fixtures;
 pub mod trash;

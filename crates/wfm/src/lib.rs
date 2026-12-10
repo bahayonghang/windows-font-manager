@@ -1,11 +1,13 @@
 //! Unified Windows Font Manager service library (`ADR-0005`).
 
 pub mod activation;
+pub mod curation_service;
 pub mod import_service;
 pub mod service;
 pub mod specimen;
 pub mod watcher;
 
+pub use curation_service::{CurationSetRequest, CurationSetResult};
 pub use import_service::{
     ImportFontsResult, LibraryListResult, RemoveLibraryResult, SwitchLibraryResult,
 };

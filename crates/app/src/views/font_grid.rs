@@ -13,6 +13,7 @@ use gpui_kit::*;
 use crate::preview_cache::{PreviewRequest, ink_channels_from_tint};
 use crate::shell::AppShell;
 use crate::theme::{self, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, TypeScale, UiTheme};
+use crate::views::collections::{DraggedFamily, DraggedFamilyBadge};
 use crate::views::{render_family_badges, render_preview_slot};
 
 /// Fixed cards per virtualized grid row (keeps density <= 3–4 cards per row).
@@ -88,6 +89,7 @@ fn render_grid_card(
     let t = cx.global::<UiTheme>().tokens;
     let hover = t.hover.color();
     let family_name = family.family.clone();
+    let drag_family = family.family.clone();
 
     let display_title = match &family.localized_family {
         Some(loc) => format!("{} · {}", family.family, loc),
@@ -117,6 +119,16 @@ fn render_grid_card(
         .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
             this.handle_family_click(family_name.clone(), ev.modifiers(), cx);
         }))
+        .on_drag(
+            DraggedFamily {
+                family: drag_family,
+            },
+            |drag, _, _, cx| {
+                cx.new(|_| DraggedFamilyBadge {
+                    family: drag.family.clone(),
+                })
+            },
+        )
         .child(
             v_flex()
                 .gap(px(SPACE_XS))

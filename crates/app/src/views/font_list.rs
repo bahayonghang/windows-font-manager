@@ -10,6 +10,7 @@ use gpui_kit::*;
 use crate::preview_cache::{PreviewRequest, ink_channels_from_tint};
 use crate::shell::AppShell;
 use crate::theme::{self, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, TypeScale, UiTheme};
+use crate::views::collections::{DraggedFamily, DraggedFamilyBadge};
 use crate::views::{render_family_badges, render_preview_slot};
 
 /// Render the virtualized List view over all filtered families.
@@ -66,6 +67,7 @@ fn render_list_row(
     let t = cx.global::<UiTheme>().tokens;
     let hover = t.hover.color();
     let family_name = family.family.clone();
+    let drag_family = family.family.clone();
 
     let mut title_row = h_flex()
         .gap(px(SPACE_SM))
@@ -110,6 +112,16 @@ fn render_list_row(
             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                 this.handle_family_click(family_name.clone(), ev.modifiers(), cx);
             }))
+            .on_drag(
+                DraggedFamily {
+                    family: drag_family,
+                },
+                |drag, _, _, cx| {
+                    cx.new(|_| DraggedFamilyBadge {
+                        family: drag.family.clone(),
+                    })
+                },
+            )
             .child(
                 h_flex()
                     .gap(px(SPACE_MD))

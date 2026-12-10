@@ -694,7 +694,7 @@ impl StateDb {
             })?;
             for r in rows {
                 let (k, v) = r?;
-                curation.insert(k, v);
+                curation.insert(k.trim().to_lowercase(), v);
             }
         }
 
@@ -712,7 +712,10 @@ impl StateDb {
             })?;
             for r in rows {
                 let (fam, tag) = r?;
-                family_tags.entry(fam).or_default().push(tag);
+                family_tags
+                    .entry(fam.trim().to_lowercase())
+                    .or_default()
+                    .push(tag);
             }
         }
 
@@ -809,11 +812,12 @@ impl StateDb {
         let mut families: Vec<FamilySummary> = grouped
             .into_values()
             .map(|acc| {
+                let norm_family = acc.family.trim().to_lowercase();
                 let (favorite, rating, license_verdict, license_source) = curation
-                    .get(&acc.family)
+                    .get(&norm_family)
                     .copied()
                     .unwrap_or((false, 0, LicenseVerdict::Unknown, LicenseSource::Auto));
-                let tags = family_tags.remove(&acc.family).unwrap_or_default();
+                let tags = family_tags.remove(&norm_family).unwrap_or_default();
                 FamilySummary {
                     family: acc.family,
                     localized_family: acc.localized_family,

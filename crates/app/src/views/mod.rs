@@ -1,8 +1,10 @@
 //! Font browser views: toolbar, virtualized List view, virtualized Grid view,
 //! and shared preview/badge building blocks.
 
+pub mod collections;
 pub mod font_grid;
 pub mod font_list;
+pub mod snapshots;
 pub mod toolbar;
 pub mod trash;
 
@@ -51,6 +53,7 @@ pub fn render_family_badges(family: &FamilySummary, idx: usize, cx: &mut Context
     let hover = t.hover.color();
 
     let mut badges = h_flex().gap(px(SPACE_XS)).items_center().flex_shrink_0();
+    badges = badges.child(collections::render_favorite_star_button(family, idx, cx));
 
     if let Some(first_fmt) = family.formats.first() {
         badges = badges.child(

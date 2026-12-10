@@ -10,19 +10,28 @@ use font_core::activator::{
     ActivationMode, ActivationResult, ActivatorError, DeactivationResult, FontActivator,
     RepairRegistryReport, system_fonts_dir, user_fonts_dir,
 };
+use font_core::curation::{
+    CollectionRecord, CurationError, CurationList, FamilyCuration, TagRecord,
+};
 use font_core::db::{DbError, FaceFilter, FamilyFilter, StateDb};
 use font_core::importer::ImportError;
 use font_core::model::{
     Config, FaceSlim, FamilySummary, LibraryConfig, Page, ScanReport, Source, StatusSummary,
+    TagColorKey,
 };
 use font_core::paths::{DataRoot, PathError, normalize_path_key};
 use font_core::raster::RasterError;
 use font_core::scanner::{ScanFailure, ScanSourceDir, scan_sources};
+use font_core::snapshot::{
+    ApplySnapshotResult, CollectionApplyResult, SnapshotApplyMode, SnapshotError, SnapshotList,
+    SnapshotSummary, TakeSnapshotResult,
+};
 use font_core::trash::{MoveToTrashResult, PurgeTrashResult, RestoreFromTrashResult, TrashItem};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use win_fonts::WinFontsActivator;
 
+use crate::curation_service::{CurationSetRequest, CurationSetResult};
 use crate::import_service::{
     ImportFontsResult, LibraryListResult, RemoveLibraryResult, SwitchLibraryResult,
     normalize_config_active_library, resolve_scan_sources,
@@ -64,6 +73,10 @@ pub enum ServiceError {
     Activator(#[from] ActivatorError),
     #[error("import error: {0}")]
     Import(#[from] ImportError),
+    #[error("{0}")]
+    Curation(#[from] CurationError),
+    #[error("{0}")]
+    Snapshot(#[from] SnapshotError),
     #[error("internal state lock poisoned")]
     LockPoisoned,
 }
@@ -84,6 +97,26 @@ impl ServiceError {
             ServiceError::Scan(_) => "scan_error",
             ServiceError::Activator(_) => "activator_error",
             ServiceError::Import(_) => "import_error",
+            ServiceError::Curation(err) => match err {
+                CurationError::InvalidRating { .. } => "invalid_rating",
+                CurationError::InvalidFamily(_)
+                | CurationError::InvalidTagName(_)
+                | CurationError::InvalidTagColor(_)
+                | CurationError::InvalidCollectionName(_) => "invalid_argument",
+                CurationError::TagAlreadyExists(_) | CurationError::CollectionAlreadyExists(_) => {
+                    "already_exists"
+                }
+                CurationError::TagNotFound(_) | CurationError::CollectionNotFound(_) => "not_found",
+                CurationError::Db(_) | CurationError::Sqlite(_) => "db_error",
+            },
+            ServiceError::Snapshot(err) => match err {
+                SnapshotError::InvalidName(_) | SnapshotError::InvalidFormat(_) => {
+                    "invalid_argument"
+                }
+                SnapshotError::NotFound { .. } => "snapshot_not_found",
+                SnapshotError::Io { .. } => "io_error",
+                SnapshotError::Db(_) | SnapshotError::Sqlite(_) => "db_error",
+            },
             ServiceError::LockPoisoned => "internal_error",
         }
     }
@@ -319,8 +352,30 @@ impl FontService {
     ///
     /// Prechecks against DB and activator state so already-inactive targets return
     /// `changed: false` with zero Win32 calls. System fonts are always skipped.
+    /// When `>= 5` active library faces will be deactivated and `auto_safety_snapshot`
+    /// is enabled, captures a timestamped **Safety snapshot** beforehand.
     pub fn deactivate_fonts(&self, targets: &[String]) -> Result<DeactivationResult, ServiceError> {
-        crate::activation::deactivate_fonts(&self.db, self.activator.as_ref(), targets)
+        let (result, _safety) = self.deactivate_fonts_with_safety(targets)?;
+        Ok(result)
+    }
+
+    /// Deactivate target Families or font file paths and return any automatic **Safety snapshot**
+    /// name captured prior to a bulk (`>= 5` faces) deactivation.
+    pub fn deactivate_fonts_with_safety(
+        &self,
+        targets: &[String],
+    ) -> Result<(DeactivationResult, Option<String>), ServiceError> {
+        let safety = if self.config_snapshot()?.agent_policy.auto_safety_snapshot {
+            crate::curation_service::maybe_capture_bulk_deactivate_safety_snapshot(
+                &self.db,
+                self.activator.as_ref(),
+                targets,
+            )?
+        } else {
+            None
+        };
+        let res = crate::activation::deactivate_fonts(&self.db, self.activator.as_ref(), targets)?;
+        Ok((res, safety))
     }
 
     /// Re-load active non-system HKCU fonts into GDI on startup and reconcile SQLite state.
@@ -413,5 +468,218 @@ impl FontService {
     /// Permanently delete all files from `<data_root>/Trash/` and clear `trash_items`.
     pub fn empty_trash(&self) -> Result<PurgeTrashResult, ServiceError> {
         crate::import_service::empty_trash(self)
+    }
+
+    // -----------------------------------------------------------------------
+    // Curation (Favorites, Ratings, Notes, Tags, Collections)
+    // -----------------------------------------------------------------------
+
+    /// List curation state (`full == false` returns slim counts, favorites, and ratings).
+    pub fn list_curation(&self, full: bool) -> Result<CurationList, ServiceError> {
+        crate::curation_service::list_curation(&self.db, full)
+    }
+
+    /// Apply a batched curation update (favorite, rating, note, tags, collections).
+    pub fn set_curation(
+        &self,
+        req: &CurationSetRequest,
+    ) -> Result<CurationSetResult, ServiceError> {
+        crate::curation_service::apply_curation_set(&self.db, req)
+    }
+
+    pub fn get_family_curation(&self, family: &str) -> Result<FamilyCuration, ServiceError> {
+        let db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+        Ok(db.get_family_curation(family)?)
+    }
+
+    pub fn set_favorite(
+        &self,
+        family: &str,
+        favorite: bool,
+    ) -> Result<FamilyCuration, ServiceError> {
+        let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+        Ok(db.set_favorite(family, favorite)?)
+    }
+
+    pub fn toggle_favorite(&self, family: &str) -> Result<FamilyCuration, ServiceError> {
+        let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+        Ok(db.toggle_favorite(family)?)
+    }
+
+    pub fn set_rating(&self, family: &str, rating: u8) -> Result<FamilyCuration, ServiceError> {
+        let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+        Ok(db.set_rating(family, rating)?)
+    }
+
+    pub fn set_note(&self, family: &str, note: &str) -> Result<FamilyCuration, ServiceError> {
+        let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+        Ok(db.set_note(family, note)?)
+    }
+
+    pub fn create_tag(
+        &self,
+        name: &str,
+        color_key: TagColorKey,
+    ) -> Result<TagRecord, ServiceError> {
+        let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+        Ok(db.create_tag(name, color_key)?)
+    }
+
+    pub fn update_tag(
+        &self,
+        name: &str,
+        new_name: Option<&str>,
+        color_key: Option<TagColorKey>,
+    ) -> Result<TagRecord, ServiceError> {
+        let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+        Ok(db.update_tag(name, new_name, color_key)?)
+    }
+
+    pub fn delete_tag(&self, name: &str) -> Result<(), ServiceError> {
+        let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+        Ok(db.delete_tag(name)?)
+    }
+
+    pub fn attach_tag(&self, family: &str, tag_name: &str) -> Result<FamilyCuration, ServiceError> {
+        let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+        Ok(db.attach_tag(family, tag_name)?)
+    }
+
+    pub fn detach_tag(&self, family: &str, tag_name: &str) -> Result<FamilyCuration, ServiceError> {
+        let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+        Ok(db.detach_tag(family, tag_name)?)
+    }
+
+    pub fn list_tags(&self) -> Result<Vec<TagRecord>, ServiceError> {
+        let db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+        Ok(db.list_tags()?)
+    }
+
+    pub fn create_collection(
+        &self,
+        name: &str,
+        description: Option<&str>,
+    ) -> Result<CollectionRecord, ServiceError> {
+        let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+        Ok(db.create_collection(name, description)?)
+    }
+
+    pub fn rename_collection(
+        &self,
+        name: &str,
+        new_name: &str,
+    ) -> Result<CollectionRecord, ServiceError> {
+        let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+        Ok(db.rename_collection(name, new_name)?)
+    }
+
+    pub fn delete_collection(&self, name: &str) -> Result<(), ServiceError> {
+        let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+        Ok(db.delete_collection(name)?)
+    }
+
+    pub fn add_to_collection(
+        &self,
+        collection_name: &str,
+        family: &str,
+    ) -> Result<CollectionRecord, ServiceError> {
+        let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+        Ok(db.add_to_collection(collection_name, family)?)
+    }
+
+    pub fn remove_from_collection(
+        &self,
+        collection_name: &str,
+        family: &str,
+    ) -> Result<CollectionRecord, ServiceError> {
+        let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+        Ok(db.remove_from_collection(collection_name, family)?)
+    }
+
+    pub fn list_collections(&self) -> Result<Vec<CollectionRecord>, ServiceError> {
+        let db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+        Ok(db.list_collections()?)
+    }
+
+    /// Switch to a **Collection** (activate its library faces, deactivate other active library faces,
+    /// capturing an automatic Safety snapshot first whenever any active library face will be deactivated).
+    pub fn switch_collection(&self, name: &str) -> Result<CollectionApplyResult, ServiceError> {
+        crate::curation_service::apply_collection(
+            &self.db,
+            self.activator.as_ref(),
+            name,
+            SnapshotApplyMode::Switch,
+            self.config_snapshot()?.agent_policy.auto_safety_snapshot,
+        )
+    }
+
+    /// Merge a **Collection** (activate its library faces without deactivating other active faces).
+    pub fn merge_collection(&self, name: &str) -> Result<CollectionApplyResult, ServiceError> {
+        crate::curation_service::apply_collection(
+            &self.db,
+            self.activator.as_ref(),
+            name,
+            SnapshotApplyMode::Merge,
+            self.config_snapshot()?.agent_policy.auto_safety_snapshot,
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // Exact-FaceId Snapshots & Safety Snapshots
+    // -----------------------------------------------------------------------
+
+    /// Take a full (`families == None`) or partial (`families == Some(list)`) **Snapshot**.
+    pub fn take_snapshot(
+        &self,
+        name: &str,
+        families: Option<&[String]>,
+        description: Option<&str>,
+    ) -> Result<TakeSnapshotResult, ServiceError> {
+        crate::curation_service::take_snapshot(
+            &self.db,
+            self.activator.as_ref(),
+            name,
+            families,
+            description,
+        )
+    }
+
+    /// Apply a **Snapshot** in `Switch` or `Merge` mode by exact `FaceId`.
+    pub fn apply_snapshot(
+        &self,
+        name: &str,
+        mode: SnapshotApplyMode,
+    ) -> Result<ApplySnapshotResult, ServiceError> {
+        crate::curation_service::apply_snapshot(
+            &self.db,
+            self.activator.as_ref(),
+            name,
+            mode,
+            self.config_snapshot()?.agent_policy.auto_safety_snapshot,
+        )
+    }
+
+    /// List stored **Snapshots** (`full == false` returns slim summaries without `faces`).
+    pub fn list_snapshots(&self, full: bool) -> Result<SnapshotList, ServiceError> {
+        crate::curation_service::list_snapshots(&self.db, full)
+    }
+
+    /// Delete a **Snapshot** by name.
+    pub fn delete_snapshot(&self, name: &str) -> Result<SnapshotSummary, ServiceError> {
+        crate::curation_service::delete_snapshot(&self.db, name)
+    }
+
+    /// Export a **Snapshot** to a JSON file.
+    pub fn export_snapshot_json(
+        &self,
+        name: &str,
+        path: &Path,
+    ) -> Result<SnapshotSummary, ServiceError> {
+        crate::curation_service::export_snapshot_json(&self.db, name, path)
+    }
+
+    /// Import a **Snapshot** from a JSON file.
+    pub fn import_snapshot_json(&self, path: &Path) -> Result<TakeSnapshotResult, ServiceError> {
+        crate::curation_service::import_snapshot_json(&self.db, path)
     }
 }
