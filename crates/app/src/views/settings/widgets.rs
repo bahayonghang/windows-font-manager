@@ -4,10 +4,12 @@
 //! - Responsive `< 120 px` label-width wrapping
 //! - Native-glass toggle switches, segmented option pills, and flat action buttons
 
+use font_core::model::LanguagePref;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::i18n::{StrKey, tr};
 use crate::shell::AppShell;
 use crate::theme::{
     RADIUS_CARD, RADIUS_CONTROL, SETTINGS_MAX_CONTENT_WIDTH, SPACE_LG, SPACE_MD, SPACE_SM, Tokens,
@@ -362,12 +364,17 @@ pub fn render_expander_body_block(
 pub fn render_switch(
     id: impl Into<ElementId>,
     checked: bool,
+    lang: LanguagePref,
     t: Tokens,
     on_toggle: impl Fn(&mut AppShell, &ClickEvent, &mut Window, &mut Context<AppShell>) + 'static,
     cx: &mut Context<AppShell>,
 ) -> Stateful<Div> {
     let hover = t.hover.color();
-    let label = if checked { "开" } else { "关" };
+    let label = if checked {
+        tr(lang, StrKey::CommonOn)
+    } else {
+        tr(lang, StrKey::CommonOff)
+    };
 
     h_flex()
         .id(id)

@@ -22,7 +22,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use wfm::{CallerContext, PageParams, generate_bearer_token};
 
+use crate::i18n::{StrKey, fmt_error_banner, fmt_settings_repair_confirm_body, tr};
 use crate::overlays::{self, ConfirmDialog};
+use crate::platform_win;
 use crate::shell::AppShell;
 use crate::theme::{
     self, RADIUS_CARD, RADIUS_CONTROL, SELECTION_PILL, SETTINGS_MAX_CONTENT_WIDTH, SPACE_LG,
@@ -76,21 +78,31 @@ pub struct SettingsState {
 }
 
 impl SettingsState {
-    pub fn new(initial_port: u16, window: &mut Window, cx: &mut Context<AppShell>) -> Self {
-        let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("搜索设置或配置键 (/)"));
+    pub fn new(
+        initial_port: u16,
+        lang: LanguagePref,
+        window: &mut Window,
+        cx: &mut Context<AppShell>,
+    ) -> Self {
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(lang, StrKey::SettingsSearchPlaceholder))
+        });
         let port_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("端口")
+                .placeholder(tr(lang, StrKey::SettingsPortPlaceholder))
                 .default_value(initial_port.to_string())
         });
         let add_client_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("客户端标识，例如 mcp:windsurf 或 http:bot")
+            InputState::new(window, cx).placeholder(tr(lang, StrKey::SettingsAddClientPlaceholder))
         });
-        let audit_action_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("按动作筛选，例如 activate_fonts"));
-        let audit_client_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("按客户端筛选，例如 mcp:claude"));
+        let audit_action_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr(lang, StrKey::SettingsAuditActionPlaceholder))
+        });
+        let audit_client_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr(lang, StrKey::SettingsAuditClientPlaceholder))
+        });
 
         let search_sub = cx.subscribe_in(
             &search_input,
@@ -156,6 +168,29 @@ impl SettingsState {
         if !self.expanded.remove(expander_id) {
             self.expanded.insert(expander_id);
         }
+    }
+
+    pub fn update_placeholders(
+        &self,
+        lang: LanguagePref,
+        window: &mut Window,
+        cx: &mut Context<AppShell>,
+    ) {
+        self.search_input.update(cx, |s, cx| {
+            s.set_placeholder(tr(lang, StrKey::SettingsSearchPlaceholder), window, cx)
+        });
+        self.port_input.update(cx, |s, cx| {
+            s.set_placeholder(tr(lang, StrKey::SettingsPortPlaceholder), window, cx)
+        });
+        self.add_client_input.update(cx, |s, cx| {
+            s.set_placeholder(tr(lang, StrKey::SettingsAddClientPlaceholder), window, cx)
+        });
+        self.audit_action_input.update(cx, |s, cx| {
+            s.set_placeholder(tr(lang, StrKey::SettingsAuditActionPlaceholder), window, cx)
+        });
+        self.audit_client_input.update(cx, |s, cx| {
+            s.set_placeholder(tr(lang, StrKey::SettingsAuditClientPlaceholder), window, cx)
+        });
     }
 }
 
@@ -422,6 +457,7 @@ fn persist_and_apply_appearance(
         }
     }
     theme::apply_appearance(window, cx, &next, &facts);
+    shell.refresh_tray_snapshot(cx);
     cx.notify();
 }
 
@@ -855,18 +891,13 @@ pub fn clear_audit_filters(shell: &mut AppShell, window: &mut Window, cx: &mut C
     refresh_audit_log(shell, cx);
 }
 
-pub fn set_language_pref(shell: &mut AppShell, lang: LanguagePref, cx: &mut Context<AppShell>) {
-    let Some(svc) = shell.service_arc() else {
-        return;
-    };
-    match svc.update_language(lang) {
-        Ok(saved) => {
-            shell.set_notice(Some(format!("已保存界面语言偏好：{}", saved.as_str())));
-            shell.set_error(None);
-        }
-        Err(err) => shell.set_error(Some(err.to_string())),
-    }
-    cx.notify();
+pub fn set_language_pref(
+    shell: &mut AppShell,
+    lang: LanguagePref,
+    window: &mut Window,
+    cx: &mut Context<AppShell>,
+) {
+    shell.apply_language(lang, window, cx);
 }
 
 fn mutate_system_config(
@@ -880,8 +911,9 @@ fn mutate_system_config(
     };
     let mut sys = svc.config().system;
     mutate(&mut sys);
-    match svc.update_system_config(sys) {
+    match svc.update_system_config(sys.clone()) {
         Ok(_) => {
+            shell.sync_system_runtime_flags(&sys);
             shell.set_error(None);
             if rescan {
                 shell.start_background_scan(cx);
@@ -901,7 +933,16 @@ pub fn toggle_close_to_tray(shell: &mut AppShell, cx: &mut Context<AppShell>) {
 }
 
 pub fn toggle_autostart(shell: &mut AppShell, cx: &mut Context<AppShell>) {
-    mutate_system_config(shell, |s| s.autostart = !s.autostart, false, cx);
+    let Some(svc) = shell.service_arc() else {
+        return;
+    };
+    let next_enabled = !svc.config().system.autostart;
+    if let Err(err) = platform_win::sync_autostart(next_enabled) {
+        shell.set_error(Some(err));
+        cx.notify();
+        return;
+    }
+    mutate_system_config(shell, |s| s.autostart = next_enabled, false, cx);
 }
 
 pub fn toggle_scan_system_fonts(shell: &mut AppShell, cx: &mut Context<AppShell>) {
@@ -929,6 +970,7 @@ fn render_search_results_list(
     let t = cx.global::<UiTheme>().tokens;
     let hover = t.hover.color();
     let pressed = t.pressed.color();
+    let lang = shell.language();
 
     let mut list = v_flex().w_full().gap(px(2.));
     if hits.is_empty() {
@@ -938,7 +980,7 @@ fn render_search_results_list(
                 .py(px(SPACE_MD))
                 .type_meta()
                 .text_color(t.muted.color())
-                .child("未找到匹配的设置项"),
+                .child(tr(lang, StrKey::SettingsSearchEmpty)),
         );
     }
 
@@ -949,9 +991,13 @@ fn render_search_results_list(
     for (idx, entry) in hits.iter().copied().enumerate() {
         let selected = idx == active_idx;
         let sub_label = if entry.expander_id.is_some() {
-            format!("{} · 自动展开", entry.category.label())
+            format!(
+                "{} · {}",
+                entry.category.label_for(lang),
+                tr(lang, StrKey::SettingsAutoExpandSuffix)
+            )
         } else {
-            entry.category.label().to_owned()
+            entry.category.label_for(lang).to_owned()
         };
 
         list = list.child(
@@ -984,7 +1030,7 @@ fn render_search_results_list(
                         } else {
                             t.ink.color()
                         })
-                        .child(entry.title),
+                        .child(entry.title_for(lang)),
                 )
                 .child(
                     div()
@@ -1008,6 +1054,7 @@ fn render_nav_rail(
     let t = cx.global::<UiTheme>().tokens;
     let hover = t.hover.color();
     let pressed = t.pressed.color();
+    let lang = shell.language();
 
     let mut rail = v_flex()
         .w(px(rail_width))
@@ -1018,12 +1065,16 @@ fn render_nav_rail(
         .gap(px(SPACE_SM));
 
     if narrow {
+        let back_tip = tr(lang, StrKey::SettingsBackTooltip);
+        let search_tip = tr(lang, StrKey::SettingsSearchTooltip);
         // Compact 56 px icon-only rail with flat opaque tooltips.
         rail = rail
             .items_center()
             .child(
                 div()
                     .id("settings-back-compact")
+                    .accessibility_id("settings-back-compact")
+                    .aria_label(back_tip)
                     .w(px(40.))
                     .h(px(36.))
                     .flex()
@@ -1035,7 +1086,7 @@ fn render_nav_rail(
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
                     .active(move |s| s.bg(pressed))
-                    .tooltip(|_, cx| overlays::flat_tooltip_view("返回字体库 (Esc)", cx))
+                    .tooltip(move |_, cx| overlays::flat_tooltip_view(back_tip, cx))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         close_settings(this, window, cx);
                     }))
@@ -1044,6 +1095,8 @@ fn render_nav_rail(
             .child(
                 div()
                     .id("settings-search-compact")
+                    .accessibility_id("settings-search-compact")
+                    .aria_label(search_tip)
                     .w(px(40.))
                     .h(px(36.))
                     .flex()
@@ -1064,7 +1117,7 @@ fn render_nav_rail(
                             .active(move |s| s.bg(pressed))
                     })
                     .cursor_pointer()
-                    .tooltip(|_, cx| overlays::flat_tooltip_view("搜索设置 (/)", cx))
+                    .tooltip(move |_, cx| overlays::flat_tooltip_view(search_tip, cx))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         if this.settings_state.narrow_search_expanded {
                             clear_settings_search(this, window, cx);
@@ -1079,10 +1132,12 @@ fn render_nav_rail(
 
         for cat in SettingsCategory::ALL {
             let selected = shell.settings_state.active_category == cat;
-            let label = cat.label();
+            let label = cat.label_for(lang);
             rail = rail.child(
                 div()
                     .id(cat.id())
+                    .accessibility_id(cat.id())
+                    .aria_label(label)
                     .relative()
                     .w(px(40.))
                     .h(px(36.))
@@ -1139,6 +1194,8 @@ fn render_nav_rail(
                 .child(
                     div()
                         .id("settings-back-btn")
+                        .accessibility_id("settings-back-btn")
+                        .aria_label(tr(lang, StrKey::SettingsBack))
                         .h(px(30.))
                         .px(px(SPACE_SM))
                         .flex()
@@ -1153,14 +1210,21 @@ fn render_nav_rail(
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                             close_settings(this, window, cx);
                         }))
-                        .child("← 返回"),
+                        .child(tr(lang, StrKey::SettingsBack)),
                 )
-                .child(div().type_title().text_color(t.ink.color()).child("设置")),
+                .child(
+                    div()
+                        .type_title()
+                        .text_color(t.ink.color())
+                        .child(tr(lang, StrKey::TitleSettings)),
+                ),
         )
         .child(
-            div()
-                .w_full()
-                .child(Input::new(&shell.settings_state.search_input).cleanable(true)),
+            div().w_full().child(
+                Input::new(&shell.settings_state.search_input)
+                    .accessibility_id("settings-search-input")
+                    .cleanable(true),
+            ),
         );
 
     if !shell.settings_state.search_query.trim().is_empty() {
@@ -1176,9 +1240,12 @@ fn render_nav_rail(
         let mut nav_list = v_flex().w_full().gap(px(2.));
         for cat in SettingsCategory::ALL {
             let selected = shell.settings_state.active_category == cat;
+            let label = cat.label_for(lang);
             nav_list = nav_list.child(
                 h_flex()
                     .id(cat.id())
+                    .accessibility_id(cat.id())
+                    .aria_label(label)
                     .relative()
                     .w_full()
                     .h(px(36.))
@@ -1226,7 +1293,7 @@ fn render_nav_rail(
                             .justify_center()
                             .child(cat.glyph()),
                     )
-                    .child(div().min_w_0().flex_1().child(cat.label())),
+                    .child(div().min_w_0().flex_1().child(label)),
             );
         }
         rail = rail.child(nav_list);
@@ -1242,6 +1309,7 @@ pub fn render_settings_view(
     cx: &mut Context<AppShell>,
 ) -> AnyElement {
     let t = cx.global::<UiTheme>().tokens;
+    let lang = shell.language();
     let window_width = f32::from(window.viewport_size().width);
     let narrow = is_narrow_rail(window_width);
     let rail_width = effective_rail_width(window_width);
@@ -1263,13 +1331,13 @@ pub fn render_settings_view(
             div()
                 .type_display()
                 .text_color(t.ink.color())
-                .child(active_cat.label()),
+                .child(active_cat.label_for(lang)),
         )
         .child(
             div()
                 .type_meta()
                 .text_color(t.muted.color())
-                .child(active_cat.description()),
+                .child(active_cat.description_for(lang)),
         );
 
     let section_cards = match active_cat {
@@ -1353,7 +1421,7 @@ pub fn render_settings_view(
                             .pt(px(SPACE_SM))
                             .type_meta()
                             .text_color(t.danger.color())
-                            .child(format!("错误：{err}")),
+                            .child(fmt_error_banner(lang, &err)),
                     )
                 })
                 .child(detail_scroll),
@@ -1369,6 +1437,7 @@ pub fn render_settings_confirm_dialog(
     if !shell.settings_state.repair_confirm_open {
         return None;
     }
+    let lang = shell.language();
     let count = shell
         .settings_state
         .repair_report
@@ -1380,14 +1449,12 @@ pub fn render_settings_confirm_dialog(
     Some(
         ConfirmDialog::new(
             "settings-repair-confirm-dialog",
-            "确认备份并修复 HKCU 字体注册表",
-            format!(
-                "即将对当前用户的 HKCU 字体注册表执行 {count} 项修复操作。执行前将自动在数据目录 backups/ 下保存完整 JSON 备份，且绝不触碰任何系统字体（HKLM）。"
-            ),
+            tr(lang, StrKey::SettingsRepairConfirmTitle),
+            fmt_settings_repair_confirm_body(lang, count),
             shell.settings_state.repair_dialog_focus.clone(),
         )
-        .confirm_label("备份并执行修复")
-        .cancel_label("取消")
+        .confirm_label(tr(lang, StrKey::SettingsRepairApplyBtn))
+        .cancel_label(tr(lang, StrKey::CommonCancel))
         .danger(true)
         .on_confirm(move |_window, cx| {
             let _ = entity.update(cx, |this, cx| {

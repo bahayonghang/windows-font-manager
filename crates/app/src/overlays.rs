@@ -12,16 +12,20 @@
 
 use std::rc::Rc;
 
+use font_core::model::LanguagePref;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::i18n::{StrKey, tr};
 use crate::theme::{
     RADIUS_CARD, RADIUS_CONTROL, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, Tokens, TypeScale, UiTheme,
 };
+use crate::views::command_palette::fuzzy_match_score;
 
 type DismissCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 type SelectCallback = Rc<dyn Fn(&SharedString, &mut Window, &mut App)>;
+type JumpFamilyCallback = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 
 /// Restore keyboard focus to the triggering element after an overlay closes.
 pub fn restore_focus(return_focus: Option<&FocusHandle>, window: &mut Window, cx: &mut App) {
@@ -160,21 +164,55 @@ impl ContextMenuItem {
     }
 }
 
+/// Search scope for Right-Click Context Menu type-to-search (`Tab` toggles).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ContextSearchScope {
+    #[default]
+    All,
+    Active,
+}
+
+impl ContextSearchScope {
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::All => Self::Active,
+            Self::Active => Self::All,
+        }
+    }
+}
+
+/// Candidate Family searchable via Context Menu type-to-search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextSearchCandidate {
+    pub family: String,
+    pub localized_family: Option<String>,
+    pub is_active: bool,
+}
+
 /// Outcome of handling one keystroke in [`ContextMenuState`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuKeyOutcome {
     Moved,
     Activate(SharedString),
+    JumpToFamily(String),
+    SearchUpdated,
     Dismiss,
     Ignored,
 }
 
-/// Pure keyboard-navigation state machine for [`ContextMenu`].
+/// Pure keyboard-navigation & type-to-search state machine for [`ContextMenu`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextMenuState {
     pub items: Vec<ContextMenuItem>,
     pub active_index: Option<usize>,
+    pub search_candidates: Vec<ContextSearchCandidate>,
+    pub type_search_query: String,
+    pub search_scope: ContextSearchScope,
+    pub search_matches: Vec<ContextSearchCandidate>,
+    pub search_active_index: Option<usize>,
 }
+
+const MAX_CONTEXT_SEARCH_MATCHES: usize = 8;
 
 impl ContextMenuState {
     pub fn new(items: Vec<ContextMenuItem>) -> Self {
@@ -182,7 +220,95 @@ impl ContextMenuState {
         Self {
             items,
             active_index,
+            search_candidates: Vec::new(),
+            type_search_query: String::new(),
+            search_scope: ContextSearchScope::All,
+            search_matches: Vec::new(),
+            search_active_index: None,
         }
+    }
+
+    pub fn with_search_candidates(mut self, candidates: Vec<ContextSearchCandidate>) -> Self {
+        self.search_candidates = candidates;
+        self
+    }
+
+    pub fn is_searching(&self) -> bool {
+        !self.type_search_query.is_empty()
+    }
+
+    pub fn toggle_search_scope(&mut self) {
+        self.search_scope = self.search_scope.toggle();
+        self.recompute_search_matches();
+    }
+
+    pub fn recompute_search_matches(&mut self) {
+        if self.type_search_query.is_empty() {
+            self.search_matches.clear();
+            self.search_active_index = None;
+            return;
+        }
+        let mut scored: Vec<(i32, usize, ContextSearchCandidate)> = Vec::new();
+        for (idx, cand) in self.search_candidates.iter().enumerate() {
+            if self.search_scope == ContextSearchScope::Active && !cand.is_active {
+                continue;
+            }
+            let best = [
+                fuzzy_match_score(&self.type_search_query, &cand.family),
+                cand.localized_family
+                    .as_deref()
+                    .and_then(|loc| fuzzy_match_score(&self.type_search_query, loc)),
+            ]
+            .into_iter()
+            .flatten()
+            .max();
+            if let Some(score) = best {
+                scored.push((score, idx, cand.clone()));
+            }
+        }
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        self.search_matches = scored
+            .into_iter()
+            .take(MAX_CONTEXT_SEARCH_MATCHES)
+            .map(|(_, _, c)| c)
+            .collect();
+        self.search_active_index = if self.search_matches.is_empty() {
+            None
+        } else {
+            Some(0)
+        };
+    }
+
+    pub fn active_search_family(&self) -> Option<&str> {
+        let idx = self.search_active_index?;
+        self.search_matches.get(idx).map(|c| c.family.as_str())
+    }
+
+    pub fn set_search_active(&mut self, index: usize) {
+        if index < self.search_matches.len() {
+            self.search_active_index = Some(index);
+        }
+    }
+
+    fn move_search_next(&mut self) -> bool {
+        let len = self.search_matches.len();
+        if len == 0 {
+            return false;
+        }
+        self.search_active_index = Some(self.search_active_index.map_or(0, |i| (i + 1) % len));
+        true
+    }
+
+    fn move_search_prev(&mut self) -> bool {
+        let len = self.search_matches.len();
+        if len == 0 {
+            return false;
+        }
+        self.search_active_index = Some(
+            self.search_active_index
+                .map_or(len - 1, |i| if i == 0 { len - 1 } else { i - 1 }),
+        );
+        true
     }
 
     pub fn move_next(&mut self) -> bool {
@@ -260,6 +386,105 @@ impl ContextMenuState {
     }
 
     pub fn handle_key(&mut self, key: &str) -> MenuKeyOutcome {
+        self.handle_key_event(key, None, false, false)
+    }
+
+    /// Handle a full keyboard event including printable characters for live
+    /// type-to-search, `Tab` scope toggling (`Active`/`All`), `Backspace`,
+    /// `↑`/`↓`/`Enter`, and two-stage `Esc` (clears search first, then closes).
+    pub fn handle_key_event(
+        &mut self,
+        key: &str,
+        key_char: Option<&str>,
+        ctrl: bool,
+        alt: bool,
+    ) -> MenuKeyOutcome {
+        if key == "tab" && !self.search_candidates.is_empty() {
+            self.toggle_search_scope();
+            return MenuKeyOutcome::SearchUpdated;
+        }
+
+        if key == "backspace" {
+            if !self.type_search_query.is_empty() {
+                self.type_search_query.pop();
+                self.recompute_search_matches();
+                return MenuKeyOutcome::SearchUpdated;
+            }
+            return MenuKeyOutcome::Ignored;
+        }
+
+        if key == "escape" {
+            if !self.type_search_query.is_empty() {
+                self.type_search_query.clear();
+                self.recompute_search_matches();
+                return MenuKeyOutcome::SearchUpdated;
+            }
+            return MenuKeyOutcome::Dismiss;
+        }
+
+        if self.is_searching() {
+            match key {
+                "down" => {
+                    return if self.move_search_next() {
+                        MenuKeyOutcome::Moved
+                    } else {
+                        MenuKeyOutcome::Ignored
+                    };
+                }
+                "up" => {
+                    return if self.move_search_prev() {
+                        MenuKeyOutcome::Moved
+                    } else {
+                        MenuKeyOutcome::Ignored
+                    };
+                }
+                "home" => {
+                    if !self.search_matches.is_empty() {
+                        self.search_active_index = Some(0);
+                        return MenuKeyOutcome::Moved;
+                    }
+                    return MenuKeyOutcome::Ignored;
+                }
+                "end" => {
+                    if !self.search_matches.is_empty() {
+                        self.search_active_index = Some(self.search_matches.len() - 1);
+                        return MenuKeyOutcome::Moved;
+                    }
+                    return MenuKeyOutcome::Ignored;
+                }
+                "enter" => {
+                    return self
+                        .active_search_family()
+                        .map(|f| MenuKeyOutcome::JumpToFamily(f.to_owned()))
+                        .unwrap_or(MenuKeyOutcome::Ignored);
+                }
+                "space" if !ctrl && !alt => {
+                    self.type_search_query.push(' ');
+                    self.recompute_search_matches();
+                    return MenuKeyOutcome::SearchUpdated;
+                }
+                _ => {}
+            }
+        }
+
+        // Printable character appends to live type-to-search when candidates exist.
+        if !ctrl && !alt && !self.search_candidates.is_empty() {
+            let typed = key_char
+                .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+                .or_else(|| {
+                    (key.chars().count() == 1 && !key.chars().any(char::is_control) && key != " ")
+                        .then_some(key)
+                });
+            if let Some(text) = typed {
+                // Keep Space activating highlighted action when not searching.
+                if self.is_searching() || text != " " {
+                    self.type_search_query.push_str(text);
+                    self.recompute_search_matches();
+                    return MenuKeyOutcome::SearchUpdated;
+                }
+            }
+        }
+
         match key {
             "down" => {
                 if self.move_next() {
@@ -293,22 +518,24 @@ impl ContextMenuState {
                 .active_action_id()
                 .cloned()
                 .map_or(MenuKeyOutcome::Ignored, MenuKeyOutcome::Activate),
-            "escape" => MenuKeyOutcome::Dismiss,
             _ => MenuKeyOutcome::Ignored,
         }
     }
 }
 
 /// Anchored, opaque, shadow-free context menu with full keyboard navigation
-/// (`↑`/`↓`/`Home`/`End`/`Enter`/`Esc`), dividers, disabled items, and danger items.
+/// (`↑`/`↓`/`Home`/`End`/`Enter`/`Esc`), live type-to-search (`Tab` Active/All toggle),
+/// dividers, disabled items, and danger items.
 pub struct ContextMenu {
     id: ElementId,
     state: ContextMenuState,
+    language: LanguagePref,
     anchor: Point<Pixels>,
     min_width: Pixels,
     focus_handle: FocusHandle,
     return_focus: Option<FocusHandle>,
     on_select: Option<SelectCallback>,
+    on_jump_family: Option<JumpFamilyCallback>,
     on_dismiss: Option<DismissCallback>,
 }
 
@@ -325,13 +552,25 @@ impl ContextMenu {
         Self {
             id: id.into(),
             state: ContextMenuState::new(items),
+            language: LanguagePref::ZhCn,
             anchor,
-            min_width: px(196.),
+            min_width: px(244.),
             focus_handle,
             return_focus: None,
             on_select: None,
+            on_jump_family: None,
             on_dismiss: None,
         }
+    }
+
+    pub fn language(mut self, lang: LanguagePref) -> Self {
+        self.language = lang;
+        self
+    }
+
+    pub fn search_candidates(mut self, candidates: Vec<ContextSearchCandidate>) -> Self {
+        self.state = self.state.with_search_candidates(candidates);
+        self
     }
 
     pub fn min_width(mut self, width: Pixels) -> Self {
@@ -352,9 +591,51 @@ impl ContextMenu {
         self
     }
 
+    pub fn on_jump_family(
+        mut self,
+        callback: impl Fn(&str, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_jump_family = Some(Rc::new(callback));
+        self
+    }
+
     pub fn on_dismiss(mut self, callback: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_dismiss = Some(Rc::new(callback));
         self
+    }
+
+    /// Handle a key event forwarded from the shell's capture phase (e.g. `Esc` layered close).
+    pub fn handle_key_from_shell(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = event.keystroke.key.as_str();
+        let key_char = event.keystroke.key_char.as_deref();
+        let mods = event.keystroke.modifiers;
+        match self
+            .state
+            .handle_key_event(key, key_char, mods.control, mods.alt)
+        {
+            MenuKeyOutcome::Moved | MenuKeyOutcome::SearchUpdated => {
+                cx.notify();
+                true
+            }
+            MenuKeyOutcome::Activate(id) => {
+                self.activate(&id, window, cx);
+                true
+            }
+            MenuKeyOutcome::JumpToFamily(family) => {
+                self.jump_family(&family, window, cx);
+                true
+            }
+            MenuKeyOutcome::Dismiss => {
+                self.dismiss(window, cx);
+                true
+            }
+            MenuKeyOutcome::Ignored => false,
+        }
     }
 
     fn dismiss(&self, window: &mut Window, cx: &mut App) {
@@ -367,6 +648,13 @@ impl ContextMenu {
     fn activate(&self, id: &SharedString, window: &mut Window, cx: &mut App) {
         if let Some(ref cb) = self.on_select {
             cb(id, window, cx);
+        }
+        self.dismiss(window, cx);
+    }
+
+    fn jump_family(&self, family: &str, window: &mut Window, cx: &mut App) {
+        if let Some(ref cb) = self.on_jump_family {
+            cb(family, window, cx);
         }
         self.dismiss(window, cx);
     }
@@ -385,81 +673,247 @@ impl Render for ContextMenu {
         let hover_bg = solid.hover.color();
         let selection_bg = solid.selection.color();
         let focus_ring = solid.accent.color();
+        let lang = self.language;
 
         let mut list = v_flex().gap(px(2.));
-        for (idx, item) in self.state.items.iter().enumerate() {
-            match item {
-                ContextMenuItem::Divider => {
+
+        // Inline type-to-search strip whenever search candidates are attached.
+        if !self.state.search_candidates.is_empty() {
+            let scope_label = match self.state.search_scope {
+                ContextSearchScope::All => tr(lang, StrKey::CtxScopeAll),
+                ContextSearchScope::Active => tr(lang, StrKey::CtxScopeActive),
+            };
+            let is_active_scope = self.state.search_scope == ContextSearchScope::Active;
+            let searching = self.state.is_searching();
+
+            let search_strip = h_flex()
+                .id("ctx-search-strip")
+                .accessibility_id("ctx-search-strip")
+                .px(px(SPACE_SM))
+                .py(px(SPACE_XS))
+                .gap(px(SPACE_SM))
+                .items_center()
+                .justify_between()
+                .rounded(px(RADIUS_CONTROL))
+                .bg(solid.tile_bg.color())
+                .border_1()
+                .border_color(if searching {
+                    solid.accent.color()
+                } else {
+                    solid.border.color()
+                })
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .type_meta()
+                        .text_color(if searching {
+                            solid.ink.color()
+                        } else {
+                            solid.muted.color()
+                        })
+                        .child(if searching {
+                            self.state.type_search_query.clone()
+                        } else {
+                            tr(lang, StrKey::CtxSearchHint).to_owned()
+                        }),
+                )
+                .child(
+                    div()
+                        .id("ctx-search-scope-toggle")
+                        .accessibility_id("ctx-search-scope-toggle")
+                        .aria_label(scope_label)
+                        .flex_shrink_0()
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(if is_active_scope {
+                            solid.selection.color()
+                        } else {
+                            solid.card_bg.color()
+                        })
+                        .border_1()
+                        .border_color(if is_active_scope {
+                            solid.accent.color()
+                        } else {
+                            solid.border.color()
+                        })
+                        .type_meta()
+                        .text_color(if is_active_scope {
+                            solid.accent_text.color()
+                        } else {
+                            solid.muted.color()
+                        })
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.state.toggle_search_scope();
+                            cx.notify();
+                        }))
+                        .child(scope_label),
+                );
+
+            list = list
+                .child(search_strip)
+                .child(div().my(px(2.)).h(px(1.)).bg(solid.divider.color()));
+        }
+
+        if self.state.is_searching() {
+            if self.state.search_matches.is_empty() {
+                list = list.child(
+                    div()
+                        .px(px(SPACE_MD))
+                        .py(px(SPACE_SM))
+                        .type_meta()
+                        .text_color(solid.muted.color())
+                        .child(tr(lang, StrKey::CtxNoFamilyMatches)),
+                );
+            } else {
+                for (idx, cand) in self.state.search_matches.iter().enumerate() {
+                    let active = self.state.search_active_index == Some(idx);
+                    let fam_jump = cand.family.clone();
+                    let label = match &cand.localized_family {
+                        Some(loc) => format!("{} · {}", cand.family, loc),
+                        None => cand.family.clone(),
+                    };
+                    let active_badge = cand.is_active.then(|| tr(lang, StrKey::BadgeActive));
+
                     list = list.child(
-                        div()
-                            .my(px(SPACE_XS))
-                            .mx(px(SPACE_SM))
-                            .h(px(1.))
-                            .bg(solid.divider.color()),
+                        h_flex()
+                            .id(("ctx-search-match", idx))
+                            .h(px(30.))
+                            .px(px(SPACE_MD))
+                            .gap(px(SPACE_SM))
+                            .items_center()
+                            .justify_between()
+                            .rounded(px(RADIUS_CONTROL))
+                            .border_1()
+                            .border_color(if active {
+                                focus_ring
+                            } else {
+                                crate::theme::clear()
+                            })
+                            .when(active, |el| el.bg(selection_bg))
+                            .when(!active, |el| el.hover(move |s| s.bg(hover_bg)))
+                            .cursor_pointer()
+                            .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| {
+                                if this.state.search_active_index != Some(idx) {
+                                    this.state.set_search_active(idx);
+                                    cx.notify();
+                                }
+                            }))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                this.jump_family(&fam_jump, window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .type_body()
+                                    .text_color(solid.ink.color())
+                                    .child(label),
+                            )
+                            .when_some(active_badge, |el, text| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .type_meta()
+                                        .text_color(solid.accent_text.color())
+                                        .child(text),
+                                )
+                            }),
                     );
                 }
-                ContextMenuItem::Action {
-                    id,
-                    label,
-                    shortcut,
-                    disabled,
-                    danger,
-                } => {
-                    let active = self.state.active_index == Some(idx);
-                    let action_id = id.clone();
-                    let label = label.clone();
-                    let shortcut = shortcut.clone();
-                    let disabled = *disabled;
-                    let text_color = if disabled {
-                        solid.muted.color()
-                    } else if *danger {
-                        solid.danger.color()
-                    } else {
-                        solid.ink.color()
-                    };
-
-                    let row = h_flex()
-                        .id(("ctx-menu-item", idx))
-                        .h(px(30.))
-                        .px(px(SPACE_MD))
-                        .gap(px(SPACE_LG))
-                        .items_center()
-                        .justify_between()
-                        .rounded(px(RADIUS_CONTROL))
-                        .border_1()
-                        .border_color(if active && !disabled {
-                            focus_ring
+            }
+        } else {
+            for (idx, item) in self.state.items.iter().enumerate() {
+                match item {
+                    ContextMenuItem::Divider => {
+                        list = list.child(
+                            div()
+                                .my(px(SPACE_XS))
+                                .mx(px(SPACE_SM))
+                                .h(px(1.))
+                                .bg(solid.divider.color()),
+                        );
+                    }
+                    ContextMenuItem::Action {
+                        id,
+                        label,
+                        shortcut,
+                        disabled,
+                        danger,
+                    } => {
+                        let active = self.state.active_index == Some(idx);
+                        let action_id = id.clone();
+                        let label = label.clone();
+                        let shortcut = shortcut.clone();
+                        let disabled = *disabled;
+                        let text_color = if disabled {
+                            solid.muted.color()
+                        } else if *danger {
+                            solid.danger.color()
                         } else {
-                            crate::theme::clear()
-                        })
-                        .when(active && !disabled, |el| el.bg(selection_bg))
-                        .when(!disabled, |el| {
-                            el.cursor_pointer()
-                                .when(!active, |el| el.hover(move |s| s.bg(hover_bg)))
-                                .on_mouse_move(cx.listener(
-                                    move |this, _: &MouseMoveEvent, _, cx| {
-                                        if this.state.active_index != Some(idx) {
-                                            this.state.set_active(idx);
-                                            cx.notify();
-                                        }
-                                    },
-                                ))
-                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                    this.activate(&action_id, window, cx);
-                                }))
-                        })
-                        .child(div().type_body().text_color(text_color).child(label))
-                        .when_some(shortcut, |el, sc| {
-                            el.child(div().type_meta().text_color(solid.muted.color()).child(sc))
-                        });
+                            solid.ink.color()
+                        };
 
-                    list = list.child(row);
+                        let row = h_flex()
+                            .id(("ctx-menu-item", idx))
+                            .accessibility_id(id.clone())
+                            .aria_label(label.clone())
+                            .h(px(30.))
+                            .px(px(SPACE_MD))
+                            .gap(px(SPACE_LG))
+                            .items_center()
+                            .justify_between()
+                            .rounded(px(RADIUS_CONTROL))
+                            .border_1()
+                            .border_color(if active && !disabled {
+                                focus_ring
+                            } else {
+                                crate::theme::clear()
+                            })
+                            .when(active && !disabled, |el| el.bg(selection_bg))
+                            .when(!disabled, |el| {
+                                el.cursor_pointer()
+                                    .when(!active, |el| el.hover(move |s| s.bg(hover_bg)))
+                                    .on_mouse_move(cx.listener(
+                                        move |this, _: &MouseMoveEvent, _, cx| {
+                                            if this.state.active_index != Some(idx) {
+                                                this.state.set_active(idx);
+                                                cx.notify();
+                                            }
+                                        },
+                                    ))
+                                    .on_click(cx.listener(
+                                        move |this, _: &ClickEvent, window, cx| {
+                                            this.activate(&action_id, window, cx);
+                                        },
+                                    ))
+                            })
+                            .child(div().type_body().text_color(text_color).child(label))
+                            .when_some(shortcut, |el, sc| {
+                                el.child(
+                                    div().type_meta().text_color(solid.muted.color()).child(sc),
+                                )
+                            });
+
+                        list = list.child(row);
+                    }
                 }
             }
         }
 
         let panel = opaque_panel(self.id.clone(), solid)
+            .accessibility_id("context-menu")
             .min_w(self.min_width)
+            .max_w(px(340.))
             .p(px(SPACE_XS))
             .track_focus(&self.focus_handle)
             .focus_visible(move |s| s.border_color(focus_ring))
@@ -467,21 +921,8 @@ impl Render for ContextMenu {
                 this.dismiss(window, cx);
             }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                let key = event.keystroke.key.as_str();
-                match this.state.handle_key(key) {
-                    MenuKeyOutcome::Moved => {
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                    MenuKeyOutcome::Activate(id) => {
-                        cx.stop_propagation();
-                        this.activate(&id, window, cx);
-                    }
-                    MenuKeyOutcome::Dismiss => {
-                        cx.stop_propagation();
-                        this.dismiss(window, cx);
-                    }
-                    MenuKeyOutcome::Ignored => {}
+                if this.handle_key_from_shell(event, window, cx) {
+                    cx.stop_propagation();
                 }
             }))
             .child(list);
@@ -931,5 +1372,100 @@ mod tests {
         assert_eq!(handle_dialog_key("enter"), DialogKeyOutcome::Confirm);
         assert_eq!(handle_dialog_key("escape"), DialogKeyOutcome::Cancel);
         assert_eq!(handle_dialog_key("tab"), DialogKeyOutcome::Ignored);
+    }
+
+    #[test]
+    fn context_menu_type_to_search_state_machine_full_flow() {
+        use super::{ContextSearchCandidate, ContextSearchScope};
+
+        let candidates = vec![
+            ContextSearchCandidate {
+                family: "Noto Sans".into(),
+                localized_family: Some("思源黑体".into()),
+                is_active: true,
+            },
+            ContextSearchCandidate {
+                family: "Noto Serif".into(),
+                localized_family: Some("思源宋体".into()),
+                is_active: false,
+            },
+            ContextSearchCandidate {
+                family: "Inter".into(),
+                localized_family: None,
+                is_active: true,
+            },
+        ];
+
+        let mut state = ContextMenuState::new(vec![
+            ContextMenuItem::action("activate", "激活"),
+            ContextMenuItem::danger("trash", "移入回收站"),
+        ])
+        .with_search_candidates(candidates);
+
+        assert_eq!(state.search_scope, ContextSearchScope::All);
+        assert!(!state.is_searching());
+
+        // 1) Typing "no" filters to both Noto Sans and Noto Serif under All scope.
+        assert_eq!(
+            state.handle_key_event("n", Some("n"), false, false),
+            MenuKeyOutcome::SearchUpdated
+        );
+        assert_eq!(
+            state.handle_key_event("o", Some("o"), false, false),
+            MenuKeyOutcome::SearchUpdated
+        );
+        assert_eq!(state.type_search_query, "no");
+        assert_eq!(state.search_matches.len(), 2);
+        assert_eq!(state.active_search_family(), Some("Noto Sans"));
+
+        // 2) Down arrow moves highlight to second match, Up wraps back.
+        assert_eq!(
+            state.handle_key_event("down", None, false, false),
+            MenuKeyOutcome::Moved
+        );
+        assert_eq!(state.active_search_family(), Some("Noto Serif"));
+        assert_eq!(
+            state.handle_key_event("up", None, false, false),
+            MenuKeyOutcome::Moved
+        );
+        assert_eq!(state.active_search_family(), Some("Noto Sans"));
+
+        // 3) Tab toggles scope from All -> Active, filtering out inactive Noto Serif.
+        assert_eq!(
+            state.handle_key_event("tab", None, false, false),
+            MenuKeyOutcome::SearchUpdated
+        );
+        assert_eq!(state.search_scope, ContextSearchScope::Active);
+        assert_eq!(state.search_matches.len(), 1);
+        assert_eq!(state.active_search_family(), Some("Noto Sans"));
+
+        // 4) Enter jumps directly to the highlighted family.
+        assert_eq!(
+            state.handle_key_event("enter", None, false, false),
+            MenuKeyOutcome::JumpToFamily("Noto Sans".into())
+        );
+
+        // 5) Tab toggles back to All; Backspace trims last char.
+        assert_eq!(
+            state.handle_key_event("tab", None, false, false),
+            MenuKeyOutcome::SearchUpdated
+        );
+        assert_eq!(state.search_scope, ContextSearchScope::All);
+        assert_eq!(
+            state.handle_key_event("backspace", None, false, false),
+            MenuKeyOutcome::SearchUpdated
+        );
+        assert_eq!(state.type_search_query, "n");
+
+        // 6) First Esc clears query without closing; second Esc dismisses menu.
+        assert_eq!(
+            state.handle_key_event("escape", None, false, false),
+            MenuKeyOutcome::SearchUpdated
+        );
+        assert!(!state.is_searching());
+        assert_eq!(
+            state.handle_key_event("escape", None, false, false),
+            MenuKeyOutcome::Dismiss
+        );
     }
 }

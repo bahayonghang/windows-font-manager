@@ -1,11 +1,12 @@
 //! Sidebar **Snapshots** view: Take Snapshot action, Safety snapshot badges,
 //! and quick Switch / Merge / Delete controls.
 
-use font_core::model::TagColorKey;
+use font_core::model::{LanguagePref, TagColorKey};
 use font_core::snapshot::{SnapshotApplyMode, SnapshotSummary};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
+use crate::i18n::{StrKey, tr};
 use crate::shell::AppShell;
 use crate::theme::{RADIUS_CONTROL, SPACE_MD, SPACE_SM, SPACE_XS, TypeScale, UiTheme};
 use crate::views::collections::CurationModalKind;
@@ -14,6 +15,7 @@ use crate::views::collections::CurationModalKind;
 /// Switch / Merge / Delete actions.
 pub fn render_snapshots_section(
     snapshots: &[SnapshotSummary],
+    lang: LanguagePref,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
     let t = cx.global::<UiTheme>().tokens;
@@ -24,10 +26,16 @@ pub fn render_snapshots_section(
         .px(px(SPACE_MD))
         .items_center()
         .justify_between()
-        .child(div().type_meta().text_color(t.muted.color()).child("快照"))
+        .child(
+            div()
+                .type_meta()
+                .text_color(t.muted.color())
+                .child(tr(lang, StrKey::SidebarSnapshots)),
+        )
         .child(
             div()
                 .id("btn-take-snapshot")
+                .accessibility_id("btn-take-snapshot")
                 .px(px(SPACE_SM))
                 .py(px(2.))
                 .rounded(px(RADIUS_CONTROL))
@@ -38,7 +46,7 @@ pub fn render_snapshots_section(
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.open_curation_modal(CurationModalKind::TakeSnapshot, window, cx);
                 }))
-                .child("+ 拍照"),
+                .child(tr(lang, StrKey::SidebarSnapButton)),
         );
 
     let mut section = v_flex().gap(px(SPACE_XS)).child(header);
@@ -49,7 +57,7 @@ pub fn render_snapshots_section(
                 .px(px(SPACE_MD))
                 .type_meta()
                 .text_color(t.muted.color())
-                .child("还没有快照"),
+                .child(tr(lang, StrKey::SidebarSnapshotsEmpty)),
         );
         return section;
     }
@@ -83,7 +91,7 @@ pub fn render_snapshots_section(
                     .border_color(safety_tint.border.color())
                     .type_meta()
                     .text_color(safety_tint.fg.color())
-                    .child("安全"),
+                    .child(tr(lang, StrKey::BadgeSafety)),
             );
         }
 
@@ -128,7 +136,7 @@ pub fn render_snapshots_section(
                                     cx,
                                 );
                             }))
-                            .child("切换"),
+                            .child(tr(lang, StrKey::ActionSwitch)),
                     )
                     .child(
                         div()
@@ -151,7 +159,7 @@ pub fn render_snapshots_section(
                                     cx,
                                 );
                             }))
-                            .child("合并"),
+                            .child(tr(lang, StrKey::ActionMerge)),
                     )
                     .child(div().flex_1())
                     .child(
@@ -168,7 +176,7 @@ pub fn render_snapshots_section(
                                 cx.stop_propagation();
                                 this.delete_snapshot(snap_del.clone(), cx);
                             }))
-                            .child("删"),
+                            .child(tr(lang, StrKey::ActionDeleteShort)),
                     ),
             );
 

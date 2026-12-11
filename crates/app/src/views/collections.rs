@@ -3,13 +3,14 @@
 //! Detail Panel rating/note helpers, and opaque shadow-free creation modal.
 
 use font_core::curation::{CollectionRecord, TagRecord};
-use font_core::model::{FamilySummary, TagColorKey};
+use font_core::model::{FamilySummary, LanguagePref, TagColorKey};
 use font_core::snapshot::SnapshotApplyMode;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::i18n::{StrKey, fmt_drag_into_collection, tag_color_label, tr};
 use crate::overlays::opaque_panel;
 use crate::shell::AppShell;
 use crate::theme::{
@@ -26,18 +27,6 @@ pub const ALL_TAG_COLORS: [TagColorKey; 6] = [
     TagColorKey::Gray,
 ];
 
-/// Display label for a semantic [`TagColorKey`].
-pub fn tag_color_label(key: TagColorKey) -> &'static str {
-    match key {
-        TagColorKey::Blue => "蓝",
-        TagColorKey::Green => "绿",
-        TagColorKey::Amber => "琥珀",
-        TagColorKey::Red => "红",
-        TagColorKey::Purple => "紫",
-        TagColorKey::Gray => "灰",
-    }
-}
-
 /// Active modal prompt for creating a Collection, Tag, or Snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CurationModalKind {
@@ -47,28 +36,31 @@ pub enum CurationModalKind {
 }
 
 impl CurationModalKind {
-    pub fn title(self) -> &'static str {
-        match self {
-            CurationModalKind::CreateCollection => "新建分组",
-            CurationModalKind::CreateTag => "新建标签",
-            CurationModalKind::TakeSnapshot => "保存快照",
-        }
+    pub fn title(self, lang: LanguagePref) -> &'static str {
+        let key = match self {
+            CurationModalKind::CreateCollection => StrKey::ModalCreateCollectionTitle,
+            CurationModalKind::CreateTag => StrKey::ModalCreateTagTitle,
+            CurationModalKind::TakeSnapshot => StrKey::ModalTakeSnapshotTitle,
+        };
+        tr(lang, key)
     }
 
-    pub fn confirm_label(self) -> &'static str {
-        match self {
-            CurationModalKind::CreateCollection => "创建分组",
-            CurationModalKind::CreateTag => "创建标签",
-            CurationModalKind::TakeSnapshot => "保存快照",
-        }
+    pub fn confirm_label(self, lang: LanguagePref) -> &'static str {
+        let key = match self {
+            CurationModalKind::CreateCollection => StrKey::ModalCreateCollectionConfirm,
+            CurationModalKind::CreateTag => StrKey::ModalCreateTagConfirm,
+            CurationModalKind::TakeSnapshot => StrKey::ModalTakeSnapshotConfirm,
+        };
+        tr(lang, key)
     }
 
-    pub fn placeholder(self) -> &'static str {
-        match self {
-            CurationModalKind::CreateCollection => "输入分组名称，如：海报标题",
-            CurationModalKind::CreateTag => "输入标签名称，如：标题字",
-            CurationModalKind::TakeSnapshot => "输入快照名称，如：work-2026",
-        }
+    pub fn placeholder(self, lang: LanguagePref) -> &'static str {
+        let key = match self {
+            CurationModalKind::CreateCollection => StrKey::ModalCreateCollectionPlaceholder,
+            CurationModalKind::CreateTag => StrKey::ModalCreateTagPlaceholder,
+            CurationModalKind::TakeSnapshot => StrKey::ModalTakeSnapshotPlaceholder,
+        };
+        tr(lang, key)
     }
 }
 
@@ -77,11 +69,13 @@ impl CurationModalKind {
 #[derive(Debug, Clone)]
 pub struct DraggedFamily {
     pub family: String,
+    pub lang: LanguagePref,
 }
 
 /// Compact shadow-free drag preview rendered while dragging a Family onto a Collection.
 pub struct DraggedFamilyBadge {
     pub family: String,
+    pub lang: LanguagePref,
 }
 
 impl Render for DraggedFamilyBadge {
@@ -97,7 +91,7 @@ impl Render for DraggedFamilyBadge {
             .shadow_none()
             .type_meta()
             .text_color(solid.ink.color())
-            .child(format!("拖入分组：{}", self.family))
+            .child(fmt_drag_into_collection(self.lang, &self.family))
     }
 }
 
@@ -106,6 +100,7 @@ impl Render for DraggedFamilyBadge {
 pub fn render_collections_section(
     collections: &[CollectionRecord],
     active_filter: Option<&str>,
+    lang: LanguagePref,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
     let t = cx.global::<UiTheme>().tokens;
@@ -117,10 +112,16 @@ pub fn render_collections_section(
         .px(px(SPACE_MD))
         .items_center()
         .justify_between()
-        .child(div().type_meta().text_color(t.muted.color()).child("分组"))
+        .child(
+            div()
+                .type_meta()
+                .text_color(t.muted.color())
+                .child(tr(lang, StrKey::SidebarCollections)),
+        )
         .child(
             div()
                 .id("btn-create-collection")
+                .accessibility_id("btn-create-collection")
                 .px(px(SPACE_SM))
                 .py(px(2.))
                 .rounded(px(RADIUS_CONTROL))
@@ -131,7 +132,7 @@ pub fn render_collections_section(
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.open_curation_modal(CurationModalKind::CreateCollection, window, cx);
                 }))
-                .child("+ 新建"),
+                .child(tr(lang, StrKey::SidebarNewButton)),
         );
 
     let mut section = v_flex().gap(px(SPACE_XS)).child(header);
@@ -142,7 +143,7 @@ pub fn render_collections_section(
                 .px(px(SPACE_MD))
                 .type_meta()
                 .text_color(t.muted.color())
-                .child("还没有分组，可将字族拖入"),
+                .child(tr(lang, StrKey::SidebarCollectionsEmpty)),
         );
         return section;
     }
@@ -233,7 +234,7 @@ pub fn render_collections_section(
                                     cx,
                                 );
                             }))
-                            .child("切换"),
+                            .child(tr(lang, StrKey::ActionSwitch)),
                     )
                     .child(
                         div()
@@ -256,7 +257,7 @@ pub fn render_collections_section(
                                     cx,
                                 );
                             }))
-                            .child("合并"),
+                            .child(tr(lang, StrKey::ActionMerge)),
                     )
                     .child(div().flex_1())
                     .child(
@@ -273,7 +274,7 @@ pub fn render_collections_section(
                                 cx.stop_propagation();
                                 this.delete_collection(col_name_del.clone(), cx);
                             }))
-                            .child("删"),
+                            .child(tr(lang, StrKey::ActionDeleteShort)),
                     ),
             );
 
@@ -287,6 +288,7 @@ pub fn render_collections_section(
 pub fn render_tags_section(
     tags: &[TagRecord],
     active_filter: Option<&str>,
+    lang: LanguagePref,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
     let t = cx.global::<UiTheme>().tokens;
@@ -296,10 +298,16 @@ pub fn render_tags_section(
         .px(px(SPACE_MD))
         .items_center()
         .justify_between()
-        .child(div().type_meta().text_color(t.muted.color()).child("标签"))
+        .child(
+            div()
+                .type_meta()
+                .text_color(t.muted.color())
+                .child(tr(lang, StrKey::SidebarTags)),
+        )
         .child(
             div()
                 .id("btn-create-tag")
+                .accessibility_id("btn-create-tag")
                 .px(px(SPACE_SM))
                 .py(px(2.))
                 .rounded(px(RADIUS_CONTROL))
@@ -310,7 +318,7 @@ pub fn render_tags_section(
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     this.open_curation_modal(CurationModalKind::CreateTag, window, cx);
                 }))
-                .child("+ 新建"),
+                .child(tr(lang, StrKey::SidebarNewButton)),
         );
 
     let mut section = v_flex().gap(px(SPACE_XS)).child(header);
@@ -321,7 +329,7 @@ pub fn render_tags_section(
                 .px(px(SPACE_MD))
                 .type_meta()
                 .text_color(t.muted.color())
-                .child("还没有标签"),
+                .child(tr(lang, StrKey::SidebarTagsEmpty)),
         );
         return section;
     }
@@ -434,6 +442,7 @@ pub fn render_rating_stars(family: &str, rating: u8, cx: &mut Context<AppShell>)
 pub fn render_note_editor_row(
     family: &str,
     note_input: &Entity<InputState>,
+    lang: LanguagePref,
     cx: &mut Context<AppShell>,
 ) -> Div {
     let t = cx.global::<UiTheme>().tokens;
@@ -462,7 +471,7 @@ pub fn render_note_editor_row(
                     let text = input_save.read(cx).value().to_string();
                     this.set_family_note(fam_save.clone(), text, cx);
                 }))
-                .child("保存备注"),
+                .child(tr(lang, StrKey::DetailSaveNote)),
         )
 }
 
@@ -499,6 +508,7 @@ pub fn render_curation_modal(
     kind: CurationModalKind,
     input: &Entity<InputState>,
     selected_color: TagColorKey,
+    lang: LanguagePref,
     cx: &mut Context<AppShell>,
 ) -> AnyElement {
     let tokens = cx.global::<UiTheme>().tokens;
@@ -512,7 +522,7 @@ pub fn render_curation_modal(
             div()
                 .type_title()
                 .text_color(solid.ink.color())
-                .child(kind.title()),
+                .child(kind.title(lang)),
         )
         .child(Input::new(input).cleanable(true));
 
@@ -540,7 +550,7 @@ pub fn render_curation_modal(
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.set_modal_tag_color(key, cx);
                     }))
-                    .child(tag_color_label(key)),
+                    .child(tag_color_label(lang, key)),
             );
         }
         body = body.child(
@@ -550,7 +560,7 @@ pub fn render_curation_modal(
                     div()
                         .type_meta()
                         .text_color(solid.muted.color())
-                        .child("语义色标"),
+                        .child(tr(lang, StrKey::ModalSemanticColor)),
                 )
                 .child(swatches),
         );
@@ -577,7 +587,7 @@ pub fn render_curation_modal(
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.close_curation_modal(cx);
                 }))
-                .child("取消"),
+                .child(tr(lang, StrKey::CommonCancel)),
         )
         .child(
             div()
@@ -594,7 +604,7 @@ pub fn render_curation_modal(
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.confirm_curation_modal(cx);
                 }))
-                .child(kind.confirm_label()),
+                .child(kind.confirm_label(lang)),
         );
 
     let card = opaque_panel("curation-modal-card", solid)

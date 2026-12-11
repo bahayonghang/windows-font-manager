@@ -9,12 +9,13 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use font_core::curation::normalize_family_key;
-use font_core::model::{FaceId, FamilySummary};
+use font_core::model::{FaceId, FamilySummary, LanguagePref};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use wfm::FontService;
 
+use crate::i18n::{StrKey, tr};
 use crate::preview_cache::{PreviewLookup, PreviewRequest, ink_channels_from_tint};
 use crate::shell::AppShell;
 use crate::theme::{
@@ -167,7 +168,11 @@ impl SpecimenWallState {
 }
 
 /// Render the virtualized 2-column large **Specimen Wall** over all filtered families.
-pub fn render_specimen_wall(total_families: usize, cx: &mut Context<AppShell>) -> AnyElement {
+pub fn render_specimen_wall(
+    total_families: usize,
+    scroll_handle: &UniformListScrollHandle,
+    cx: &mut Context<AppShell>,
+) -> AnyElement {
     let row_count = total_families.div_ceil(SPECIMEN_WALL_COLS);
     uniform_list(
         "specimen-wall",
@@ -178,6 +183,7 @@ pub fn render_specimen_wall(total_families: usize, cx: &mut Context<AppShell>) -
             let t = cx.global::<UiTheme>().tokens;
             let ink_channels = ink_channels_from_tint(t.ink);
             let svc = this.service_arc();
+            let lang = this.language();
 
             range
                 .map(|row_ix| {
@@ -235,6 +241,7 @@ pub fn render_specimen_wall(total_families: usize, cx: &mut Context<AppShell>) -
                                 card_size,
                                 custom_size,
                                 lookup,
+                                lang,
                                 cx,
                             ));
                         } else {
@@ -246,6 +253,7 @@ pub fn render_specimen_wall(total_families: usize, cx: &mut Context<AppShell>) -
                 .collect()
         }),
     )
+    .track_scroll(scroll_handle)
     .flex_1()
     .py(px(SPACE_SM))
     .into_any_element()
@@ -263,6 +271,7 @@ fn render_specimen_card(
     card_size: f32,
     custom_size: bool,
     lookup: PreviewLookup,
+    lang: LanguagePref,
     cx: &mut Context<AppShell>,
 ) -> Stateful<Div> {
     let t = cx.global::<UiTheme>().tokens;
@@ -270,6 +279,7 @@ fn render_specimen_card(
     let tnum = theme::tnum_features();
 
     let click_family = family.family.clone();
+    let ctx_family = family.family.clone();
     let prev_family = family.family.clone();
     let next_family = family.family.clone();
     let dec_family = family.family.clone();
@@ -342,7 +352,11 @@ fn render_specimen_card(
                                     cx.stop_propagation();
                                     this.toggle_compare_family(cmp_family.clone(), cx);
                                 }))
-                                .child(if in_compare { "已对比" } else { "对比" }),
+                                .child(if in_compare {
+                                    tr(lang, StrKey::BadgeCompared)
+                                } else {
+                                    tr(lang, StrKey::ToolbarCompare)
+                                }),
                         )
                         .child(
                             div()
@@ -361,11 +375,11 @@ fn render_specimen_card(
                                     cx.stop_propagation();
                                     this.open_detail_panel(info_family.clone(), window, cx);
                                 }))
-                                .child("详情"),
+                                .child(tr(lang, StrKey::BadgeInfo)),
                         ),
                 ),
         )
-        .child(render_family_badges(family, idx, cx));
+        .child(render_family_badges(family, idx, lang, cx));
 
     let face_picker = h_flex()
         .gap(px(4.))
@@ -525,10 +539,17 @@ fn render_specimen_card(
         .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
             this.handle_family_click(click_family.clone(), ev.modifiers(), window, cx);
         }))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.open_family_context_menu(ctx_family.clone(), ev.position, window, cx);
+            }),
+        )
         .child(header)
         .child(div().h(px(1.)).bg(t.divider.color()))
         .child(controls_row)
-        .child(render_preview_slot(lookup, SPECIMEN_SLOT_HEIGHT, cx))
+        .child(render_preview_slot(lookup, SPECIMEN_SLOT_HEIGHT, lang, cx))
 }
 
 #[cfg(test)]

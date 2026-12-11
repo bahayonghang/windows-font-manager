@@ -7,20 +7,25 @@
 
 use std::path::Path;
 
-use font_core::activator::RepairActionKind;
-use font_core::model::{AccentPreset, BackdropPref, ClientPermission, LanguagePref, ThemeModePref};
+use font_core::model::{AccentPreset, ClientPermission, LanguagePref, ThemeModePref};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use wfm::generate_mcp_client_config;
 
+use crate::i18n::{
+    StrKey, accent_preset_label, backdrop_pref_label, fmt_settings_audit_count,
+    fmt_settings_audit_page, fmt_settings_backdrop_desc, fmt_settings_clients_count,
+    fmt_settings_http_running, fmt_settings_libraries_desc, fmt_settings_port_desc,
+    repair_kind_label, theme_mode_label, tr,
+};
 use crate::shell::AppShell;
 use crate::theme::{self, RADIUS_CONTROL, SPACE_MD, SPACE_SM, SPACE_XS, TypeScale, UiTheme};
 use crate::views::settings::index::{
     EXPANDER_AGENT_CLIENTS, EXPANDER_AGENT_POLICY, EXPANDER_AUDIT_LOG, EXPANDER_BACKDROP,
     EXPANDER_HTTP_API, EXPANDER_LIBRARIES, EXPANDER_MCP_CONFIG, EXPANDER_REGISTRY_REPAIR,
-    EXPANDER_SCAN_SOURCES, available_backdrop_options, backdrop_override_reason,
+    EXPANDER_SCAN_SOURCES, available_backdrop_options, backdrop_override_reason_for,
     merged_agent_clients, resolve_wfm_exe_path, should_wrap_card_control,
 };
 use crate::views::settings::widgets::{
@@ -39,46 +44,10 @@ use crate::views::settings::{
 };
 use crate::views::trash::{detach_library, switch_active_library, trigger_add_library_picker};
 
-fn theme_label(mode: ThemeModePref) -> &'static str {
-    match mode {
-        ThemeModePref::System => "跟随系统",
-        ThemeModePref::Light => "浅色",
-        ThemeModePref::Dark => "深色",
-        ThemeModePref::Oled => "OLED 纯黑",
-    }
-}
-
-fn backdrop_label(pref: BackdropPref) -> &'static str {
-    match pref {
-        BackdropPref::Mica => "Mica",
-        BackdropPref::MicaAlt => "Mica Alt",
-        BackdropPref::Solid => "纯色",
-    }
-}
-
-fn accent_label(preset: AccentPreset) -> &'static str {
-    match preset {
-        AccentPreset::FluentBlue => "流光蓝",
-        AccentPreset::Terracotta => "赤陶橙",
-        AccentPreset::Emerald => "祖母绿",
-        AccentPreset::Violet => "紫罗兰",
-        AccentPreset::Rose => "玫瑰红",
-        AccentPreset::Graphite => "石墨灰",
-    }
-}
-
 fn language_label(lang: LanguagePref) -> &'static str {
     match lang {
         LanguagePref::ZhCn => "简体中文 (zh-CN)",
         LanguagePref::En => "English (en)",
-    }
-}
-
-fn repair_kind_label(kind: RepairActionKind) -> &'static str {
-    match kind {
-        RepairActionKind::RemoveDuplicate => "删除重复项",
-        RepairActionKind::CompactOrphanNumber => "压缩孤立编号",
-        RepairActionKind::RemoveBrokenTarget => "清理失效路径",
     }
 }
 
@@ -104,6 +73,7 @@ pub fn render_appearance_section(
     let appearance = ui.appearance.clone();
     let active_material = ui.material;
     let hi = shell.settings_state.highlighted_entry_id;
+    let lang = shell.language();
 
     // Card 0 (scroll_index = 1): Theme mode
     let mut theme_pills = h_flex().flex_wrap().gap(px(SPACE_XS)).items_center();
@@ -111,7 +81,7 @@ pub fn render_appearance_section(
         let selected = appearance.theme == mode;
         theme_pills = theme_pills.child(render_option_pill(
             ("settings-theme-mode", idx),
-            theme_label(mode),
+            theme_mode_label(lang, mode),
             selected,
             t,
             move |this, _, window, cx| set_theme_mode_pref(this, mode, window, cx),
@@ -121,8 +91,8 @@ pub fn render_appearance_section(
     let theme_card = render_setting_card(
         "settings-card-theme",
         "◐",
-        "主题模式",
-        "实时应用浅色、深色、跟随系统或 OLED 纯黑配色并写入 config.json",
+        tr(lang, StrKey::SettingsThemeTitle),
+        tr(lang, StrKey::SettingsThemeDesc),
         theme_pills.into_any_element(),
         should_wrap_card_control(window_width, rail_width, 320.0),
         hi == Some("appearance-theme"),
@@ -141,7 +111,7 @@ pub fn render_appearance_section(
         };
         backdrop_pills = backdrop_pills.child(render_option_pill(
             ("settings-backdrop-opt", idx),
-            backdrop_label(pref),
+            backdrop_pref_label(lang, pref),
             selected,
             t,
             move |this, _, window, cx| set_backdrop_pref(this, pref, window, cx),
@@ -149,23 +119,15 @@ pub fn render_appearance_section(
         ));
     }
 
-    let backdrop_desc = if win10_only {
-        format!(
-            "当前系统（Build {}）仅支持不透明分层表面，已隐藏 Mica / Mica Alt",
-            facts
-                .os_build
-                .map(|b| b.to_string())
-                .unwrap_or_else(|| "未知".into())
-        )
-    } else {
-        format!(
-            "当前生效材质：{}（点击展开查看减弱透明与系统动态效果状态）",
-            active_material.label()
-        )
-    };
+    let backdrop_desc = fmt_settings_backdrop_desc(
+        lang,
+        win10_only,
+        facts.os_build,
+        active_material.label_for(lang),
+    );
 
     let mut backdrop_children: Vec<AnyElement> = Vec::new();
-    if let Some(reason) = backdrop_override_reason(&facts, &appearance) {
+    if let Some(reason) = backdrop_override_reason_for(&facts, &appearance, lang) {
         let warn = t.warning();
         backdrop_children.push(
             render_expander_body_block(
@@ -187,7 +149,7 @@ pub fn render_appearance_section(
                             .type_meta()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(warn.fg.color())
-                            .child("不透明覆盖生效"),
+                            .child(tr(lang, StrKey::SettingsBackdropOverrideBadge)),
                     )
                     .child(
                         div()
@@ -206,11 +168,12 @@ pub fn render_appearance_section(
     backdrop_children.push(
         render_expander_child_row(
             "settings-row-reduce-transparency",
-            "应用内减弱透明 (reduce_transparency)",
-            "关闭半透明玻璃表面，全部区域改用预合成的不透明配色（alpha = 1.0）",
+            tr(lang, StrKey::SettingsReduceTransparencyTitle),
+            tr(lang, StrKey::SettingsReduceTransparencyDesc),
             render_switch(
                 "switch-reduce-transparency",
                 appearance.reduce_transparency,
+                lang,
                 t,
                 |this, _, window, cx| toggle_reduce_transparency(this, window, cx),
                 cx,
@@ -224,18 +187,18 @@ pub fn render_appearance_section(
     );
 
     let motion_badge = if facts.reduce_motion {
-        render_status_badge("已开启（跟随系统）", t.info())
+        render_status_badge(tr(lang, StrKey::SettingsMotionOn), t.info())
     } else {
         render_status_badge(
-            "未开启（正常动态）",
+            tr(lang, StrKey::SettingsMotionOff),
             t.tag_tint(font_core::model::TagColorKey::Gray),
         )
     };
     backdrop_children.push(
         render_expander_child_row(
             "settings-row-reduce-motion",
-            "系统减弱动态效果 (reduce_motion)",
-            "读取 Windows 客户端动画开关，界面自动尊重系统辅助功能设置",
+            tr(lang, StrKey::SettingsReduceMotionTitle),
+            tr(lang, StrKey::SettingsReduceMotionDesc),
             motion_badge.into_any_element(),
             should_wrap_card_control(window_width, rail_width, 140.0),
             hi == Some("appearance-reduce-motion"),
@@ -249,7 +212,7 @@ pub fn render_appearance_section(
         "settings-header-backdrop",
         EXPANDER_BACKDROP,
         "▤",
-        "窗口材质 (backdrop)",
+        tr(lang, StrKey::SettingsBackdropTitle),
         backdrop_desc,
         Some(backdrop_pills.into_any_element()),
         shell.settings_state.is_expanded(EXPANDER_BACKDROP),
@@ -306,15 +269,15 @@ pub fn render_appearance_section(
                         } else {
                             t.ink.color()
                         })
-                        .child(accent_label(preset)),
+                        .child(accent_preset_label(lang, preset)),
                 ),
         );
     }
     let accent_card = render_setting_card(
         "settings-card-accent",
         "◈",
-        "强调色（Colourway Dial）",
-        "6 套预校准强调色，全模式满足 WCAG 2.2 AA 对比度标准",
+        tr(lang, StrKey::SettingsAccentTitle),
+        tr(lang, StrKey::SettingsAccentDesc),
         swatches.into_any_element(),
         should_wrap_card_control(window_width, rail_width, 460.0),
         hi == Some("appearance-accent-preset"),
@@ -340,13 +303,14 @@ pub fn render_libraries_section(
 ) -> Vec<AnyElement> {
     let t = cx.global::<UiTheme>().tokens;
     let hi = shell.settings_state.highlighted_entry_id;
+    let lang = shell.language();
     let libraries = &shell.trash_state.libraries;
     let active_id = shell.trash_state.active_library_id.as_deref();
 
     // Card 0 (scroll_index = 1): Multi-Library expander
     let add_btn = render_action_button(
         "settings-add-library",
-        "+ 添加字体库",
+        tr(lang, StrKey::SettingsAddLibraryBtn),
         true,
         false,
         t,
@@ -364,11 +328,14 @@ pub fn render_libraries_section(
 
         let mut actions = h_flex().flex_wrap().gap(px(SPACE_XS)).items_center();
         if is_active {
-            actions = actions.child(render_status_badge("当前活动", t.success()));
+            actions = actions.child(render_status_badge(
+                tr(lang, StrKey::SettingsLibActiveBadge),
+                t.success(),
+            ));
         } else {
             actions = actions.child(render_action_button(
                 ("settings-lib-switch", idx),
-                "切换",
+                tr(lang, StrKey::ActionSwitch),
                 false,
                 false,
                 t,
@@ -378,7 +345,7 @@ pub fn render_libraries_section(
         }
         actions = actions.child(render_action_button(
             ("settings-lib-open", idx),
-            "打开目录",
+            tr(lang, StrKey::SettingsOpenFolder),
             false,
             false,
             t,
@@ -388,7 +355,7 @@ pub fn render_libraries_section(
         if can_detach {
             actions = actions.child(render_action_button(
                 ("settings-lib-detach", idx),
-                "移除",
+                tr(lang, StrKey::SidebarDetachLibrary),
                 false,
                 true,
                 t,
@@ -416,11 +383,8 @@ pub fn render_libraries_section(
         "settings-header-libraries",
         EXPANDER_LIBRARIES,
         "▤",
-        "多字体库目录 (libraries)",
-        format!(
-            "已配置 {} 个字体库；移除仅从列表解绑，绝不删除磁盘字体文件",
-            libraries.len()
-        ),
+        tr(lang, StrKey::SettingsMultiLibTitle),
+        fmt_settings_libraries_desc(lang, libraries.len()),
         Some(add_btn.into_any_element()),
         shell.settings_state.is_expanded(EXPANDER_LIBRARIES),
         should_wrap_card_control(window_width, rail_width, 130.0),
@@ -441,9 +405,12 @@ pub fn render_libraries_section(
         })
         .unwrap_or_else(|| (std::path::PathBuf::from("."), false));
     let mode_badge = if is_portable {
-        render_status_badge("便携模式", t.info())
+        render_status_badge(tr(lang, StrKey::SettingsModePortable), t.info())
     } else {
-        render_status_badge("标准模式", t.tag_tint(font_core::model::TagColorKey::Gray))
+        render_status_badge(
+            tr(lang, StrKey::SettingsModeStandard),
+            t.tag_tint(font_core::model::TagColorKey::Gray),
+        )
     };
     let open_data_root = data_root_path.clone();
     let data_root_trailing = h_flex()
@@ -453,7 +420,7 @@ pub fn render_libraries_section(
         .child(mode_badge)
         .child(render_action_button(
             "settings-open-data-root",
-            "打开数据目录",
+            tr(lang, StrKey::SettingsOpenDataRoot),
             false,
             false,
             t,
@@ -463,7 +430,7 @@ pub fn render_libraries_section(
     let data_root_card = render_setting_card(
         "settings-card-data-root",
         "⌂",
-        "数据目录与运行模式",
+        tr(lang, StrKey::SettingsDataRootTitle),
         data_root_path.display().to_string(),
         data_root_trailing.into_any_element(),
         should_wrap_card_control(window_width, rail_width, 210.0),
@@ -474,7 +441,7 @@ pub fn render_libraries_section(
     // Card 2 (scroll_index = 3): Registry Repair workflow expander
     let dry_run_btn = render_action_button(
         "settings-repair-dry-run",
-        "预检扫描 (Dry Run)",
+        tr(lang, StrKey::SettingsRepairDryRun),
         false,
         false,
         t,
@@ -493,7 +460,7 @@ pub fn render_libraries_section(
                     div()
                         .type_meta()
                         .text_color(t.muted.color())
-                        .child("点击上方“预检扫描 (Dry Run)”检查 HKCU\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts 中的重复项、孤立编号（如 (2)/(3)）及失效文件路径；预检不会写入注册表。")
+                        .child(tr(lang, StrKey::SettingsRepairIdleHint))
                         .into_any_element(),
                 )
                 .into_any_element(),
@@ -522,13 +489,13 @@ pub fn render_libraries_section(
                                     .type_body()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(ok.fg.color())
-                                    .child("未发现异常"),
+                                    .child(tr(lang, StrKey::SettingsRepairCleanTitle)),
                             )
                             .child(
                                 div()
                                     .type_meta()
                                     .text_color(ok.fg.color())
-                                    .child("当前 HKCU 字体注册表整洁，无需修复。"),
+                                    .child(tr(lang, StrKey::SettingsRepairCleanDesc)),
                             )
                             .into_any_element(),
                     )
@@ -540,7 +507,7 @@ pub fn render_libraries_section(
                     .backup_path
                     .as_deref()
                     .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| "无备份文件".into());
+                    .unwrap_or_else(|| tr(lang, StrKey::CommonNone).to_owned());
                 let backup_dir = report
                     .backup_path
                     .as_deref()
@@ -577,22 +544,34 @@ pub fn render_libraries_section(
                                                     .type_body()
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(ok.fg.color())
-                                                    .child(format!(
-                                                        "已完成修复：共应用 {} 项变更",
-                                                        report.applied_count
-                                                    )),
+                                                    .child(match lang {
+                                                        LanguagePref::ZhCn => format!(
+                                                            "已完成修复：共应用 {} 项变更",
+                                                            report.applied_count
+                                                        ),
+                                                        LanguagePref::En => format!(
+                                                            "Repair complete: {} changes applied",
+                                                            report.applied_count
+                                                        ),
+                                                    }),
                                             )
                                             .child(
-                                                div()
-                                                    .type_code()
-                                                    .text_color(ok.fg.color())
-                                                    .child(format!("备份路径：{backup_str}")),
+                                                div().type_code().text_color(ok.fg.color()).child(
+                                                    match lang {
+                                                        LanguagePref::ZhCn => {
+                                                            format!("备份路径：{backup_str}")
+                                                        }
+                                                        LanguagePref::En => {
+                                                            format!("Backup: {backup_str}")
+                                                        }
+                                                    },
+                                                ),
                                             ),
                                     )
                                     .when_some(backup_dir, |el, dir| {
                                         el.child(render_action_button(
                                             "settings-repair-open-backup",
-                                            "打开备份目录",
+                                            tr(lang, StrKey::SettingsRepairOpenBackup),
                                             false,
                                             false,
                                             t,
@@ -608,7 +587,6 @@ pub fn render_libraries_section(
                     .into_any_element(),
                 );
             } else {
-                // Dry run found planned actions: list each action + show "备份并执行修复" button.
                 for (idx, act) in report.actions.iter().enumerate() {
                     let heading = match &act.new_value_name {
                         Some(new_name) => format!("{}  →  {}", act.value_name, new_name),
@@ -619,7 +597,7 @@ pub fn render_libraries_section(
                             ("settings-repair-plan-item", idx),
                             heading,
                             format!("{} · {}", act.reason, act.target_path),
-                            render_status_badge(repair_kind_label(act.kind), t.warning())
+                            render_status_badge(repair_kind_label(lang, act.kind), t.warning())
                                 .into_any_element(),
                             should_wrap_card_control(window_width, rail_width, 110.0),
                             false,
@@ -642,14 +620,20 @@ pub fn render_libraries_section(
                                 div()
                                     .type_meta()
                                     .text_color(t.muted.color())
-                                    .child(format!(
-                                        "发现 {} 项可修复异常，执行前将自动在 backups/ 生成带时间戳的 JSON 备份。",
-                                        report.actions.len()
-                                    )),
+                                    .child(match lang {
+                                        LanguagePref::ZhCn => format!(
+                                            "发现 {} 项可修复异常，执行前将自动在 backups/ 生成带时间戳的 JSON 备份。",
+                                            report.actions.len()
+                                        ),
+                                        LanguagePref::En => format!(
+                                            "Found {} repairable entries; a timestamped JSON backup will be saved under backups/ first.",
+                                            report.actions.len()
+                                        ),
+                                    }),
                             )
                             .child(render_action_button(
                                 "settings-repair-apply-btn",
-                                "备份并执行修复",
+                                tr(lang, StrKey::SettingsRepairApplyBtn),
                                 true,
                                 false,
                                 t,
@@ -673,8 +657,8 @@ pub fn render_libraries_section(
         "settings-header-repair-registry",
         EXPANDER_REGISTRY_REPAIR,
         "⚒",
-        "修复重复字体名 (repair_registry)",
-        "预检扫描并备份修复 HKCU 字体注册表中的重复名、孤立编号与失效路径",
+        tr(lang, StrKey::SettingsRepairTitle),
+        tr(lang, StrKey::SettingsRepairDesc),
         Some(dry_run_btn.into_any_element()),
         shell.settings_state.is_expanded(EXPANDER_REGISTRY_REPAIR),
         should_wrap_card_control(window_width, rail_width, 160.0),
@@ -703,6 +687,7 @@ pub fn render_agent_section(
 ) -> Vec<AnyElement> {
     let t = cx.global::<UiTheme>().tokens;
     let hi = shell.settings_state.highlighted_entry_id;
+    let lang = shell.language();
     let cfg = shell
         .service_arc()
         .map(|svc| svc.config())
@@ -714,9 +699,12 @@ pub fn render_agent_section(
 
     // --- Card 0 (scroll_index = 1): Local 127.0.0.1 HTTP API Expander ---
     let http_status_badge = if let Some(port) = running_port {
-        render_status_badge(format!("运行中 127.0.0.1:{port}"), t.success())
+        render_status_badge(fmt_settings_http_running(lang, port), t.success())
     } else {
-        render_status_badge("已停止", t.tag_tint(font_core::model::TagColorKey::Gray))
+        render_status_badge(
+            tr(lang, StrKey::SettingsHttpStopped),
+            t.tag_tint(font_core::model::TagColorKey::Gray),
+        )
     };
     let http_header_trailing = h_flex()
         .gap(px(SPACE_SM))
@@ -725,6 +713,7 @@ pub fn render_agent_section(
         .child(render_switch(
             "switch-http-api",
             http_cfg.enabled && running_port.is_some(),
+            lang,
             t,
             |this, _, _, cx| toggle_http_api_enabled(this, cx),
             cx,
@@ -760,7 +749,7 @@ pub fn render_agent_section(
         ))
         .child(render_action_button(
             "settings-port-apply",
-            "应用端口",
+            tr(lang, StrKey::SettingsPortApply),
             false,
             false,
             t,
@@ -770,11 +759,8 @@ pub fn render_agent_section(
 
     let port_row = render_expander_child_row(
         "settings-row-http-port",
-        "监听端口 (port)",
-        format!(
-            "仅绑定 127.0.0.1 回环地址（当前配置：{}；修改后若服务已开启将自动重启）",
-            http_cfg.port
-        ),
+        tr(lang, StrKey::SettingsPortTitle),
+        fmt_settings_port_desc(lang, http_cfg.port),
         port_controls.into_any_element(),
         should_wrap_card_control(window_width, rail_width, 260.0),
         hi == Some("agent-http-port"),
@@ -784,7 +770,7 @@ pub fn render_agent_section(
     // Bearer Token child row
     let raw_token = http_cfg.token.clone().unwrap_or_default();
     let token_display = if raw_token.is_empty() {
-        "尚未生成（开启服务或点击“重置令牌”生成）".to_owned()
+        tr(lang, StrKey::SettingsTokenEmpty).to_owned()
     } else if shell.settings_state.token_revealed {
         raw_token.clone()
     } else {
@@ -794,9 +780,9 @@ pub fn render_agent_section(
         format!("••••••••••••••••••••••••{tail}")
     };
     let copy_token_label = if shell.settings_state.copied_feedback == Some("token") {
-        "已复制"
+        tr(lang, StrKey::CommonCopied)
     } else {
-        "复制"
+        tr(lang, StrKey::CommonCopy)
     };
     let token_to_copy = raw_token.clone();
     let token_controls = h_flex()
@@ -806,9 +792,9 @@ pub fn render_agent_section(
         .child(render_action_button(
             "settings-token-reveal",
             if shell.settings_state.token_revealed {
-                "隐藏"
+                tr(lang, StrKey::SettingsTokenHide)
             } else {
-                "显示"
+                tr(lang, StrKey::SettingsTokenShow)
             },
             false,
             false,
@@ -827,23 +813,24 @@ pub fn render_agent_section(
             t,
             move |this, _, _, cx| {
                 if token_to_copy.is_empty() {
-                    this.set_error(Some("当前没有可复制的令牌，请先生成".into()));
+                    this.set_error(Some(match this.language() {
+                        LanguagePref::ZhCn => "当前没有可复制的令牌，请先生成".into(),
+                        LanguagePref::En => "No token to copy yet — generate one first".into(),
+                    }));
                     cx.notify();
                 } else {
-                    copy_text_with_feedback(
-                        this,
-                        token_to_copy.clone(),
-                        "token",
-                        "已复制 Bearer 令牌",
-                        cx,
-                    );
+                    let notice = match this.language() {
+                        LanguagePref::ZhCn => "已复制 Bearer 令牌",
+                        LanguagePref::En => "Copied Bearer token",
+                    };
+                    copy_text_with_feedback(this, token_to_copy.clone(), "token", notice, cx);
                 }
             },
             cx,
         ))
         .child(render_action_button(
             "settings-token-reset",
-            "重置令牌",
+            tr(lang, StrKey::SettingsTokenReset),
             false,
             true,
             t,
@@ -853,7 +840,7 @@ pub fn render_agent_section(
 
     let token_row = render_expander_child_row(
         "settings-row-http-token",
-        "Bearer 认证令牌 (token)",
+        tr(lang, StrKey::SettingsTokenTitle),
         token_display,
         token_controls.into_any_element(),
         should_wrap_card_control(window_width, rail_width, 250.0),
@@ -866,8 +853,8 @@ pub fn render_agent_section(
         "settings-header-http-api",
         EXPANDER_HTTP_API,
         "⇄",
-        "本地 HTTP API 与 Streamable MCP (http_api)",
-        "在 127.0.0.1 暴露带 Bearer 鉴权的 REST 与 /mcp 端点；外部变更自动刷新界面",
+        tr(lang, StrKey::SettingsHttpTitle),
+        tr(lang, StrKey::SettingsHttpDesc),
         Some(http_header_trailing.into_any_element()),
         shell.settings_state.is_expanded(EXPANDER_HTTP_API),
         should_wrap_card_control(window_width, rail_width, 240.0),
@@ -880,16 +867,24 @@ pub fn render_agent_section(
     // --- Card 1 (scroll_index = 2): Global Agent Permission Policy Expander ---
     let policy_summary = format!(
         "HTTP L1: {} · L2: {}",
-        if policy.allow_l1_http { "开" } else { "关" },
-        if policy.allow_l2 { "开" } else { "关" }
+        if policy.allow_l1_http {
+            tr(lang, StrKey::CommonOn)
+        } else {
+            tr(lang, StrKey::CommonOff)
+        },
+        if policy.allow_l2 {
+            tr(lang, StrKey::CommonOn)
+        } else {
+            tr(lang, StrKey::CommonOff)
+        }
     );
     let policy_expander = render_setting_expander(
         "settings-card-agent-policy",
         "settings-header-agent-policy",
         EXPANDER_AGENT_POLICY,
         "⛨",
-        "Agent 分级授权策略",
-        "系统字体只读保护位于权限网关之下，任何等级均不可绕过",
+        tr(lang, StrKey::SettingsPolicyTitle),
+        tr(lang, StrKey::SettingsPolicyDesc),
         Some(
             render_status_badge(
                 policy_summary,
@@ -907,11 +902,12 @@ pub fn render_agent_section(
         vec![
             render_expander_child_row(
                 "settings-row-allow-l1-http",
-                "HTTP 默认允许 L1 变更 (allow_l1_http)",
-                "关闭时 HTTP API 仅允许 L0 只读查询，除非在下方为单个客户端单独放行",
+                tr(lang, StrKey::SettingsAllowL1Title),
+                tr(lang, StrKey::SettingsAllowL1Desc),
                 render_switch(
                     "switch-allow-l1-http",
                     policy.allow_l1_http,
+                    lang,
                     t,
                     |this, _, _, cx| toggle_allow_l1_http(this, cx),
                     cx,
@@ -924,11 +920,12 @@ pub fn render_agent_section(
             .into_any_element(),
             render_expander_child_row(
                 "settings-row-allow-l2",
-                "L2 危险操作总开关 (allow_l2)",
-                "允许 Agent 在传入严格布尔 confirm=true 时执行彻底删除回收站与注册表修复",
+                tr(lang, StrKey::SettingsAllowL2Title),
+                tr(lang, StrKey::SettingsAllowL2Desc),
                 render_switch(
                     "switch-allow-l2",
                     policy.allow_l2,
+                    lang,
                     t,
                     |this, _, _, cx| toggle_allow_l2(this, cx),
                     cx,
@@ -941,11 +938,12 @@ pub fn render_agent_section(
             .into_any_element(),
             render_expander_child_row(
                 "settings-row-auto-safety-snapshot",
-                "自动拍摄安全快照 (auto_safety_snapshot)",
-                "批量停用（≥5 个字重）或切换分组/快照前自动备份当前激活状态",
+                tr(lang, StrKey::SettingsAutoSafetyTitle),
+                tr(lang, StrKey::SettingsAutoSafetyDesc),
                 render_switch(
                     "switch-auto-safety-snapshot",
                     policy.auto_safety_snapshot,
+                    lang,
                     t,
                     |this, _, _, cx| toggle_auto_safety_snapshot(this, cx),
                     cx,
@@ -981,7 +979,7 @@ pub fn render_agent_section(
                 )
                 .child(render_action_button(
                     "settings-client-add-btn",
-                    "+ 添加客户端",
+                    tr(lang, StrKey::SettingsAddClientBtn),
                     false,
                     false,
                     t,
@@ -1006,7 +1004,14 @@ pub fn render_agent_section(
                                     this.settings_state.add_client_input.update(cx, |s, cx| {
                                         s.set_value("", window, cx);
                                     });
-                                    this.set_notice(Some(format!("已添加客户端权限条目：{name}")));
+                                    this.set_notice(Some(match this.language() {
+                                        LanguagePref::ZhCn => {
+                                            format!("已添加客户端权限条目：{name}")
+                                        }
+                                        LanguagePref::En => {
+                                            format!("Added client permission entry: {name}")
+                                        }
+                                    }));
                                     this.set_error(None);
                                 }
                                 Err(err) => this.set_error(Some(err.to_string())),
@@ -1039,24 +1044,24 @@ pub fn render_agent_section(
             .unwrap_or(policy.allow_l2 || policy.allow_destructive_mutations);
 
         let l1_label = match override_perm.allow_l1 {
-            Some(true) => "L1 允许",
-            Some(false) => "L1 拒绝",
+            Some(true) => tr(lang, StrKey::SettingsL1Allow),
+            Some(false) => tr(lang, StrKey::SettingsL1Deny),
             None => {
                 if default_l1 {
-                    "L1 默认(开)"
+                    tr(lang, StrKey::SettingsL1DefaultOn)
                 } else {
-                    "L1 默认(关)"
+                    tr(lang, StrKey::SettingsL1DefaultOff)
                 }
             }
         };
         let l2_label = match override_perm.allow_l2 {
-            Some(true) => "L2 允许",
-            Some(false) => "L2 拒绝",
+            Some(true) => tr(lang, StrKey::SettingsL2Allow),
+            Some(false) => tr(lang, StrKey::SettingsL2Deny),
             None => {
                 if eff_l2 {
-                    "L2 默认(开)"
+                    tr(lang, StrKey::SettingsL2DefaultOn)
                 } else {
-                    "L2 默认(关)"
+                    tr(lang, StrKey::SettingsL2DefaultOff)
                 }
             }
         };
@@ -1089,7 +1094,7 @@ pub fn render_agent_section(
             .when(has_override, |el| {
                 el.child(render_action_button(
                     ("settings-client-reset", idx),
-                    "恢复默认",
+                    tr(lang, StrKey::SettingsClientReset),
                     false,
                     false,
                     t,
@@ -1101,7 +1106,12 @@ pub fn render_agent_section(
                             if let Err(err) = svc.set_agent_policy(next) {
                                 this.set_error(Some(err.to_string()));
                             } else {
-                                this.set_notice(Some(format!("已恢复 {c_reset} 为默认权限")));
+                                this.set_notice(Some(match this.language() {
+                                    LanguagePref::ZhCn => format!("已恢复 {c_reset} 为默认权限"),
+                                    LanguagePref::En => {
+                                        format!("Reset {c_reset} to inherited permissions")
+                                    }
+                                }));
                             }
                             cx.notify();
                         }
@@ -1115,9 +1125,9 @@ pub fn render_agent_section(
                 ("settings-client-row", idx),
                 client_id.clone(),
                 if has_override {
-                    "已配置独立权限覆盖"
+                    tr(lang, StrKey::SettingsClientHasOverride)
                 } else {
-                    "继承全局策略"
+                    tr(lang, StrKey::SettingsClientInherited)
                 },
                 controls.into_any_element(),
                 should_wrap_card_control(window_width, rail_width, 260.0),
@@ -1133,14 +1143,14 @@ pub fn render_agent_section(
         "settings-header-agent-clients",
         EXPANDER_AGENT_CLIENTS,
         "◎",
-        "客户端独立权限 (clients)",
-        "为每个 Agent 客户端（MCP / HTTP）独立控制 L1 可逆变更与 L2 危险操作权限",
+        tr(lang, StrKey::SettingsClientsTitle),
+        tr(lang, StrKey::SettingsClientsDesc),
         Some(
             div()
                 .type_meta()
                 .font_features(tnum.clone())
                 .text_color(t.muted.color())
-                .child(format!("{} 个客户端", clients.len()))
+                .child(fmt_settings_clients_count(lang, clients.len()))
                 .into_any_element(),
         ),
         shell.settings_state.is_expanded(EXPANDER_AGENT_CLIENTS),
@@ -1192,19 +1202,23 @@ pub fn render_agent_section(
                     .child(render_action_button(
                         "settings-mcp-copy-body",
                         if copied_mcp {
-                            "已复制"
+                            tr(lang, StrKey::CommonCopied)
                         } else {
-                            "复制配置"
+                            tr(lang, StrKey::SettingsMcpCopy)
                         },
                         true,
                         false,
                         t,
                         move |this, _, _, cx| {
+                            let notice = match this.language() {
+                                LanguagePref::ZhCn => "已复制 MCP 配置片段到剪贴板",
+                                LanguagePref::En => "Copied MCP config snippet to clipboard",
+                            };
                             copy_text_with_feedback(
                                 this,
                                 snippet_copy_body.clone(),
                                 "mcp",
-                                "已复制 MCP 配置片段到剪贴板",
+                                notice,
                                 cx,
                             );
                         },
@@ -1231,27 +1245,25 @@ pub fn render_agent_section(
         "settings-header-mcp-config",
         EXPANDER_MCP_CONFIG,
         "⌘",
-        "MCP 客户端一键配置 (mcp)",
-        "自动定位当前 wfm 可执行文件，为 Claude / Cursor / Codex / Antigravity 生成标准配置",
+        tr(lang, StrKey::SettingsMcpTitle),
+        tr(lang, StrKey::SettingsMcpDesc),
         Some(
             render_action_button(
                 "settings-mcp-copy-header",
                 if copied_mcp {
-                    "已复制"
+                    tr(lang, StrKey::CommonCopied)
                 } else {
-                    "复制当前配置"
+                    tr(lang, StrKey::SettingsMcpCopyCurrent)
                 },
                 false,
                 false,
                 t,
                 move |this, _, _, cx| {
-                    copy_text_with_feedback(
-                        this,
-                        snippet_copy_header.clone(),
-                        "mcp",
-                        "已复制 MCP 配置片段到剪贴板",
-                        cx,
-                    );
+                    let notice = match this.language() {
+                        LanguagePref::ZhCn => "已复制 MCP 配置片段到剪贴板",
+                        LanguagePref::En => "Copied MCP config snippet to clipboard",
+                    };
+                    copy_text_with_feedback(this, snippet_copy_header.clone(), "mcp", notice, cx);
                 },
                 cx,
             )
@@ -1296,7 +1308,7 @@ pub fn render_agent_section(
                 )
                 .child(render_action_button(
                     "settings-audit-filter-apply",
-                    "筛选",
+                    tr(lang, StrKey::ToolbarFilter),
                     false,
                     false,
                     t,
@@ -1308,7 +1320,7 @@ pub fn render_agent_section(
                 ))
                 .child(render_action_button(
                     "settings-audit-filter-clear",
-                    "重置",
+                    tr(lang, StrKey::CommonReset),
                     false,
                     false,
                     t,
@@ -1329,7 +1341,7 @@ pub fn render_agent_section(
                 div()
                     .type_meta()
                     .text_color(t.muted.color())
-                    .child("暂无匹配的审计日志记录。")
+                    .child(tr(lang, StrKey::SettingsAuditEmpty))
                     .into_any_element(),
             )
             .into_any_element(),
@@ -1337,7 +1349,7 @@ pub fn render_agent_section(
     } else {
         for (idx, entry) in shell.settings_state.audit_entries.iter().enumerate() {
             let status_badge = if entry.success {
-                render_status_badge("成功", t.success())
+                render_status_badge(tr(lang, StrKey::SettingsAuditSuccess), t.success())
             } else {
                 render_status_badge(
                     entry.error_code.as_deref().unwrap_or("error").to_owned(),
@@ -1348,7 +1360,7 @@ pub fn render_agent_section(
             let snapshot_part = entry
                 .safety_snapshot
                 .as_deref()
-                .map(|s| format!(" · 安全快照: {s}"))
+                .map(|s| format!(" · {}: {s}", tr(lang, StrKey::BadgeSafety)))
                 .unwrap_or_default();
 
             audit_children.push(
@@ -1387,8 +1399,11 @@ pub fn render_agent_section(
                         .type_meta()
                         .font_features(tnum.clone())
                         .text_color(t.muted.color())
-                        .child(format!(
-                            "第 {current_page} / {total_pages} 页 · 共 {audit_total} 条"
+                        .child(fmt_settings_audit_page(
+                            lang,
+                            current_page,
+                            total_pages,
+                            audit_total,
                         )),
                 )
                 .child(
@@ -1398,7 +1413,7 @@ pub fn render_agent_section(
                         .when(has_prev, |el| {
                             el.child(render_action_button(
                                 "settings-audit-prev",
-                                "上一页",
+                                tr(lang, StrKey::SettingsAuditPrev),
                                 false,
                                 false,
                                 t,
@@ -1409,7 +1424,7 @@ pub fn render_agent_section(
                         .when(has_next, |el| {
                             el.child(render_action_button(
                                 "settings-audit-next",
-                                "下一页",
+                                tr(lang, StrKey::SettingsAuditNext),
                                 false,
                                 false,
                                 t,
@@ -1431,11 +1446,11 @@ pub fn render_agent_section(
                 .type_meta()
                 .font_features(tnum)
                 .text_color(t.muted.color())
-                .child(format!("{audit_total} 条")),
+                .child(fmt_settings_audit_count(lang, audit_total)),
         )
         .child(render_action_button(
             "settings-audit-refresh",
-            "刷新",
+            tr(lang, StrKey::CommonRefresh),
             false,
             false,
             t,
@@ -1448,8 +1463,8 @@ pub fn render_agent_section(
         "settings-header-audit-log",
         EXPANDER_AUDIT_LOG,
         "☰",
-        "操作审计日志 (audit_log)",
-        "不可篡改的追加式操作记录，覆盖 GUI / CLI / MCP / HTTP 通道与权限拦截事件",
+        tr(lang, StrKey::SettingsAuditTitle),
+        tr(lang, StrKey::SettingsAuditDesc),
         Some(audit_header_trailing.into_any_element()),
         shell.settings_state.is_expanded(EXPANDER_AUDIT_LOG),
         should_wrap_card_control(window_width, rail_width, 130.0),
@@ -1480,10 +1495,7 @@ pub fn render_language_section(
 ) -> Vec<AnyElement> {
     let t = cx.global::<UiTheme>().tokens;
     let hi = shell.settings_state.highlighted_entry_id;
-    let current_lang = shell
-        .service_arc()
-        .map(|svc| svc.config().language)
-        .unwrap_or_default();
+    let current_lang = shell.language();
 
     let mut pills = h_flex().flex_wrap().gap(px(SPACE_XS)).items_center();
     for (idx, lang) in LanguagePref::ALL.into_iter().enumerate() {
@@ -1492,7 +1504,7 @@ pub fn render_language_section(
             language_label(lang),
             current_lang == lang,
             t,
-            move |this, _, _, cx| set_language_pref(this, lang, cx),
+            move |this, _, window, cx| set_language_pref(this, lang, window, cx),
             cx,
         ));
     }
@@ -1500,8 +1512,8 @@ pub fn render_language_section(
     let card = render_setting_card(
         "settings-card-language",
         "文",
-        "界面语言 (language)",
-        "默认使用简体中文（zh-CN）；切换后将立即持久化至 config.json",
+        tr(current_lang, StrKey::SettingsLanguageTitle),
+        tr(current_lang, StrKey::SettingsLanguageDesc),
         pills.into_any_element(),
         should_wrap_card_control(window_width, rail_width, 280.0),
         hi == Some("language-pref"),
@@ -1523,6 +1535,7 @@ pub fn render_system_section(
 ) -> Vec<AnyElement> {
     let t = cx.global::<UiTheme>().tokens;
     let hi = shell.settings_state.highlighted_entry_id;
+    let lang = shell.language();
     let system = shell
         .service_arc()
         .map(|svc| svc.config().system)
@@ -1531,11 +1544,12 @@ pub fn render_system_section(
     let single_instance_card = render_setting_card(
         "settings-card-single-instance",
         "▣",
-        "单实例运行 (single_instance)",
-        "重复打开应用时自动唤醒现有窗口，避免多实例并发写入冲突",
+        tr(lang, StrKey::SettingsSingleInstanceTitle),
+        tr(lang, StrKey::SettingsSingleInstanceDesc),
         render_switch(
             "switch-single-instance",
             system.single_instance,
+            lang,
             t,
             |this, _, _, cx| toggle_single_instance(this, cx),
             cx,
@@ -1549,11 +1563,12 @@ pub fn render_system_section(
     let close_to_tray_card = render_setting_card(
         "settings-card-close-to-tray",
         "⌵",
-        "关闭窗口最小化到托盘 (close_to_tray)",
-        "关闭窗口时隐藏至系统托盘，保持会话激活与本地 Agent 服务在线",
+        tr(lang, StrKey::SettingsCloseToTrayTitle),
+        tr(lang, StrKey::SettingsCloseToTrayDesc),
         render_switch(
             "switch-close-to-tray",
             system.close_to_tray,
+            lang,
             t,
             |this, _, _, cx| toggle_close_to_tray(this, cx),
             cx,
@@ -1567,11 +1582,12 @@ pub fn render_system_section(
     let autostart_card = render_setting_card(
         "settings-card-autostart",
         "↻",
-        "开机自动启动 (autostart)",
-        "登录 Windows 时自动在后台启动字体管理器",
+        tr(lang, StrKey::SettingsAutostartTitle),
+        tr(lang, StrKey::SettingsAutostartDesc),
         render_switch(
             "switch-autostart",
             system.autostart,
+            lang,
             t,
             |this, _, _, cx| toggle_autostart(this, cx),
             cx,
@@ -1587,8 +1603,8 @@ pub fn render_system_section(
         "settings-header-scan-sources",
         EXPANDER_SCAN_SOURCES,
         "⌕",
-        "扫描目录范围",
-        "控制增量扫描是否索引 Windows 系统字体目录与当前用户已安装字体目录",
+        tr(lang, StrKey::SettingsScanSourcesTitle),
+        tr(lang, StrKey::SettingsScanSourcesDesc),
         None,
         shell.settings_state.is_expanded(EXPANDER_SCAN_SOURCES),
         false,
@@ -1596,11 +1612,12 @@ pub fn render_system_section(
         vec![
             render_expander_child_row(
                 "settings-row-scan-system",
-                "扫描系统字体目录 (scan_system_fonts)",
-                "索引 %SystemRoot%\\Fonts 中的系统字体（始终保持只读保护）",
+                tr(lang, StrKey::SettingsScanSystemTitle),
+                tr(lang, StrKey::SettingsScanSystemDesc),
                 render_switch(
                     "switch-scan-system-fonts",
                     system.scan_system_fonts,
+                    lang,
                     t,
                     |this, _, _, cx| toggle_scan_system_fonts(this, cx),
                     cx,
@@ -1613,11 +1630,12 @@ pub fn render_system_section(
             .into_any_element(),
             render_expander_child_row(
                 "settings-row-scan-user",
-                "扫描用户字体目录 (scan_user_fonts)",
-                "索引当前用户的本地已安装字体目录",
+                tr(lang, StrKey::SettingsScanUserTitle),
+                tr(lang, StrKey::SettingsScanUserDesc),
                 render_switch(
                     "switch-scan-user-fonts",
                     system.scan_user_fonts,
+                    lang,
                     t,
                     |this, _, _, cx| toggle_scan_user_fonts(this, cx),
                     cx,

@@ -8,12 +8,14 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use font_core::activator::ActivationMode;
 use font_core::curation::{CollectionRecord, TagRecord, normalize_family_key};
-use font_core::db::FamilyScope;
+use font_core::db::{FamilyFilter, FamilyScope};
 use font_core::model::{
-    AppearanceConfig, FamilySummary, FontFormat, LicenseVerdict, StatusSummary, TagColorKey,
+    AppearanceConfig, FamilySummary, FontFormat, LanguagePref, LicenseVerdict, StatusSummary,
+    SystemConfig, TagColorKey,
 };
 use font_core::query::{LicenseCoverage, LicenseFilter, ScopeCounts, SortOrder};
 use font_core::raster::{DEFAULT_CJK_PREVIEW_TEXT, DEFAULT_LATIN_PREVIEW_TEXT};
@@ -28,11 +30,21 @@ use wfm::{
     generate_bearer_token,
 };
 
+use crate::i18n::{
+    StrKey, fmt_ctx_add_to_collection, fmt_error_banner, fmt_material_status,
+    fmt_selected_families, fmt_status_summary, fmt_tray_status, tr,
+};
 use crate::material;
+use crate::overlays::{ContextMenu, ContextMenuItem, ContextSearchCandidate};
+use crate::platform_win::{self, TrayEvent, TrayHandle, TrayMenuSnapshot, TrayPalette};
 use crate::preview_cache::{DEFAULT_CACHE_BYTES, PreviewCache};
 use crate::theme::{self, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, TypeScale, UiTheme};
 use crate::views::collections::{
     CurationModalKind, render_collections_section, render_curation_modal, render_tags_section,
+};
+use crate::views::command_palette::{
+    CommandPaletteState, close_command_palette, handle_command_palette_key, render_command_palette,
+    toggle_command_palette,
 };
 use crate::views::compare::{
     CompareState, CompareToggleOutcome, MAX_COMPARE_FAMILIES, render_compare_view,
@@ -43,15 +55,17 @@ use crate::views::detail_panel::{
 };
 use crate::views::filter_popover::{FilterState, render_filter_popover, render_sort_popover};
 use crate::views::settings::{
-    SettingsState, handle_settings_capture_key_down, handle_settings_key_down, refresh_audit_log,
-    render_settings_confirm_dialog, render_settings_view, toggle_settings,
+    SettingsState, close_settings, handle_settings_capture_key_down, handle_settings_key_down,
+    refresh_audit_log, render_settings_confirm_dialog, render_settings_view,
+    toggle_http_api_enabled, toggle_settings,
 };
+use crate::views::shortcuts_modal::render_shortcuts_modal;
 use crate::views::snapshots::render_snapshots_section;
-use crate::views::specimen_wall::{SpecimenWallState, render_specimen_wall};
+use crate::views::specimen_wall::{SPECIMEN_WALL_COLS, SpecimenWallState, render_specimen_wall};
 use crate::views::toolbar::{MAX_PREVIEW_SIZE, MIN_PREVIEW_SIZE, render_toolbar};
 use crate::views::trash::{
-    TrashAndLibraryState, handle_external_paths_drop, move_families_to_trash, render_import_button,
-    render_library_switcher, render_trash_confirm_dialog, render_trash_view,
+    TrashAndLibraryState, TrashConfirmAction, handle_external_paths_drop, move_families_to_trash,
+    render_import_button, render_library_switcher, render_trash_confirm_dialog, render_trash_view,
 };
 use crate::views::{ViewMode, font_grid, font_list};
 
@@ -79,17 +93,18 @@ impl Nav {
         Nav::System,
     ];
 
-    fn label(self) -> &'static str {
-        match self {
-            Nav::Library => "全部字体",
-            Nav::Favorites => "收藏",
-            Nav::RecentImports => "最近导入",
-            Nav::Active => "已激活",
-            Nav::SessionActive => "会话激活",
-            Nav::Inactive => "已停用",
-            Nav::System => "系统字体",
-            Nav::Trash => "回收站",
-        }
+    fn label_for(self, lang: LanguagePref) -> &'static str {
+        let key = match self {
+            Nav::Library => StrKey::NavAllFonts,
+            Nav::Favorites => StrKey::NavFavorites,
+            Nav::RecentImports => StrKey::NavRecentImports,
+            Nav::Active => StrKey::NavActive,
+            Nav::SessionActive => StrKey::NavSessionActive,
+            Nav::Inactive => StrKey::NavInactive,
+            Nav::System => StrKey::NavSystemFonts,
+            Nav::Trash => StrKey::NavTrash,
+        };
+        tr(lang, key)
     }
 
     fn id(self) -> &'static str {
@@ -230,6 +245,11 @@ fn load_snapshot_filtered(
 pub struct AppShell {
     nav: Nav,
     view_mode: ViewMode,
+    language: LanguagePref,
+    root_focus: FocusHandle,
+    grid_scroll_handle: UniformListScrollHandle,
+    list_scroll_handle: UniformListScrollHandle,
+    specimen_scroll_handle: UniformListScrollHandle,
     search: Entity<InputState>,
     search_query: String,
     preview_input: Entity<InputState>,
@@ -259,7 +279,12 @@ pub struct AppShell {
     modal_input: Entity<InputState>,
     modal_tag_color: TagColorKey,
     selected_family: Option<String>,
+    selection_anchor: Option<String>,
     selected_families: HashSet<String>,
+    context_menu: Option<Entity<ContextMenu>>,
+    pub(crate) command_palette: CommandPaletteState,
+    pub(crate) shortcuts_modal_open: bool,
+    shortcuts_return_focus: Option<FocusHandle>,
     preview_cache: PreviewCache,
     scanning: bool,
     last_notice: Option<String>,
@@ -271,6 +296,10 @@ pub struct AppShell {
     pub(crate) settings_state: SettingsState,
     http_server: Option<HttpServerHandle>,
     _ipc_server: Option<IpcServerHandle>,
+    window_hwnd: Option<isize>,
+    close_to_tray_flag: Arc<AtomicBool>,
+    quitting_flag: Arc<AtomicBool>,
+    tray_handle: Option<TrayHandle>,
     _appearance: Subscription,
     _activation: Subscription,
     _search_sub: Subscription,
@@ -298,9 +327,14 @@ impl AppShell {
             coverage,
             last_error,
             initial_appearance,
+            initial_language,
+            initial_system,
         ) = match FontService::open_default() {
             Ok(svc) => {
-                let appearance_cfg = svc.config().appearance.clone();
+                let cfg = svc.config();
+                let appearance_cfg = cfg.appearance;
+                let lang_cfg = cfg.language;
+                let sys_cfg = cfg.system;
                 let svc = Arc::new(svc);
                 match load_snapshot(&svc, Nav::Library, "", &initial_filter) {
                     Ok(snap) => (
@@ -314,6 +348,8 @@ impl AppShell {
                         snap.coverage,
                         None,
                         appearance_cfg,
+                        lang_cfg,
+                        sys_cfg,
                     ),
                     Err(err) => (
                         Some(svc),
@@ -326,6 +362,8 @@ impl AppShell {
                         LicenseCoverage::default(),
                         Some(err.to_string()),
                         appearance_cfg,
+                        lang_cfg,
+                        sys_cfg,
                     ),
                 }
             }
@@ -340,24 +378,43 @@ impl AppShell {
                 LicenseCoverage::default(),
                 Some(err.to_string()),
                 AppearanceConfig::default(),
+                LanguagePref::default(),
+                SystemConfig::default(),
             ),
         };
+
+        crate::i18n::apply_gpui_locale(initial_language);
 
         let initial_preview_text = initial_appearance.preview_text;
         let initial_preview_size =
             (initial_appearance.preview_size as f32).clamp(MIN_PREVIEW_SIZE, MAX_PREVIEW_SIZE);
 
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索字体 / PostScript"));
-        let modal_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入名称…"));
+        let root_focus = cx.focus_handle();
+        window.focus(&root_focus, cx);
+
+        let search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr(initial_language, StrKey::ToolbarSearchPlaceholder))
+        });
+        let modal_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                initial_language,
+                StrKey::ModalCreateCollectionPlaceholder,
+            ))
+        });
         let preview_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("输入预览文本…")
+                .placeholder(tr(initial_language, StrKey::ToolbarPreviewPlaceholder))
                 .default_value(initial_preview_text.clone())
         });
-        let contains_chars_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("例如：永和九年"));
-        let opentype_feature_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("例如：liga, tnum, smcp"));
+        let contains_chars_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr(initial_language, StrKey::FilterContainsCharsPlaceholder))
+        });
+        let opentype_feature_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr(initial_language, StrKey::FilterOpenTypePlaceholder))
+        });
         let size_slider = cx.new(|_| {
             SliderState::new()
                 .min(MIN_PREVIEW_SIZE)
@@ -374,9 +431,10 @@ impl AppShell {
             theme::apply_appearance(window, cx, &config, &facts);
         });
         // Moment 3: re-sync DWM dark mode whenever window activation changes.
-        let activation = cx.observe_window_activation(window, |_this, window, cx| {
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
             let is_dark = cx.global::<UiTheme>().tokens.mode.is_dark();
             material::sync_dwm_dark_mode(window, is_dark);
+            this.refresh_tray_snapshot(cx);
         });
 
         let search_sub = cx.subscribe(&search, |this, input, event: &InputEvent, cx| {
@@ -460,6 +518,7 @@ impl AppShell {
         .detach();
 
         let selected_family = families.first().map(|f| f.family.clone());
+        let selection_anchor = selected_family.clone();
         let mut selected_families = HashSet::new();
         if let Some(ref f) = selected_family {
             selected_families.insert(f.clone());
@@ -473,17 +532,56 @@ impl AppShell {
             .as_deref()
             .is_some_and(|svc| svc.config().http_api.enabled);
         let trash_state = TrashAndLibraryState::new(service.as_deref(), cx);
-        let detail_state = DetailPanelState::new(window, cx);
+        let detail_state = DetailPanelState::new(initial_language, window, cx);
         let specimen_state = SpecimenWallState::default();
         let compare_state = CompareState::default();
-        let settings_state = SettingsState::new(initial_http_port, window, cx);
+        let settings_state = SettingsState::new(initial_http_port, initial_language, window, cx);
+        let command_palette = CommandPaletteState::new(initial_language, window, cx);
+
+        let window_hwnd = platform_win::window_hwnd(window);
+        let close_to_tray_flag = Arc::new(AtomicBool::new(initial_system.close_to_tray));
+        let quitting_flag = Arc::new(AtomicBool::new(false));
+
+        // Close-to-tray interception: hides the window while keeping Session activations,
+        // directory watcher, Named Pipe IPC, and local HTTP API alive unless explicit Quit.
+        {
+            let close_to_tray = Arc::clone(&close_to_tray_flag);
+            let quitting = Arc::clone(&quitting_flag);
+            let svc_close = service.clone();
+            window.on_window_should_close(cx, move |_window, _cx| {
+                if quitting.load(Ordering::Acquire) {
+                    return true;
+                }
+                if close_to_tray.load(Ordering::Acquire)
+                    && let Some(hwnd) = window_hwnd
+                {
+                    platform_win::hide_hwnd(hwnd);
+                    return false;
+                }
+                if let Some(ref svc) = svc_close {
+                    let _ = svc.cleanup_session_activations();
+                }
+                true
+            });
+        }
 
         let ipc_server = service.as_ref().and_then(|svc| {
             let (tx, rx) = std::sync::mpsc::channel::<()>();
             let rx = Arc::new(std::sync::Mutex::new(rx));
-            match svc.start_ipc_server(move || {
-                let _ = tx.send(());
-            }) {
+            let (wake_tx, wake_rx) = std::sync::mpsc::channel::<()>();
+            let wake_rx = Arc::new(std::sync::Mutex::new(wake_rx));
+            let wake_hwnd = window_hwnd;
+            match svc.start_ipc_server_with_wake(
+                move || {
+                    let _ = tx.send(());
+                },
+                move || {
+                    if let Some(hwnd) = wake_hwnd {
+                        platform_win::wake_hwnd(hwnd);
+                    }
+                    let _ = wake_tx.send(());
+                },
+            ) {
                 Ok(handle) => {
                     cx.spawn(async move |this, cx| {
                         loop {
@@ -505,10 +603,40 @@ impl AppShell {
                                 if shell.settings_state.open {
                                     refresh_audit_log(shell, cx);
                                 }
+                                shell.refresh_tray_snapshot(cx);
                                 shell.preview_cache.bump_generation();
                                 cx.notify();
                             });
                             if updated.is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
+
+                    cx.spawn_in(window, async move |_this, cx| {
+                        loop {
+                            let wake_rx_clone = Arc::clone(&wake_rx);
+                            let woken = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    let guard = wake_rx_clone.lock().ok()?;
+                                    guard.recv().ok()?;
+                                    while guard.try_recv().is_ok() {}
+                                    Some(())
+                                })
+                                .await;
+                            if woken.is_none() {
+                                break;
+                            }
+                            let alive = cx.update(|window, cx| {
+                                if let Some(hwnd) = wake_hwnd {
+                                    platform_win::wake_hwnd(hwnd);
+                                }
+                                cx.activate(true);
+                                window.activate_window();
+                            });
+                            if alive.is_err() {
                                 break;
                             }
                         }
@@ -520,9 +648,65 @@ impl AppShell {
             }
         });
 
+        let initial_tray_snapshot = build_tray_snapshot(
+            cx.global::<UiTheme>().tokens,
+            initial_language,
+            scope_counts.active,
+            scope_counts.session_active,
+            initial_http_enabled,
+        );
+        let tray_handle = match TrayHandle::start(initial_tray_snapshot) {
+            Ok((handle, tray_rx)) => {
+                let tray_rx = Arc::new(std::sync::Mutex::new(tray_rx));
+                let tray_hwnd = window_hwnd;
+                cx.spawn_in(window, async move |this, cx| {
+                    loop {
+                        let rx_clone = Arc::clone(&tray_rx);
+                        let event = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let guard = rx_clone.lock().ok()?;
+                                guard.recv().ok()
+                            })
+                            .await;
+                        let Some(ev) = event else {
+                            break;
+                        };
+                        let alive = this.update_in(cx, |shell, window, cx| match ev {
+                            TrayEvent::ShowWindow => {
+                                if let Some(hwnd) = tray_hwnd {
+                                    platform_win::wake_hwnd(hwnd);
+                                }
+                                cx.activate(true);
+                                window.activate_window();
+                            }
+                            TrayEvent::ToggleHttpApi => {
+                                toggle_http_api_enabled(shell, cx);
+                                shell.refresh_tray_snapshot(cx);
+                            }
+                            TrayEvent::Quit => {
+                                shell.quit_cleanly(cx);
+                            }
+                        });
+                        if alive.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+                Some(handle)
+            }
+            Err(_) => None,
+        };
+
         let mut shell = Self {
             nav: Nav::Library,
             view_mode: ViewMode::Grid,
+            language: initial_language,
+            root_focus,
+            grid_scroll_handle: UniformListScrollHandle::new(),
+            list_scroll_handle: UniformListScrollHandle::new(),
+            specimen_scroll_handle: UniformListScrollHandle::new(),
             search,
             search_query: String::new(),
             preview_input,
@@ -552,7 +736,12 @@ impl AppShell {
             modal_input,
             modal_tag_color: TagColorKey::Blue,
             selected_family,
+            selection_anchor,
             selected_families,
+            context_menu: None,
+            command_palette,
+            shortcuts_modal_open: false,
+            shortcuts_return_focus: None,
             preview_cache,
             scanning: false,
             last_notice: None,
@@ -564,6 +753,10 @@ impl AppShell {
             settings_state,
             http_server: None,
             _ipc_server: ipc_server,
+            window_hwnd,
+            close_to_tray_flag,
+            quitting_flag,
+            tray_handle,
             _appearance: appearance,
             _activation: activation,
             _search_sub: search_sub,
@@ -577,6 +770,120 @@ impl AppShell {
             shell.sync_http_server(cx);
         }
         shell
+    }
+
+    pub fn language(&self) -> LanguagePref {
+        self.language
+    }
+
+    pub fn snapshots(&self) -> &[SnapshotSummary] {
+        &self.snapshots
+    }
+
+    pub fn focus_root(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.root_focus, cx);
+    }
+
+    pub fn sync_system_runtime_flags(&self, sys: &SystemConfig) {
+        self.close_to_tray_flag
+            .store(sys.close_to_tray, Ordering::Release);
+    }
+
+    pub fn refresh_tray_snapshot(&self, cx: &App) {
+        if let Some(ref tray) = self.tray_handle {
+            let snap = build_tray_snapshot(
+                cx.global::<UiTheme>().tokens,
+                self.language,
+                self.scope_counts.active,
+                self.scope_counts.session_active,
+                self.http_server.is_some(),
+            );
+            tray.update_snapshot(snap);
+        }
+    }
+
+    /// Persist and immediately apply a new display language across all views, inputs,
+    /// GPUI Kit component locale, and system tray menu.
+    pub fn apply_language(
+        &mut self,
+        lang: LanguagePref,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ref svc) = self.service {
+            match svc.update_language(lang) {
+                Ok(saved) => {
+                    self.language = saved;
+                    self.last_notice = Some(match saved {
+                        LanguagePref::ZhCn => format!("已切换界面语言：{}", saved.as_str()),
+                        LanguagePref::En => {
+                            format!("Switched display language to {}", saved.as_str())
+                        }
+                    });
+                    self.last_error = None;
+                }
+                Err(err) => {
+                    self.last_error = Some(err.to_string());
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            self.language = lang;
+        }
+
+        crate::i18n::apply_gpui_locale(self.language);
+        self.search.update(cx, |s, cx| {
+            s.set_placeholder(
+                tr(self.language, StrKey::ToolbarSearchPlaceholder),
+                window,
+                cx,
+            )
+        });
+        self.preview_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                tr(self.language, StrKey::ToolbarPreviewPlaceholder),
+                window,
+                cx,
+            )
+        });
+        self.contains_chars_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                tr(self.language, StrKey::FilterContainsCharsPlaceholder),
+                window,
+                cx,
+            )
+        });
+        self.opentype_feature_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                tr(self.language, StrKey::FilterOpenTypePlaceholder),
+                window,
+                cx,
+            )
+        });
+        self.detail_state
+            .update_placeholder(self.language, window, cx);
+        self.settings_state
+            .update_placeholders(self.language, window, cx);
+        self.command_palette
+            .update_placeholder(self.language, window, cx);
+        self.refresh_tray_snapshot(cx);
+        cx.notify();
+    }
+
+    /// Explicit clean shutdown: unloads all Session activations, stops local HTTP API
+    /// (deleting `api.json`), removes the system tray icon, and exits the app cleanly.
+    pub fn quit_cleanly(&mut self, cx: &mut Context<Self>) {
+        self.quitting_flag.store(true, Ordering::Release);
+        if let Some(ref svc) = self.service {
+            let _ = svc.cleanup_session_activations();
+        }
+        self.http_server.take();
+        self.tray_handle.take();
+        if let Some(hwnd) = self.window_hwnd {
+            platform_win::hide_hwnd(hwnd);
+        }
+        cx.quit();
     }
 
     pub fn families(&self) -> &[FamilySummary] {
@@ -610,11 +917,14 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_context_menu(cx);
         if modifiers.shift {
+            let anchor_name = self
+                .selection_anchor
+                .as_deref()
+                .or(self.selected_family.as_deref());
             if let (Some(anchor), Some(target_idx)) = (
-                self.selected_family
-                    .as_deref()
-                    .and_then(|a| self.families.iter().position(|f| f.family == a)),
+                anchor_name.and_then(|a| self.families.iter().position(|f| f.family == a)),
                 self.families.iter().position(|f| f.family == family),
             ) {
                 let (lo, hi) = if anchor <= target_idx {
@@ -628,23 +938,739 @@ impl AppShell {
                 for fam in &self.families[lo..=hi] {
                     self.selected_families.insert(fam.family.clone());
                 }
+                self.selected_family = Some(family);
             } else {
                 self.selected_families.insert(family.clone());
-                self.selected_family = Some(family);
+                self.selected_family = Some(family.clone());
+                self.selection_anchor = Some(family);
             }
+            window.focus(&self.root_focus, cx);
             cx.notify();
         } else if modifiers.control {
             if !self.selected_families.remove(&family) {
                 self.selected_families.insert(family.clone());
-                self.selected_family = Some(family);
+                self.selected_family = Some(family.clone());
+                self.selection_anchor = Some(family);
             }
+            window.focus(&self.root_focus, cx);
             cx.notify();
         } else {
             self.selected_families.clear();
             self.selected_families.insert(family.clone());
             self.selected_family = Some(family.clone());
+            self.selection_anchor = Some(family.clone());
+            window.focus(&self.root_focus, cx);
             open_detail_for_family(self, &family, window, cx);
         }
+    }
+
+    pub fn select_nav(&mut self, nav: Nav, cx: &mut Context<Self>) {
+        if self.nav != nav
+            || self.active_collection_filter.is_some()
+            || self.active_tag_filter.is_some()
+            || self.compare_state.active
+        {
+            self.nav = nav;
+            self.compare_state.active = false;
+            self.active_collection_filter = None;
+            self.active_tag_filter = None;
+            self.reload_cached();
+            self.preview_cache.bump_generation();
+            cx.notify();
+        }
+    }
+
+    pub fn open_shortcuts_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_context_menu(cx);
+        self.close_popovers(cx);
+        close_command_palette(self, window, cx);
+        self.shortcuts_return_focus = window.focused(cx);
+        self.shortcuts_modal_open = true;
+        window.focus(&self.root_focus, cx);
+        cx.notify();
+    }
+
+    pub fn close_shortcuts_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.shortcuts_modal_open {
+            return;
+        }
+        self.shortcuts_modal_open = false;
+        let ret = self.shortcuts_return_focus.take();
+        if let Some(handle) = ret {
+            window.focus(&handle, cx);
+        } else {
+            window.focus(&self.root_focus, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_shortcuts_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shortcuts_modal_open {
+            self.close_shortcuts_modal(window, cx);
+        } else {
+            self.open_shortcuts_modal(window, cx);
+        }
+    }
+
+    pub fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn collect_context_search_candidates(&self) -> Vec<ContextSearchCandidate> {
+        if let Some(ref svc) = self.service {
+            let filter = FamilyFilter {
+                scope: FamilyScope::All,
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            let mut offset = 0usize;
+            while let Ok(page) =
+                svc.list_families(&filter, PageParams::new(Some(MAX_LIMIT), Some(offset)))
+            {
+                let has_more = page.has_more;
+                let next_offset = page.next_offset;
+                for fam in page.into_items() {
+                    let is_active = fam.is_active();
+                    out.push(ContextSearchCandidate {
+                        family: fam.family,
+                        localized_family: fam.localized_family,
+                        is_active,
+                    });
+                }
+                match next_offset {
+                    Some(next) if has_more => offset = next,
+                    _ => break,
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+        self.families
+            .iter()
+            .map(|f| ContextSearchCandidate {
+                family: f.family.clone(),
+                localized_family: f.localized_family.clone(),
+                is_active: f.is_active(),
+            })
+            .collect()
+    }
+
+    pub fn open_family_context_menu(
+        &mut self,
+        family: String,
+        anchor: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_popovers(cx);
+        if !self.selected_families.contains(&family) {
+            self.selected_families.clear();
+            self.selected_families.insert(family.clone());
+            self.selected_family = Some(family.clone());
+            self.selection_anchor = Some(family.clone());
+        }
+
+        let summary = self
+            .families
+            .iter()
+            .find(|f| f.family.eq_ignore_ascii_case(&family))
+            .cloned();
+        let is_system = summary.as_ref().is_some_and(FamilySummary::is_system);
+        let is_active = summary.as_ref().is_some_and(FamilySummary::is_active);
+        let is_fav = summary.as_ref().is_some_and(|f| f.favorite);
+        let in_compare = self.is_in_compare(&family);
+        let lang = self.language;
+
+        let mut items = vec![
+            ContextMenuItem::action(
+                "ctx-toggle-activate",
+                if is_active {
+                    tr(lang, StrKey::CtxDeactivate)
+                } else {
+                    tr(lang, StrKey::CtxActivate)
+                },
+            )
+            .shortcut("Space")
+            .disabled(is_system),
+            ContextMenuItem::action("ctx-session-activate", tr(lang, StrKey::CtxSessionActivate))
+                .disabled(is_system || is_active),
+            ContextMenuItem::divider(),
+            ContextMenuItem::action(
+                "ctx-favorite",
+                if is_fav {
+                    tr(lang, StrKey::CtxFavoriteRemove)
+                } else {
+                    tr(lang, StrKey::CtxFavoriteAdd)
+                },
+            )
+            .shortcut("F"),
+            ContextMenuItem::action(
+                "ctx-compare",
+                if in_compare {
+                    tr(lang, StrKey::CtxCompareRemove)
+                } else {
+                    tr(lang, StrKey::CtxCompareAdd)
+                },
+            )
+            .shortcut("C"),
+            ContextMenuItem::action("ctx-open-detail", tr(lang, StrKey::CtxOpenDetail)),
+        ];
+
+        if !self.collections.is_empty() {
+            items.push(ContextMenuItem::divider());
+            for col in self.collections.iter().take(6) {
+                items.push(ContextMenuItem::action(
+                    format!("ctx-add-col:{}", col.name),
+                    fmt_ctx_add_to_collection(lang, &col.name),
+                ));
+            }
+        }
+
+        items.push(ContextMenuItem::divider());
+        items.push(
+            ContextMenuItem::danger("ctx-trash", tr(lang, StrKey::CtxMoveToTrash))
+                .shortcut("Del")
+                .disabled(is_system),
+        );
+
+        let candidates = self.collect_context_search_candidates();
+        let target_family = family;
+        let weak_select = cx.entity().downgrade();
+        let weak_jump = cx.entity().downgrade();
+        let weak_dismiss = cx.entity().downgrade();
+        let return_focus = Some(self.root_focus.clone());
+
+        let menu = cx.new(|cx| {
+            ContextMenu::new("family-context-menu", anchor, items, window, cx)
+                .language(lang)
+                .search_candidates(candidates)
+                .return_focus(return_focus)
+                .on_select(move |action_id, window, cx| {
+                    let action_str = action_id.to_string();
+                    let fam = target_family.clone();
+                    let _ = weak_select.update(cx, |this, cx| {
+                        this.execute_context_menu_action(&action_str, &fam, is_active, window, cx);
+                    });
+                })
+                .on_jump_family(move |jump_fam, window, cx| {
+                    let jump_owned = jump_fam.to_owned();
+                    let _ = weak_jump.update(cx, |this, cx| {
+                        this.jump_to_family(jump_owned, window, cx);
+                    });
+                })
+                .on_dismiss(move |_, cx| {
+                    let _ = weak_dismiss.update(cx, |this, cx| {
+                        this.context_menu = None;
+                        cx.notify();
+                    });
+                })
+        });
+
+        self.context_menu = Some(menu);
+        cx.notify();
+    }
+
+    fn execute_context_menu_action(
+        &mut self,
+        action_id: &str,
+        family: &str,
+        currently_active: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(col_name) = action_id.strip_prefix("ctx-add-col:") {
+            self.add_family_to_collection(col_name.to_owned(), family.to_owned(), cx);
+            return;
+        }
+        match action_id {
+            "ctx-toggle-activate" => {
+                self.toggle_family_activation(
+                    family.to_owned(),
+                    currently_active,
+                    ActivationMode::Persistent,
+                    cx,
+                );
+            }
+            "ctx-session-activate" => {
+                self.toggle_family_activation(
+                    family.to_owned(),
+                    false,
+                    ActivationMode::Session,
+                    cx,
+                );
+            }
+            "ctx-favorite" => {
+                self.toggle_family_favorite(family.to_owned(), cx);
+            }
+            "ctx-compare" => {
+                self.toggle_compare_family(family.to_owned(), cx);
+            }
+            "ctx-open-detail" => {
+                self.open_detail_panel(family.to_owned(), window, cx);
+            }
+            "ctx-trash" => {
+                move_families_to_trash(self, vec![family.to_owned()], cx);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn jump_to_family(&mut self, family: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_state.open {
+            close_settings(self, window, cx);
+        }
+        self.compare_state.active = false;
+        let visible_idx = self
+            .families
+            .iter()
+            .position(|f| f.family.eq_ignore_ascii_case(&family));
+        if visible_idx.is_none() {
+            self.nav = Nav::Library;
+            self.active_collection_filter = None;
+            self.active_tag_filter = None;
+            self.search_query.clear();
+            self.search.update(cx, |s, cx| s.set_value("", window, cx));
+            self.filter_state.clear_filters();
+            self.reload_cached();
+            self.preview_cache.bump_generation();
+        }
+        if let Some(idx) = self
+            .families
+            .iter()
+            .position(|f| f.family.eq_ignore_ascii_case(&family))
+        {
+            let exact = self.families[idx].family.clone();
+            self.selected_families.clear();
+            self.selected_families.insert(exact.clone());
+            self.selected_family = Some(exact.clone());
+            self.selection_anchor = Some(exact.clone());
+            self.scroll_to_family_index(idx);
+            open_detail_for_family(self, &exact, window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn scroll_to_family_index(&self, idx: usize) {
+        match self.view_mode {
+            ViewMode::Grid => {
+                let row = idx / font_grid::CARDS_PER_ROW;
+                self.grid_scroll_handle
+                    .scroll_to_item(row, ScrollStrategy::Nearest);
+            }
+            ViewMode::List => {
+                self.list_scroll_handle
+                    .scroll_to_item(idx, ScrollStrategy::Nearest);
+            }
+            ViewMode::Specimen => {
+                let row = idx / SPECIMEN_WALL_COLS;
+                self.specimen_scroll_handle
+                    .scroll_to_item(row, ScrollStrategy::Nearest);
+            }
+        }
+    }
+
+    fn is_text_input_focused(&self, window: &Window, cx: &App) -> bool {
+        [
+            &self.search,
+            &self.preview_input,
+            &self.contains_chars_input,
+            &self.opentype_feature_input,
+            &self.modal_input,
+            &self.detail_state.note_input,
+            &self.command_palette.input,
+            &self.settings_state.search_input,
+            &self.settings_state.port_input,
+            &self.settings_state.add_client_input,
+            &self.settings_state.audit_action_input,
+            &self.settings_state.audit_client_input,
+        ]
+        .iter()
+        .any(|input| input.focus_handle(cx).is_focused(window))
+    }
+
+    fn selected_target_families(&self) -> Vec<String> {
+        let mut targets: Vec<String> = self
+            .families
+            .iter()
+            .filter(|f| self.selected_families.contains(&f.family))
+            .map(|f| f.family.clone())
+            .collect();
+        if targets.is_empty()
+            && let Some(ref single) = self.selected_family
+        {
+            targets.push(single.clone());
+        }
+        targets
+    }
+
+    pub fn activate_selected_families(&mut self, mode: ActivationMode, cx: &mut Context<Self>) {
+        let targets = self.selected_target_families();
+        if targets.len() <= 1 {
+            if let Some(fam) = targets.into_iter().next() {
+                self.toggle_family_activation(fam, false, mode, cx);
+            }
+        } else {
+            self.batch_set_activation(true, mode, cx);
+        }
+    }
+
+    pub fn deactivate_selected_families(&mut self, cx: &mut Context<Self>) {
+        let targets = self.selected_target_families();
+        if targets.len() <= 1 {
+            if let Some(fam) = targets.into_iter().next() {
+                self.toggle_family_activation(fam, true, ActivationMode::Persistent, cx);
+            }
+        } else {
+            self.batch_set_activation(false, ActivationMode::Persistent, cx);
+        }
+    }
+
+    pub fn toggle_activation_for_selection(&mut self, cx: &mut Context<Self>) {
+        let selected_summaries: Vec<FamilySummary> = self
+            .families
+            .iter()
+            .filter(|f| self.selected_families.contains(&f.family))
+            .cloned()
+            .collect();
+        let non_sys: Vec<&FamilySummary> = selected_summaries
+            .iter()
+            .filter(|f| !f.is_system())
+            .collect();
+        if non_sys.is_empty() {
+            return;
+        }
+        let any_inactive = non_sys.iter().any(|f| !f.is_active());
+        if non_sys.len() == 1 {
+            let fam = non_sys[0];
+            self.toggle_family_activation(
+                fam.family.clone(),
+                fam.is_active(),
+                ActivationMode::Persistent,
+                cx,
+            );
+        } else {
+            self.batch_set_activation(any_inactive, ActivationMode::Persistent, cx);
+        }
+    }
+
+    pub fn toggle_favorite_for_selection(&mut self, cx: &mut Context<Self>) {
+        let targets = self.selected_target_families();
+        if targets.is_empty() {
+            return;
+        }
+        let Some(ref svc) = self.service else {
+            return;
+        };
+        if targets.len() == 1 {
+            self.toggle_family_favorite(targets[0].clone(), cx);
+            return;
+        }
+        let mut toggled = 0usize;
+        for fam in &targets {
+            if svc.toggle_favorite(fam).is_ok() {
+                toggled += 1;
+            }
+        }
+        self.last_notice = Some(match self.language {
+            LanguagePref::ZhCn => format!("已切换 {toggled} 个字族的收藏状态"),
+            LanguagePref::En => format!("Toggled Favorite on {toggled} families"),
+        });
+        self.last_error = None;
+        self.reload_cached();
+        cx.notify();
+    }
+
+    fn handle_compare_shortcut(&mut self, cx: &mut Context<Self>) {
+        let Some(family) = self.selected_family.clone() else {
+            if self.compare_state.count() >= 2 {
+                self.toggle_compare_view(cx);
+            }
+            return;
+        };
+        if self.compare_state.contains(&family) && self.compare_state.count() >= 2 {
+            self.toggle_compare_view(cx);
+        } else {
+            self.toggle_compare_family(family, cx);
+        }
+    }
+
+    fn handle_delete_shortcut(&mut self, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.nav == Nav::Trash {
+            if let Some(item) = self.trash_state.trash_items.first() {
+                self.trash_state.pending_confirm = Some(TrashConfirmAction::PermanentDelete {
+                    id: item.id.clone(),
+                    family_name: item.family_name.clone(),
+                });
+                window.focus(&self.trash_state.dialog_focus, cx);
+                cx.notify();
+            }
+            return;
+        }
+        let non_sys_targets: Vec<String> = self
+            .families
+            .iter()
+            .filter(|f| self.selected_families.contains(&f.family) && !f.is_system())
+            .map(|f| f.family.clone())
+            .collect();
+        if non_sys_targets.is_empty() {
+            return;
+        }
+        if shift {
+            self.trash_state.pending_confirm = Some(TrashConfirmAction::MoveFamiliesToTrash {
+                families: non_sys_targets,
+            });
+            window.focus(&self.trash_state.dialog_focus, cx);
+            cx.notify();
+        } else {
+            move_families_to_trash(self, non_sys_targets, cx);
+        }
+    }
+
+    fn move_cursor_by_key(&mut self, key: &str, mods: Modifiers, cx: &mut Context<Self>) -> bool {
+        if self.families.is_empty() || self.nav == Nav::Trash || self.compare_state.active {
+            return false;
+        }
+        let current = self
+            .selected_family
+            .as_deref()
+            .and_then(|sel| self.families.iter().position(|f| f.family == sel));
+        let cols = match self.view_mode {
+            ViewMode::Grid => font_grid::CARDS_PER_ROW,
+            ViewMode::List => 1,
+            ViewMode::Specimen => SPECIMEN_WALL_COLS,
+        };
+        let Some(next_idx) = compute_next_cursor_index(current, self.families.len(), cols, key)
+        else {
+            return false;
+        };
+        let next_family = self.families[next_idx].family.clone();
+
+        if mods.shift {
+            let anchor_idx = self
+                .selection_anchor
+                .as_deref()
+                .and_then(|a| self.families.iter().position(|f| f.family == a))
+                .or(current)
+                .unwrap_or(0);
+            let (lo, hi) = if anchor_idx <= next_idx {
+                (anchor_idx, next_idx)
+            } else {
+                (next_idx, anchor_idx)
+            };
+            if !mods.control {
+                self.selected_families.clear();
+            }
+            for fam in &self.families[lo..=hi] {
+                self.selected_families.insert(fam.family.clone());
+            }
+            self.selected_family = Some(next_family);
+        } else if mods.control {
+            self.selected_families.insert(next_family.clone());
+            self.selected_family = Some(next_family);
+        } else {
+            self.selected_families.clear();
+            self.selected_families.insert(next_family.clone());
+            self.selected_family = Some(next_family.clone());
+            self.selection_anchor = Some(next_family);
+        }
+
+        self.scroll_to_family_index(next_idx);
+        cx.notify();
+        true
+    }
+
+    /// Layered `Esc` dismissal order (`#13 / T12`):
+    /// Context Menu (clears search first, then closes) -> Command Palette ->
+    /// Shortcuts Modal -> Confirm Dialog / Curation Modal -> Popovers ->
+    /// Detail Panel -> Settings / Compare -> clear multi-selection -> blur input.
+    fn handle_escape_layered(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.command_palette.open {
+            close_command_palette(self, window, cx);
+            return true;
+        }
+        if self.shortcuts_modal_open {
+            self.close_shortcuts_modal(window, cx);
+            return true;
+        }
+        if self.trash_state.pending_confirm.is_some() {
+            self.trash_state.pending_confirm = None;
+            window.focus(&self.root_focus, cx);
+            cx.notify();
+            return true;
+        }
+        if self.settings_state.repair_confirm_open {
+            self.settings_state.repair_confirm_open = false;
+            cx.notify();
+            return true;
+        }
+        if self.modal_kind.is_some() {
+            self.close_curation_modal(cx);
+            window.focus(&self.root_focus, cx);
+            return true;
+        }
+        if self.filter_popover_anchor.is_some()
+            || self.sort_popover_anchor.is_some()
+            || self.trash_state.library_picker_open
+        {
+            self.close_popovers(cx);
+            self.trash_state.library_picker_open = false;
+            window.focus(&self.root_focus, cx);
+            cx.notify();
+            return true;
+        }
+        if self.detail_state.is_open() {
+            self.close_detail_panel(cx);
+            window.focus(&self.root_focus, cx);
+            return true;
+        }
+        if self.settings_state.open {
+            close_settings(self, window, cx);
+            window.focus(&self.root_focus, cx);
+            return true;
+        }
+        if self.compare_state.active {
+            self.exit_compare_view(cx);
+            window.focus(&self.root_focus, cx);
+            return true;
+        }
+        if self.selected_families.len() > 1 {
+            self.clear_multi_selection(cx);
+            return true;
+        }
+        if self.is_text_input_focused(window, cx) {
+            window.focus(&self.root_focus, cx);
+            return true;
+        }
+        false
+    }
+
+    /// Capture-phase key handler on `app-shell-root`: runs BEFORE focused child `InputState`s
+    /// so `Ctrl+K`, Command Palette navigation, Context Menu type-to-search, and layered `Esc`
+    /// always behave deterministically.
+    fn handle_root_capture_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+
+        // `Ctrl+K` ALWAYS toggles Command Palette (even inside an Input or Settings).
+        if mods.control && !mods.alt && key.eq_ignore_ascii_case("k") {
+            toggle_command_palette(self, window, cx);
+            return true;
+        }
+
+        // Command Palette owns Up/Down/Enter/Esc while open.
+        if self.command_palette.open && handle_command_palette_key(self, event, window, cx) {
+            return true;
+        }
+
+        // Context Menu owns type-to-search & Esc (first clears query, second closes).
+        if let Some(menu) = self.context_menu.clone() {
+            let handled = menu.update(cx, |m, cx| m.handle_key_from_shell(event, window, cx));
+            if handled {
+                return true;
+            }
+        }
+
+        // Shortcuts Modal closes on Esc or `?`.
+        if self.shortcuts_modal_open {
+            let is_question = key == "?"
+                || (key == "/" && mods.shift)
+                || event.keystroke.key_char.as_deref() == Some("?");
+            if key == "escape" || is_question {
+                self.close_shortcuts_modal(window, cx);
+                return true;
+            }
+            return false;
+        }
+
+        // Settings capture shortcuts (Ctrl+F, search navigation, clear search on Esc).
+        if self.settings_state.open && handle_settings_capture_key_down(self, event, window, cx) {
+            return true;
+        }
+
+        // Layered Esc works even if a toolbar Input currently holds focus.
+        if key == "escape" && self.handle_escape_layered(window, cx) {
+            return true;
+        }
+
+        false
+    }
+
+    /// Bubble-phase global keyboard shortcuts (skipped while typing in any `InputState`).
+    fn handle_root_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.settings_state.open {
+            return handle_settings_key_down(self, event, window, cx);
+        }
+        if self.command_palette.open
+            || self.shortcuts_modal_open
+            || self.context_menu.is_some()
+            || self.modal_kind.is_some()
+            || self.trash_state.pending_confirm.is_some()
+        {
+            return false;
+        }
+        if self.is_text_input_focused(window, cx) {
+            return false;
+        }
+
+        let key = event.keystroke.key.as_str();
+        let key_char = event.keystroke.key_char.as_deref();
+        let mods = event.keystroke.modifiers;
+
+        let is_question = key == "?" || (key == "/" && mods.shift) || key_char == Some("?");
+        if is_question && !mods.control && !mods.alt {
+            self.toggle_shortcuts_modal(window, cx);
+            return true;
+        }
+
+        if key == "/" && !mods.control && !mods.alt && !mods.shift {
+            let handle = self.search.focus_handle(cx);
+            window.focus(&handle, cx);
+            return true;
+        }
+
+        if matches!(key, "up" | "down" | "left" | "right" | "home" | "end")
+            && self.move_cursor_by_key(key, mods, cx)
+        {
+            return true;
+        }
+
+        if !mods.control && !mods.alt {
+            match key {
+                "space" => {
+                    self.toggle_activation_for_selection(cx);
+                    return true;
+                }
+                k if k.eq_ignore_ascii_case("f") => {
+                    self.toggle_favorite_for_selection(cx);
+                    return true;
+                }
+                k if k.eq_ignore_ascii_case("c") => {
+                    self.handle_compare_shortcut(cx);
+                    return true;
+                }
+                "delete" => {
+                    self.handle_delete_shortcut(mods.shift, window, cx);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        false
     }
 
     pub fn open_detail_panel(
@@ -882,6 +1908,7 @@ impl AppShell {
                 self.last_notice = notice;
                 self.last_error = None;
                 self.reload_cached();
+                self.refresh_tray_snapshot(cx);
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
@@ -932,6 +1959,7 @@ impl AppShell {
                 self.last_notice = Some(msg);
                 self.last_error = None;
                 self.reload_cached();
+                self.refresh_tray_snapshot(cx);
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
@@ -1010,8 +2038,10 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let lang = self.language;
         self.modal_kind = Some(kind);
-        self.modal_input = cx.new(|cx| InputState::new(window, cx).placeholder(kind.placeholder()));
+        self.modal_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(kind.placeholder(lang)));
         cx.notify();
     }
 
@@ -1501,6 +2531,7 @@ impl AppShell {
                 self.last_error = Some(format!("启动本地 HTTP API 失败：{err}"));
             }
         }
+        self.refresh_tray_snapshot(cx);
         cx.notify();
     }
 
@@ -1571,6 +2602,7 @@ impl AppShell {
                 match scan_res {
                     Ok(_) => {
                         shell.reload_cached();
+                        shell.refresh_tray_snapshot(cx);
                         shell.preview_cache.bump_generation();
                     }
                     Err(err) => {
@@ -1588,8 +2620,11 @@ impl AppShell {
         let selected = self.nav == nav;
         let hover = t.hover.color();
         let count = nav.count(&self.scope_counts);
+        let label = nav.label_for(self.language);
         div()
             .id(nav.id())
+            .accessibility_id(nav.id())
+            .aria_label(label)
             .relative()
             .h(px(36.))
             .px(px(SPACE_MD))
@@ -1605,8 +2640,8 @@ impl AppShell {
                     div()
                         .absolute()
                         .left_0()
-                        .top(px(10.))
-                        .bottom(px(10.))
+                        .top(px(8.))
+                        .bottom(px(8.))
                         .w(px(theme::SELECTION_PILL))
                         .rounded_full()
                         .bg(t.accent.color()),
@@ -1614,21 +2649,9 @@ impl AppShell {
             })
             .when(!selected, |el| el.hover(move |s| s.bg(hover)))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                if this.nav != nav
-                    || this.active_collection_filter.is_some()
-                    || this.active_tag_filter.is_some()
-                    || this.compare_state.active
-                {
-                    this.nav = nav;
-                    this.compare_state.active = false;
-                    this.active_collection_filter = None;
-                    this.active_tag_filter = None;
-                    this.reload_cached();
-                    this.preview_cache.bump_generation();
-                    cx.notify();
-                }
+                this.select_nav(nav, cx);
             }))
-            .child(div().child(nav.label()))
+            .child(div().child(label))
             .child(
                 div()
                     .type_meta()
@@ -1640,14 +2663,12 @@ impl AppShell {
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let ui = cx.global::<UiTheme>();
         let t = ui.tokens;
-        let material = ui.material.label();
+        let lang = self.language;
+        let material = ui.material.label_for(lang);
         let status_line = if self.scanning {
-            "正在扫描字体…".to_string()
+            tr(lang, StrKey::SidebarScanning).to_owned()
         } else {
-            format!(
-                "{} 字族 · {} 字重",
-                self.status.total_families, self.status.total_faces
-            )
+            fmt_status_summary(lang, self.status.total_families, self.status.total_faces)
         };
 
         let mut browse = v_flex().gap(px(2.));
@@ -1678,14 +2699,16 @@ impl AppShell {
                     .child(render_collections_section(
                         &self.collections,
                         self.active_collection_filter.as_deref(),
+                        lang,
                         cx,
                     ))
                     .child(render_tags_section(
                         &self.tags,
                         self.active_tag_filter.as_deref(),
+                        lang,
                         cx,
                     ))
-                    .child(render_snapshots_section(&self.snapshots, cx)),
+                    .child(render_snapshots_section(&self.snapshots, lang, cx)),
             )
             .child(self.nav_item(Nav::Trash, cx))
             .child(
@@ -1702,29 +2725,33 @@ impl AppShell {
                         div()
                             .type_meta()
                             .text_color(t.muted.color())
-                            .child(format!("材质：{material}")),
+                            .child(fmt_material_status(lang, material)),
                     ),
             )
     }
 
     fn empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.global::<UiTheme>().tokens;
+        let lang = self.language;
         let (title, body) = if self.nav == Nav::Trash {
             (
-                "回收站是空的",
-                "移入回收站的字体会显示在这里，可以恢复或彻底删除。",
+                tr(lang, StrKey::EmptyTrashTitle),
+                tr(lang, StrKey::EmptyTrashBody),
             )
         } else if self.scanning {
-            ("正在扫描字体", "正在索引系统、用户与字体库目录，请稍候…")
+            (
+                tr(lang, StrKey::EmptyScanningTitle),
+                tr(lang, StrKey::EmptyScanningBody),
+            )
         } else if !self.search_query.trim().is_empty() || self.filter_state.has_active_filters() {
             (
-                "没有匹配的字体",
-                "尝试更换搜索词、放宽多维筛选条件或切换左侧浏览分组。",
+                tr(lang, StrKey::EmptyNoMatchTitle),
+                tr(lang, StrKey::EmptyNoMatchBody),
             )
         } else {
             (
-                "还没有字体",
-                "当前筛选范围内没有已索引的字体，点击上方“重新扫描”以检查目录。",
+                tr(lang, StrKey::EmptyLibraryTitle),
+                tr(lang, StrKey::EmptyLibraryBody),
             )
         };
         v_flex()
@@ -1756,9 +2783,9 @@ impl AppShell {
         }
         let count = self.families.len();
         let inner = match self.view_mode {
-            ViewMode::Grid => font_grid::render_font_grid(count, cx),
-            ViewMode::List => font_list::render_font_list(count, cx),
-            ViewMode::Specimen => render_specimen_wall(count, cx),
+            ViewMode::Grid => font_grid::render_font_grid(count, &self.grid_scroll_handle, cx),
+            ViewMode::List => font_list::render_font_list(count, &self.list_scroll_handle, cx),
+            ViewMode::Specimen => render_specimen_wall(count, &self.specimen_scroll_handle, cx),
         };
         self.wrap_zoom_host(inner, cx)
     }
@@ -1795,6 +2822,7 @@ impl AppShell {
         }
         let t = cx.global::<UiTheme>().tokens;
         let hover = t.hover.color();
+        let lang = self.language;
         let count = self.selected_families.len();
         Some(
             h_flex()
@@ -1809,12 +2837,13 @@ impl AppShell {
                     div()
                         .type_body()
                         .text_color(t.ink.color())
-                        .child(format!("已选中 {count} 个字族")),
+                        .child(fmt_selected_families(lang, count)),
                 )
                 .child(div().flex_1())
                 .child(
                     div()
                         .id("batch-activate")
+                        .accessibility_id("batch-activate")
                         .px(px(SPACE_MD))
                         .py(px(SPACE_XS))
                         .rounded(px(theme::RADIUS_CONTROL))
@@ -1825,11 +2854,12 @@ impl AppShell {
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.batch_set_activation(true, ActivationMode::Persistent, cx);
                         }))
-                        .child("批量激活"),
+                        .child(tr(lang, StrKey::BatchActivate)),
                 )
                 .child(
                     div()
                         .id("batch-session-activate")
+                        .accessibility_id("batch-session-activate")
                         .px(px(SPACE_MD))
                         .py(px(SPACE_XS))
                         .rounded(px(theme::RADIUS_CONTROL))
@@ -1843,11 +2873,12 @@ impl AppShell {
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.batch_set_activation(true, ActivationMode::Session, cx);
                         }))
-                        .child("会话激活"),
+                        .child(tr(lang, StrKey::BatchSessionActivate)),
                 )
                 .child(
                     div()
                         .id("batch-deactivate")
+                        .accessibility_id("batch-deactivate")
                         .px(px(SPACE_MD))
                         .py(px(SPACE_XS))
                         .rounded(px(theme::RADIUS_CONTROL))
@@ -1861,11 +2892,12 @@ impl AppShell {
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.batch_set_activation(false, ActivationMode::Persistent, cx);
                         }))
-                        .child("批量停用"),
+                        .child(tr(lang, StrKey::BatchDeactivate)),
                 )
                 .child(
                     div()
                         .id("batch-trash")
+                        .accessibility_id("batch-trash")
                         .px(px(SPACE_MD))
                         .py(px(SPACE_XS))
                         .rounded(px(theme::RADIUS_CONTROL))
@@ -1885,11 +2917,12 @@ impl AppShell {
                                 .collect();
                             move_families_to_trash(this, targets, cx);
                         }))
-                        .child("移入回收站"),
+                        .child(tr(lang, StrKey::BatchMoveToTrash)),
                 )
                 .child(
                     div()
                         .id("batch-clear")
+                        .accessibility_id("batch-clear")
                         .px(px(SPACE_SM))
                         .py(px(SPACE_XS))
                         .rounded(px(theme::RADIUS_CONTROL))
@@ -1900,9 +2933,64 @@ impl AppShell {
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.clear_multi_selection(cx);
                         }))
-                        .child("取消"),
+                        .child(tr(lang, StrKey::BatchClear)),
                 ),
         )
+    }
+}
+
+/// Build an up-to-date [`TrayMenuSnapshot`] from the active opaque theme tokens & live counts.
+fn build_tray_snapshot(
+    tokens: theme::Tokens,
+    lang: LanguagePref,
+    active_count: usize,
+    session_count: usize,
+    http_running: bool,
+) -> TrayMenuSnapshot {
+    let solid = tokens.opaque();
+    TrayMenuSnapshot {
+        tooltip: tr(lang, StrKey::AppTitle).to_owned(),
+        show_window_label: tr(lang, StrKey::TrayShowWindow).to_owned(),
+        status_line: fmt_tray_status(lang, active_count, session_count),
+        http_toggle_label: if http_running {
+            tr(lang, StrKey::TrayPauseHttp).to_owned()
+        } else {
+            tr(lang, StrKey::TrayResumeHttp).to_owned()
+        },
+        quit_label: tr(lang, StrKey::TrayQuit).to_owned(),
+        palette: TrayPalette {
+            card_bg: solid.card_bg.rgb,
+            border: solid.border.rgb,
+            divider: solid.divider.rgb,
+            hover: solid.hover.rgb,
+            ink: solid.ink.rgb,
+            muted: solid.muted.rgb,
+            danger: solid.danger.rgb,
+        },
+    }
+}
+
+/// Pure cursor movement calculator for Grid (`cols=3`), Specimen (`cols=2`), and List (`cols=1`).
+pub fn compute_next_cursor_index(
+    current: Option<usize>,
+    total: usize,
+    cols: usize,
+    key: &str,
+) -> Option<usize> {
+    if total == 0 {
+        return None;
+    }
+    let step = cols.max(1);
+    let last = total - 1;
+    let cur = current.map(|i| i.min(last));
+    match key {
+        "home" => Some(0),
+        "end" => Some(last),
+        "right" => Some(cur.map_or(0, |i| (i + 1).min(last))),
+        "left" => Some(cur.map_or(0, |i| i.saturating_sub(1))),
+        "down" => Some(cur.map_or(0, |i| (i + step).min(last))),
+        "up" => Some(cur.map_or(0, |i| i.saturating_sub(step))),
+        _ => None,
     }
 }
 
@@ -1911,6 +2999,8 @@ impl Drop for AppShell {
         if let Some(ref svc) = self.service {
             let _ = svc.cleanup_session_activations();
         }
+        self.http_server.take();
+        self.tray_handle.take();
     }
 }
 
@@ -1921,19 +3011,29 @@ impl Render for AppShell {
 
         let t = cx.global::<UiTheme>().tokens;
         let hover = t.hover.color();
+        let lang = self.language;
         let settings_open = self.settings_state.open;
+        let palette_open = self.command_palette.open;
+        let shortcuts_open = self.shortcuts_modal_open;
+
         let title_row = h_flex()
             .items_center()
-            .gap(px(SPACE_MD))
+            .gap(px(SPACE_SM))
             .child(
                 div()
                     .type_body()
                     .text_color(t.ink.color())
-                    .child("字体管理器"),
+                    .child(tr(lang, StrKey::AppTitle)),
             )
             .child(
                 div()
                     .id("titlebar-settings-toggle")
+                    .accessibility_id("titlebar-settings-toggle")
+                    .aria_label(if settings_open {
+                        tr(lang, StrKey::TitleBackToLibrary)
+                    } else {
+                        tr(lang, StrKey::TitleSettings)
+                    })
                     .h(px(24.))
                     .px(px(SPACE_SM))
                     .flex()
@@ -1959,11 +3059,77 @@ impl Render for AppShell {
                         toggle_settings(this, window, cx);
                     }))
                     .child(if settings_open {
-                        "返回字体库"
+                        tr(lang, StrKey::TitleBackToLibrary)
                     } else {
-                        "设置"
+                        tr(lang, StrKey::TitleSettings)
                     }),
+            )
+            .child(
+                div()
+                    .id("titlebar-command-palette")
+                    .accessibility_id("titlebar-command-palette")
+                    .aria_label(tr(lang, StrKey::TitleCommandPalette))
+                    .h(px(24.))
+                    .px(px(SPACE_SM))
+                    .flex()
+                    .items_center()
+                    .rounded(px(theme::RADIUS_CONTROL))
+                    .border_1()
+                    .shadow_none()
+                    .type_meta()
+                    .cursor_pointer()
+                    .when(palette_open, |el| {
+                        el.bg(t.selection.color())
+                            .border_color(t.accent.color())
+                            .text_color(t.accent_text.color())
+                    })
+                    .when(!palette_open, |el| {
+                        el.bg(t.tile_bg.color())
+                            .border_color(t.border.color())
+                            .text_color(t.muted.color())
+                            .hover(move |s| s.bg(hover))
+                    })
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        toggle_command_palette(this, window, cx);
+                    }))
+                    .child(format!(
+                        "{} (Ctrl+K)",
+                        tr(lang, StrKey::TitleCommandPalette)
+                    )),
+            )
+            .child(
+                div()
+                    .id("titlebar-shortcuts-help")
+                    .accessibility_id("titlebar-shortcuts-help")
+                    .aria_label(tr(lang, StrKey::TitleShortcuts))
+                    .h(px(24.))
+                    .px(px(SPACE_SM))
+                    .flex()
+                    .items_center()
+                    .rounded(px(theme::RADIUS_CONTROL))
+                    .border_1()
+                    .shadow_none()
+                    .type_meta()
+                    .cursor_pointer()
+                    .when(shortcuts_open, |el| {
+                        el.bg(t.selection.color())
+                            .border_color(t.accent.color())
+                            .text_color(t.accent_text.color())
+                    })
+                    .when(!shortcuts_open, |el| {
+                        el.bg(t.tile_bg.color())
+                            .border_color(t.border.color())
+                            .text_color(t.muted.color())
+                            .hover(move |s| s.bg(hover))
+                    })
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.toggle_shortcuts_modal(window, cx);
+                    }))
+                    .child("?"),
             );
+
+        let command_palette_overlay = render_command_palette(self, cx);
+        let shortcuts_overlay = render_shortcuts_modal(self, cx);
 
         if settings_open {
             let settings_body = render_settings_view(self, window, cx);
@@ -1971,20 +3137,23 @@ impl Render for AppShell {
 
             return v_flex()
                 .id("app-shell-root")
+                .track_focus(&self.root_focus)
                 .size_full()
                 .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                    if handle_settings_capture_key_down(this, event, window, cx) {
+                    if this.handle_root_capture_key_down(event, window, cx) {
                         cx.stop_propagation();
                     }
                 }))
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                    if handle_settings_key_down(this, event, window, cx) {
+                    if this.handle_root_key_down(event, window, cx) {
                         cx.stop_propagation();
                     }
                 }))
                 .child(TitleBar::new().child(title_row))
                 .child(settings_body)
-                .when_some(repair_confirm, |el, dlg| el.child(dlg));
+                .when_some(repair_confirm, |el, dlg| el.child(dlg))
+                .when_some(command_palette_overlay, |el, pal| el.child(pal))
+                .when_some(shortcuts_overlay, |el, dlg| el.child(dlg));
         }
 
         let toolbar = render_toolbar(
@@ -2002,6 +3171,7 @@ impl Render for AppShell {
             self.compare_state.active,
             &self.filter_trigger_focus,
             &self.sort_trigger_focus,
+            lang,
             cx,
         );
         let content = self.content_area(window, cx);
@@ -2015,6 +3185,7 @@ impl Render for AppShell {
                 self.coverage,
                 &self.contains_chars_input,
                 &self.opentype_feature_input,
+                lang,
                 cx,
             )
         });
@@ -2024,31 +3195,29 @@ impl Render for AppShell {
                 self.sort_popover_focus.clone(),
                 self.sort_trigger_focus.clone(),
                 self.filter_state.sort,
+                lang,
                 cx,
             )
         });
 
         let confirm_dialog = render_trash_confirm_dialog(self, cx);
-        let modal = self
-            .modal_kind
-            .map(|kind| render_curation_modal(kind, &self.modal_input, self.modal_tag_color, cx));
+        let modal = self.modal_kind.map(|kind| {
+            render_curation_modal(kind, &self.modal_input, self.modal_tag_color, lang, cx)
+        });
+        let context_menu = self.context_menu.clone();
 
         v_flex()
             .id("app-shell-root")
+            .track_focus(&self.root_focus)
             .size_full()
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key.as_str() == "escape" {
-                    if this.modal_kind.is_some() {
-                        this.close_curation_modal(cx);
-                    } else if this.filter_popover_anchor.is_some()
-                        || this.sort_popover_anchor.is_some()
-                    {
-                        this.close_popovers(cx);
-                    } else if this.detail_state.is_open() {
-                        this.close_detail_panel(cx);
-                    } else if this.compare_state.active {
-                        this.exit_compare_view(cx);
-                    }
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.handle_root_capture_key_down(event, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.handle_root_key_down(event, window, cx) {
+                    cx.stop_propagation();
                 }
             }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
@@ -2121,7 +3290,7 @@ impl Render for AppShell {
                                         .pb(px(SPACE_SM))
                                         .type_meta()
                                         .text_color(t.danger.color())
-                                        .child(format!("错误：{err}")),
+                                        .child(fmt_error_banner(lang, &err)),
                                 )
                             })
                             .child(div().h(px(1.)).bg(t.divider.color()))
@@ -2140,6 +3309,9 @@ impl Render for AppShell {
             .when_some(modal, |el, dialog| el.child(dialog))
             .when_some(filter_popover, |el, pop| el.child(pop))
             .when_some(sort_popover, |el, pop| el.child(pop))
+            .when_some(context_menu, |el, menu| el.child(menu))
+            .when_some(command_palette_overlay, |el, pal| el.child(pal))
+            .when_some(shortcuts_overlay, |el, dlg| el.child(dlg))
     }
 }
 
@@ -2157,8 +3329,22 @@ mod tests {
     use tempfile::TempDir;
     use wfm::FontService;
 
-    use super::{Nav, load_snapshot, load_snapshot_filtered};
+    use super::{Nav, compute_next_cursor_index, load_snapshot, load_snapshot_filtered};
     use crate::views::filter_popover::FilterState;
+
+    #[test]
+    fn keyboard_cursor_navigation_handles_grid_list_specimen_and_bounds() {
+        assert_eq!(compute_next_cursor_index(None, 0, 3, "down"), None);
+        assert_eq!(compute_next_cursor_index(None, 7, 3, "down"), Some(0));
+        assert_eq!(compute_next_cursor_index(Some(0), 7, 3, "right"), Some(1));
+        assert_eq!(compute_next_cursor_index(Some(1), 7, 3, "down"), Some(4));
+        assert_eq!(compute_next_cursor_index(Some(4), 7, 3, "down"), Some(6));
+        assert_eq!(compute_next_cursor_index(Some(4), 7, 3, "up"), Some(1));
+        assert_eq!(compute_next_cursor_index(Some(1), 7, 3, "up"), Some(0));
+        assert_eq!(compute_next_cursor_index(Some(5), 7, 1, "left"), Some(4));
+        assert_eq!(compute_next_cursor_index(Some(0), 7, 2, "end"), Some(6));
+        assert_eq!(compute_next_cursor_index(Some(6), 7, 2, "home"), Some(0));
+    }
 
     #[test]
     fn load_snapshot_reads_real_scanned_families_and_sidebar_counts() {

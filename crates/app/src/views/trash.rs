@@ -13,6 +13,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use wfm::{DEFAULT_WATCH_DEBOUNCE, FontService, ImportFontsResult, LibraryWatchManager};
 
+use crate::i18n::{
+    StrKey, fmt_trash_confirm_delete_body, fmt_trash_confirm_empty_body,
+    fmt_trash_confirm_move_body, fmt_trash_summary, tr,
+};
 use crate::overlays::ConfirmDialog;
 use crate::shell::AppShell;
 use crate::theme::{self, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, TypeScale, UiTheme};
@@ -20,6 +24,7 @@ use crate::theme::{self, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, TypeS
 /// Confirmation state for destructive **Trash** actions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrashConfirmAction {
+    MoveFamiliesToTrash { families: Vec<String> },
     PermanentDelete { id: String, family_name: String },
     EmptyAll { count: usize },
 }
@@ -450,18 +455,23 @@ pub fn restore_trash_item(shell: &mut AppShell, id: String, cx: &mut Context<App
     cx.notify();
 }
 
-/// Execute the pending permanent delete or empty-trash action confirmed in [`ConfirmDialog`].
+/// Execute the pending permanent delete, move-to-trash, or empty-trash action confirmed in [`ConfirmDialog`].
 fn execute_confirmed_trash_action(
     shell: &mut AppShell,
     action: TrashConfirmAction,
     cx: &mut Context<AppShell>,
 ) {
+    if let TrashConfirmAction::MoveFamiliesToTrash { families } = action {
+        move_families_to_trash(shell, families, cx);
+        return;
+    }
     let Some(svc) = shell.service_arc() else {
         return;
     };
     let result = match action {
         TrashConfirmAction::PermanentDelete { id, .. } => svc.delete_from_trash_permanently(&[id]),
         TrashConfirmAction::EmptyAll { .. } => svc.empty_trash(),
+        TrashConfirmAction::MoveFamiliesToTrash { .. } => unreachable!(),
     };
     match result {
         Ok(res) => {
@@ -490,18 +500,21 @@ pub fn render_library_switcher(shell: &AppShell, cx: &mut Context<AppShell>) -> 
     let solid = t.opaque();
     let hover = t.hover.color();
     let solid_hover = solid.hover.color();
+    let lang = shell.language();
 
     let active_name = shell
         .trash_state
         .active_library()
         .map(|l| l.name.clone())
-        .unwrap_or_else(|| "Default Library".to_owned());
+        .unwrap_or_else(|| tr(lang, StrKey::SidebarDefaultLibrary).to_owned());
     let open = shell.trash_state.library_picker_open;
     let indicator = if open { "▴" } else { "▾" };
 
     let mut container = v_flex().gap(px(SPACE_XS)).child(
         h_flex()
             .id("library-switcher-pill")
+            .accessibility_id("library-switcher-pill")
+            .aria_label(tr(lang, StrKey::SidebarLibraryLabel))
             .h(px(34.))
             .px(px(SPACE_MD))
             .items_center()
@@ -529,7 +542,7 @@ pub fn render_library_switcher(shell: &AppShell, cx: &mut Context<AppShell>) -> 
                             .flex_shrink_0()
                             .type_meta()
                             .text_color(t.muted.color())
-                            .child("字体库"),
+                            .child(tr(lang, StrKey::SidebarLibraryLabel)),
                     )
                     .child(
                         div()
@@ -613,7 +626,7 @@ pub fn render_library_switcher(shell: &AppShell, cx: &mut Context<AppShell>) -> 
                                     cx.stop_propagation();
                                     detach_library(this, remove_id.clone(), cx);
                                 }))
-                                .child("移除"),
+                                .child(tr(lang, StrKey::SidebarDetachLibrary)),
                         )
                     }),
             );
@@ -636,7 +649,7 @@ pub fn render_library_switcher(shell: &AppShell, cx: &mut Context<AppShell>) -> 
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                         trigger_add_library_picker(this, cx);
                     }))
-                    .child("+ 添加字体库…"),
+                    .child(tr(lang, StrKey::SidebarAddLibrary)),
             );
 
         container = container.child(list);
@@ -648,15 +661,18 @@ pub fn render_library_switcher(shell: &AppShell, cx: &mut Context<AppShell>) -> 
 /// Primary **Import** button placed in the sidebar for choosing font files or `.zip` archives.
 pub fn render_import_button(shell: &AppShell, cx: &mut Context<AppShell>) -> impl IntoElement {
     let t = cx.global::<UiTheme>().tokens;
+    let lang = shell.language();
     let importing = shell.trash_state.importing;
     let label = if importing {
-        "正在导入…"
+        tr(lang, StrKey::SidebarImporting)
     } else {
-        "+ 导入字体"
+        tr(lang, StrKey::SidebarImportFonts)
     };
 
     div()
         .id("btn-import-fonts")
+        .accessibility_id("btn-import-fonts")
+        .aria_label(label)
         .h(px(34.))
         .px(px(SPACE_MD))
         .flex()
@@ -676,11 +692,12 @@ pub fn render_import_button(shell: &AppShell, cx: &mut Context<AppShell>) -> imp
         .child(label)
 }
 
-/// Complete self-contained **Trash** view listing trashed items with 1-click **恢复**,
-/// **彻底删除** (via [`ConfirmDialog`]), and **清空回收站** (via [`ConfirmDialog`]).
+/// Complete self-contained **Trash** view listing trashed items with 1-click Restore,
+/// Permanent Delete (via [`ConfirmDialog`]), and Empty Trash (via [`ConfirmDialog`]).
 pub fn render_trash_view(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
     let t = cx.global::<UiTheme>().tokens;
     let hover = t.hover.color();
+    let lang = shell.language();
     let items = &shell.trash_state.trash_items;
     let total_bytes: u64 = items.iter().map(|i| i.file_size).sum();
     let count = items.len();
@@ -697,19 +714,25 @@ pub fn render_trash_view(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyEle
             h_flex()
                 .gap(px(SPACE_MD))
                 .items_baseline()
-                .child(div().type_title().text_color(t.ink.color()).child("回收站"))
+                .child(
+                    div()
+                        .type_title()
+                        .text_color(t.ink.color())
+                        .child(tr(lang, StrKey::NavTrash)),
+                )
                 .child(
                     div()
                         .type_meta()
                         .font_features(tnum.clone())
                         .text_color(t.muted.color())
-                        .child(format!("{count} 项 · 共 {}", format_bytes(total_bytes))),
+                        .child(fmt_trash_summary(lang, count, &format_bytes(total_bytes))),
                 ),
         )
         .when(count > 0, |el| {
             el.child(
                 div()
                     .id("btn-empty-trash")
+                    .accessibility_id("btn-empty-trash")
                     .h(px(30.))
                     .px(px(SPACE_MD))
                     .flex()
@@ -730,7 +753,7 @@ pub fn render_trash_view(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyEle
                         window.focus(&this.trash_state.dialog_focus, cx);
                         cx.notify();
                     }))
-                    .child("清空回收站"),
+                    .child(tr(lang, StrKey::TrashEmptyButton)),
             )
         });
 
@@ -749,7 +772,7 @@ pub fn render_trash_view(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyEle
                         div()
                             .type_title()
                             .text_color(t.ink.color())
-                            .child("回收站是空的"),
+                            .child(tr(lang, StrKey::EmptyTrashTitle)),
                     )
                     .child(
                         div()
@@ -757,7 +780,7 @@ pub fn render_trash_view(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyEle
                             .type_body()
                             .text_color(t.muted.color())
                             .text_center()
-                            .child("移入回收站的字体文件会保存在这里，支持一键恢复或彻底删除。"),
+                            .child(tr(lang, StrKey::EmptyTrashBody)),
                     ),
             )
             .into_any_element();
@@ -873,7 +896,7 @@ pub fn render_trash_view(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyEle
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 restore_trash_item(this, restore_id.clone(), cx);
                             }))
-                            .child("恢复"),
+                            .child(tr(lang, StrKey::TrashRestore)),
                     )
                     .child(
                         div()
@@ -900,7 +923,7 @@ pub fn render_trash_view(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyEle
                                 window.focus(&this.trash_state.dialog_focus, cx);
                                 cx.notify();
                             }))
-                            .child("彻底删除"),
+                            .child(tr(lang, StrKey::TrashPurge)),
                     ),
             );
 
@@ -921,16 +944,22 @@ pub fn render_trash_confirm_dialog(
     cx: &mut Context<AppShell>,
 ) -> Option<AnyElement> {
     let pending = shell.trash_state.pending_confirm.clone()?;
+    let lang = shell.language();
     let (title, body, confirm_label) = match &pending {
+        TrashConfirmAction::MoveFamiliesToTrash { families } => (
+            tr(lang, StrKey::TrashConfirmMoveTitle).to_owned(),
+            fmt_trash_confirm_move_body(lang, families.len()),
+            tr(lang, StrKey::TrashConfirmMoveButton).to_owned(),
+        ),
         TrashConfirmAction::PermanentDelete { family_name, .. } => (
-            "彻底删除字体".to_owned(),
-            format!("将从回收站永久删除「{family_name}」对应的字体文件，此操作无法撤销。"),
-            "彻底删除".to_owned(),
+            tr(lang, StrKey::TrashConfirmDeleteTitle).to_owned(),
+            fmt_trash_confirm_delete_body(lang, family_name),
+            tr(lang, StrKey::TrashPurge).to_owned(),
         ),
         TrashConfirmAction::EmptyAll { count } => (
-            "清空回收站".to_owned(),
-            format!("将永久删除回收站中的全部 {count} 个字体文件，此操作无法撤销。"),
-            "清空回收站".to_owned(),
+            tr(lang, StrKey::TrashConfirmEmptyTitle).to_owned(),
+            fmt_trash_confirm_empty_body(lang, *count),
+            tr(lang, StrKey::TrashEmptyButton).to_owned(),
         ),
     };
 
@@ -946,7 +975,7 @@ pub fn render_trash_confirm_dialog(
             shell.trash_state.dialog_focus.clone(),
         )
         .confirm_label(confirm_label)
-        .cancel_label("取消")
+        .cancel_label(tr(lang, StrKey::CommonCancel))
         .danger(true)
         .on_confirm(move |_, cx| {
             let action = action_for_confirm.clone();

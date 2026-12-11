@@ -14,13 +14,18 @@ use font_core::activator::ActivationMode;
 use font_core::curation::TagRecord;
 use font_core::export::{FaceDetail, FamilyDetail, enumerate_codepoints};
 use font_core::license::LicenseSource;
-use font_core::model::{FaceId, LicenseVerdict, TagColorKey};
+use font_core::model::{FaceId, LanguagePref, LicenseVerdict, TagColorKey};
 use font_core::raster::{DEFAULT_CJK_PREVIEW_TEXT, DEFAULT_LATIN_PREVIEW_TEXT};
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::i18n::{
+    StrKey, fmt_detail_active_style, fmt_detail_conflicts_banner, fmt_detail_face_chars,
+    fmt_detail_faces_heading, fmt_detail_glyphs_heading, fmt_detail_opentype_heading,
+    license_verdict_label, tr,
+};
 use crate::preview_cache::{PreviewLookup, PreviewRequest, ink_channels_from_tint};
 use crate::shell::AppShell;
 use crate::theme::{
@@ -64,9 +69,10 @@ pub struct DetailPanelState {
 }
 
 impl DetailPanelState {
-    pub fn new(window: &mut Window, cx: &mut Context<AppShell>) -> Self {
-        let note_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("添加字族备注（如用途、项目）…"));
+    pub fn new(lang: LanguagePref, window: &mut Window, cx: &mut Context<AppShell>) -> Self {
+        let note_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(lang, StrKey::DetailNotePlaceholder))
+        });
         Self {
             open_family: None,
             detail: None,
@@ -78,6 +84,17 @@ impl DetailPanelState {
             note_input,
             exporting: false,
         }
+    }
+
+    pub fn update_placeholder(
+        &self,
+        lang: LanguagePref,
+        window: &mut Window,
+        cx: &mut Context<AppShell>,
+    ) {
+        self.note_input.update(cx, |input, cx| {
+            input.set_placeholder(tr(lang, StrKey::DetailNotePlaceholder), window, cx)
+        });
     }
 
     pub fn is_open(&self) -> bool {
@@ -254,14 +271,15 @@ fn sanitize_export_stem(name: &str) -> String {
     }
 }
 
-fn license_source_label(source: LicenseSource) -> &'static str {
-    match source {
-        LicenseSource::ManualOverride => "手动覆盖",
-        LicenseSource::SiblingFile => "同目录协议文件",
-        LicenseSource::EmbeddedMetadata => "字体内置元数据",
-        LicenseSource::Conflict => "多协议冲突（需人工确认）",
-        LicenseSource::None => "未检测到协议",
-    }
+fn license_source_label(lang: LanguagePref, source: LicenseSource) -> &'static str {
+    let key = match source {
+        LicenseSource::ManualOverride => StrKey::LicenseSourceManual,
+        LicenseSource::SiblingFile => StrKey::LicenseSourceSibling,
+        LicenseSource::EmbeddedMetadata => StrKey::LicenseSourceEmbedded,
+        LicenseSource::Conflict => StrKey::LicenseSourceConflict,
+        LicenseSource::None => StrKey::LicenseSourceNone,
+    };
+    tr(lang, key)
 }
 
 fn format_file_size(bytes: u64) -> String {
@@ -292,6 +310,7 @@ pub fn render_detail_panel(
     let in_compare = shell.is_in_compare(&detail.family);
     let preview_text = resolve_detail_preview_text(shell, &detail);
     let active_face_id = shell.detail_state.active_face_id(&detail);
+    let lang = shell.language();
 
     let t = cx.global::<UiTheme>().tokens;
     let dpi = window.scale_factor();
@@ -315,7 +334,7 @@ pub fn render_detail_panel(
     }
 
     let handle = render_resize_handle(resizing, cx);
-    let header = render_header(&detail, in_compare, exporting, cx);
+    let header = render_header(&detail, in_compare, exporting, lang, cx);
 
     let mut body = v_flex()
         .id("detail-panel-scroll")
@@ -327,7 +346,7 @@ pub fn render_detail_panel(
         .gap(px(SPACE_LG));
 
     if !detail.duplicate_conflicts.is_empty() {
-        body = body.child(render_duplicate_conflict_banner(&detail, cx));
+        body = body.child(render_duplicate_conflict_banner(&detail, lang, cx));
     }
 
     body = body
@@ -335,23 +354,41 @@ pub fn render_detail_panel(
             &detail,
             selected_face_idx,
             waterfall_rows,
+            lang,
             cx,
         ))
         .child(div().h(px(1.)).bg(t.divider.color()))
-        .child(render_metadata_section(&detail, selected_face_idx, cx))
+        .child(render_metadata_section(
+            &detail,
+            selected_face_idx,
+            lang,
+            cx,
+        ))
         .child(div().h(px(1.)).bg(t.divider.color()))
-        .child(render_license_section(&detail, selected_face_idx, cx))
+        .child(render_license_section(&detail, selected_face_idx, lang, cx))
         .child(div().h(px(1.)).bg(t.divider.color()))
         .child(render_faces_section(
             &detail,
             selected_face_idx,
             faces_expanded,
+            lang,
             cx,
         ))
         .child(div().h(px(1.)).bg(t.divider.color()))
-        .child(render_glyph_grid_section(&detail, glyphs_expanded, cx))
+        .child(render_glyph_grid_section(
+            &detail,
+            glyphs_expanded,
+            lang,
+            cx,
+        ))
         .child(div().h(px(1.)).bg(t.divider.color()))
-        .child(render_curation_section(&detail, &all_tags, &note_input, cx));
+        .child(render_curation_section(
+            &detail,
+            &all_tags,
+            &note_input,
+            lang,
+            cx,
+        ));
 
     let drawer = h_flex()
         .id("detail-panel-drawer")
@@ -422,12 +459,14 @@ fn render_header(
     detail: &FamilyDetail,
     in_compare: bool,
     exporting: bool,
+    lang: LanguagePref,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement + use<> {
     let t = cx.global::<UiTheme>().tokens;
     let hover = t.hover.color();
     let star_fg = t.tag_tint(TagColorKey::Amber).fg.color();
 
+    let ctx_family = detail.family.clone();
     let fav_family = detail.family.clone();
     let fav_on = detail.curation.favorite;
     let cmp_family = detail.family.clone();
@@ -507,9 +546,9 @@ fn render_header(
                     this.toggle_family_favorite(fav_family.clone(), cx);
                 }))
                 .child(if fav_on {
-                    "★ 已收藏"
+                    tr(lang, StrKey::DetailFavActive)
                 } else {
-                    "☆ 收藏"
+                    tr(lang, StrKey::DetailFavAdd)
                 }),
         )
         .child(render_rating_stars(
@@ -530,7 +569,7 @@ fn render_header(
                 .type_meta()
                 .text_color(t.muted.color())
                 .cursor_not_allowed()
-                .child("OS 锁定"),
+                .child(tr(lang, StrKey::BadgeOsLocked)),
         );
     } else {
         let active = detail.is_active();
@@ -568,7 +607,11 @@ fn render_header(
                         cx,
                     );
                 }))
-                .child(if active { "已激活" } else { "激活" }),
+                .child(if active {
+                    tr(lang, StrKey::BadgeActive)
+                } else {
+                    tr(lang, StrKey::BadgeActivate)
+                }),
         );
         if !active {
             let sess_family = detail.family.clone();
@@ -593,7 +636,7 @@ fn render_header(
                             cx,
                         );
                     }))
-                    .child("会话"),
+                    .child(tr(lang, StrKey::BadgeSession)),
             );
         }
     }
@@ -628,9 +671,9 @@ fn render_header(
                     this.toggle_compare_family(cmp_family.clone(), cx);
                 }))
                 .child(if in_compare {
-                    "已加入对比"
+                    tr(lang, StrKey::DetailCompareAdded)
                 } else {
-                    "+ 对比"
+                    tr(lang, StrKey::DetailCompareAdd)
                 }),
         )
         .child(
@@ -656,9 +699,9 @@ fn render_header(
                         }))
                 })
                 .child(if exporting {
-                    "导出中…"
+                    tr(lang, StrKey::DetailExporting)
                 } else {
-                    "导出 ZIP"
+                    tr(lang, StrKey::DetailExportZip)
                 }),
         )
         .child(
@@ -683,18 +726,30 @@ fn render_header(
                             trigger_export_family_dialog(this, dir_family.clone(), false, cx);
                         }))
                 })
-                .child("导出目录"),
+                .child(tr(lang, StrKey::DetailExportDir)),
         );
 
     v_flex()
+        .id("detail-panel-header")
         .px(px(SPACE_LG))
         .py(px(SPACE_MD))
         .gap(px(SPACE_SM))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.open_family_context_menu(ctx_family.clone(), ev.position, window, cx);
+            }),
+        )
         .child(title_row)
         .child(actions)
 }
 
-fn render_duplicate_conflict_banner(detail: &FamilyDetail, cx: &App) -> impl IntoElement {
+fn render_duplicate_conflict_banner(
+    detail: &FamilyDetail,
+    lang: LanguagePref,
+    cx: &App,
+) -> impl IntoElement {
     let t = cx.global::<UiTheme>().tokens;
     let danger = t.danger_badge();
 
@@ -711,9 +766,9 @@ fn render_duplicate_conflict_banner(detail: &FamilyDetail, cx: &App) -> impl Int
                 .type_body()
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(danger.fg.color())
-                .child(format!(
-                    "检测到 {} 处同名冲突",
-                    detail.duplicate_conflicts.len()
+                .child(fmt_detail_conflicts_banner(
+                    lang,
+                    detail.duplicate_conflicts.len(),
                 )),
         );
 
@@ -745,6 +800,7 @@ fn render_waterfall_section(
     detail: &FamilyDetail,
     selected_face_idx: usize,
     rows: Vec<(f32, f32, PreviewLookup)>,
+    lang: LanguagePref,
     cx: &App,
 ) -> impl IntoElement {
     let t = cx.global::<UiTheme>().tokens;
@@ -763,13 +819,13 @@ fn render_waterfall_section(
                 div()
                     .type_meta()
                     .text_color(t.muted.color())
-                    .child("样张瀑布"),
+                    .child(tr(lang, StrKey::DetailWaterfall)),
             )
             .child(
                 div()
                     .type_meta()
                     .text_color(t.muted.color())
-                    .child(format!("当前字重：{active_style}")),
+                    .child(fmt_detail_active_style(lang, active_style)),
             ),
     );
 
@@ -790,6 +846,7 @@ fn render_waterfall_section(
                 .child(div().flex_1().min_w_0().child(render_preview_slot(
                     lookup,
                     slot_height,
+                    lang,
                     cx,
                 ))),
         );
@@ -801,6 +858,7 @@ fn render_waterfall_section(
 fn render_metadata_section(
     detail: &FamilyDetail,
     selected_face_idx: usize,
+    lang: LanguagePref,
     cx: &App,
 ) -> impl IntoElement {
     let t = cx.global::<UiTheme>().tokens;
@@ -828,56 +886,75 @@ fn render_metadata_section(
             div()
                 .type_meta()
                 .text_color(t.muted.color())
-                .child("元数据概览"),
+                .child(tr(lang, StrKey::DetailMetadata)),
         )
         .child(
             h_flex()
                 .gap(px(SPACE_MD))
                 .flex_wrap()
                 .child(metric_pill(
-                    "总字符数",
+                    tr(lang, StrKey::DetailTotalChars),
                     &detail.total_chars.to_string(),
                     t,
                     tnum.clone(),
                 ))
                 .child(metric_pill(
-                    "汉字数 (CJK)",
+                    tr(lang, StrKey::DetailCjkChars),
                     &detail.cjk_chars.to_string(),
                     t,
                     tnum.clone(),
                 ))
                 .child(metric_pill(
-                    "字重",
+                    tr(lang, StrKey::DetailFacesMetric),
                     &format!("{}/{}", detail.active_face_count, detail.face_count),
                     t,
                     tnum.clone(),
                 )),
         )
-        .child(kv_row("格式", &formats_text, false, t))
         .child(kv_row(
-            "可变字体",
-            if detail.has_variable { "是" } else { "否" },
+            tr(lang, StrKey::DetailFormat),
+            &formats_text,
             false,
             t,
         ))
-        .child(kv_row("覆盖文字", &scripts_text, false, t));
+        .child(kv_row(
+            tr(lang, StrKey::DetailVariable),
+            if detail.has_variable {
+                tr(lang, StrKey::CommonYes)
+            } else {
+                tr(lang, StrKey::CommonNo)
+            },
+            false,
+            t,
+        ))
+        .child(kv_row(
+            tr(lang, StrKey::DetailScripts),
+            &scripts_text,
+            false,
+            t,
+        ));
 
     if let Some(face) = active_face {
         if let Some(ref ver) = face.version {
-            meta = meta.child(kv_row("版本", ver, true, t));
+            meta = meta.child(kv_row(tr(lang, StrKey::DetailVersion), ver, true, t));
         }
         if let Some(ref designer) = face.designer {
-            meta = meta.child(kv_row("设计师", designer, false, t));
+            meta = meta.child(kv_row(tr(lang, StrKey::DetailDesigner), designer, false, t));
         }
         if let Some(ref mfg) = face.manufacturer {
-            meta = meta.child(kv_row("厂商", mfg, false, t));
+            meta = meta.child(kv_row(tr(lang, StrKey::DetailManufacturer), mfg, false, t));
         }
     }
 
     // OpenType features
     let mut feat_row = h_flex().gap(px(4.)).flex_wrap().items_center();
     if detail.opentype_features.is_empty() {
-        feat_row = feat_row.child(div().type_meta().text_color(t.muted.color()).child("无"));
+        feat_row = feat_row.child(
+            div()
+                .type_meta()
+                .text_color(t.muted.color())
+                .child(tr(lang, StrKey::CommonNone)),
+        );
     } else {
         for tag in &detail.opentype_features {
             feat_row = feat_row.child(
@@ -902,9 +979,9 @@ fn render_metadata_section(
                     .type_meta()
                     .font_features(tnum)
                     .text_color(t.muted.color())
-                    .child(format!(
-                        "OpenType 特性 ({})",
-                        detail.opentype_features_total
+                    .child(fmt_detail_opentype_heading(
+                        lang,
+                        detail.opentype_features_total,
                     )),
             )
             .child(feat_row),
@@ -915,7 +992,7 @@ fn render_metadata_section(
         div()
             .type_meta()
             .text_color(t.muted.color())
-            .child("文件路径"),
+            .child(tr(lang, StrKey::DetailFilePaths)),
     );
     let mut seen_paths = Vec::new();
     for face in &detail.faces {
@@ -998,6 +1075,7 @@ fn kv_row(label: &str, value: &str, mono: bool, t: theme::Tokens) -> Div {
 fn render_license_section(
     detail: &FamilyDetail,
     selected_face_idx: usize,
+    lang: LanguagePref,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
     let t = cx.global::<UiTheme>().tokens;
@@ -1010,11 +1088,23 @@ fn render_license_section(
 
     let mut overrides = h_flex().gap(px(4.)).flex_wrap().items_center();
     let options: [(Option<LicenseVerdict>, &str); 5] = [
-        (None, "自动"),
-        (Some(LicenseVerdict::FreeCommercial), "商用免费"),
-        (Some(LicenseVerdict::FreePersonal), "个人免费"),
-        (Some(LicenseVerdict::Paid), "付费"),
-        (Some(LicenseVerdict::Unknown), "未知"),
+        (None, tr(lang, StrKey::LicenseAuto)),
+        (
+            Some(LicenseVerdict::FreeCommercial),
+            license_verdict_label(lang, LicenseVerdict::FreeCommercial),
+        ),
+        (
+            Some(LicenseVerdict::FreePersonal),
+            license_verdict_label(lang, LicenseVerdict::FreePersonal),
+        ),
+        (
+            Some(LicenseVerdict::Paid),
+            license_verdict_label(lang, LicenseVerdict::Paid),
+        ),
+        (
+            Some(LicenseVerdict::Unknown),
+            license_verdict_label(lang, LicenseVerdict::Unknown),
+        ),
     ];
     for (ix, (verdict_opt, label)) in options.into_iter().enumerate() {
         let selected = match verdict_opt {
@@ -1065,13 +1155,13 @@ fn render_license_section(
                     div()
                         .type_meta()
                         .text_color(t.muted.color())
-                        .child("商用授权"),
+                        .child(tr(lang, StrKey::DetailCommercialLicense)),
                 )
-                .child(render_license_chip(detail.license_verdict, t)),
+                .child(render_license_chip(detail.license_verdict, lang, t)),
         )
         .child(kv_row(
-            "判定来源",
-            license_source_label(detail.license_source),
+            tr(lang, StrKey::DetailLicenseSource),
+            license_source_label(lang, detail.license_source),
             false,
             t,
         ))
@@ -1084,10 +1174,10 @@ fn render_license_section(
 
     if let Some(face) = active_face {
         if let Some(ref cp) = face.copyright {
-            section = section.child(kv_row("版权声明", cp, false, t));
+            section = section.child(kv_row(tr(lang, StrKey::DetailCopyright), cp, false, t));
         }
         if let Some(ref url) = face.license_url {
-            section = section.child(kv_row("协议链接", url, true, t));
+            section = section.child(kv_row(tr(lang, StrKey::DetailLicenseUrl), url, true, t));
         }
     }
 
@@ -1096,7 +1186,7 @@ fn render_license_section(
             div()
                 .type_meta()
                 .text_color(t.muted.color())
-                .child("手动覆盖"),
+                .child(tr(lang, StrKey::DetailManualOverride)),
         )
         .child(overrides)
 }
@@ -1105,6 +1195,7 @@ fn render_faces_section(
     detail: &FamilyDetail,
     selected_face_idx: usize,
     expanded: bool,
+    lang: LanguagePref,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
     let t = cx.global::<UiTheme>().tokens;
@@ -1130,7 +1221,7 @@ fn render_faces_section(
                     .type_meta()
                     .font_features(tnum.clone())
                     .text_color(t.muted.color())
-                    .child(format!("字重列表 ({})", detail.faces.len())),
+                    .child(fmt_detail_faces_heading(lang, detail.faces.len())),
             )
             .child(div().type_meta().text_color(t.muted.color()).child(chevron)),
     );
@@ -1145,6 +1236,7 @@ fn render_faces_section(
             ix,
             ix == selected_face_idx,
             tnum.clone(),
+            lang,
             cx,
         ));
     }
@@ -1157,16 +1249,17 @@ fn render_face_row(
     idx: usize,
     selected: bool,
     tnum: FontFeatures,
+    lang: LanguagePref,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
     let t = cx.global::<UiTheme>().tokens;
     let hover = t.hover.color();
     let status_text = if face.session_only {
-        "会话激活"
+        tr(lang, StrKey::BadgeSessionActive)
     } else if face.active {
-        "已激活"
+        tr(lang, StrKey::BadgeActive)
     } else {
-        "未激活"
+        tr(lang, StrKey::BadgeInactive)
     };
     let size_label = face
         .file_size
@@ -1229,9 +1322,11 @@ fn render_face_row(
                 .type_meta()
                 .font_features(tnum)
                 .text_color(t.muted.color())
-                .child(format!(
-                    "{} 字 ({} 汉字) · {size_label}",
-                    face.char_count, face.cjk_count
+                .child(fmt_detail_face_chars(
+                    lang,
+                    face.char_count,
+                    face.cjk_count,
+                    &size_label,
                 )),
         )
         .when_some(face.file_path.as_ref(), |el, path| {
@@ -1251,6 +1346,7 @@ fn render_face_row(
 fn render_glyph_grid_section(
     detail: &FamilyDetail,
     expanded: bool,
+    lang: LanguagePref,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
     let t = cx.global::<UiTheme>().tokens;
@@ -1278,7 +1374,7 @@ fn render_glyph_grid_section(
                     .type_meta()
                     .font_features(tnum)
                     .text_color(t.muted.color())
-                    .child(format!("字符表 ({total_chars})")),
+                    .child(fmt_detail_glyphs_heading(lang, total_chars)),
             )
             .child(div().type_meta().text_color(t.muted.color()).child(chevron)),
     );
@@ -1292,7 +1388,7 @@ fn render_glyph_grid_section(
             div()
                 .type_meta()
                 .text_color(t.muted.color())
-                .child("未索引到可用字符编码"),
+                .child(tr(lang, StrKey::DetailGlyphEmpty)),
         );
     }
 
@@ -1410,6 +1506,7 @@ fn render_curation_section(
     detail: &FamilyDetail,
     all_tags: &[TagRecord],
     note_input: &Entity<InputState>,
+    lang: LanguagePref,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
     let t = cx.global::<UiTheme>().tokens;
@@ -1420,7 +1517,7 @@ fn render_curation_section(
             div()
                 .type_meta()
                 .text_color(t.muted.color())
-                .child("在左侧新建标签后可在此快速标记"),
+                .child(tr(lang, StrKey::DetailTagsHint)),
         );
     } else {
         for (ix, tag) in all_tags.iter().enumerate() {
@@ -1471,12 +1568,17 @@ fn render_curation_section(
 
     let mut section = v_flex()
         .gap(px(SPACE_SM))
-        .child(div().type_meta().text_color(t.muted.color()).child("标签"))
+        .child(
+            div()
+                .type_meta()
+                .text_color(t.muted.color())
+                .child(tr(lang, StrKey::SidebarTags)),
+        )
         .child(tag_row);
 
     if !detail.curation.collections.is_empty() {
         section = section.child(kv_row(
-            "所属分组",
+            tr(lang, StrKey::DetailCollections),
             &detail.curation.collections.join(" · "),
             false,
             t,
@@ -1484,8 +1586,13 @@ fn render_curation_section(
     }
 
     section
-        .child(div().type_meta().text_color(t.muted.color()).child("备注"))
-        .child(render_note_editor_row(&detail.family, note_input, cx))
+        .child(
+            div()
+                .type_meta()
+                .text_color(t.muted.color())
+                .child(tr(lang, StrKey::DetailNote)),
+        )
+        .child(render_note_editor_row(&detail.family, note_input, lang, cx))
 }
 
 #[cfg(test)]

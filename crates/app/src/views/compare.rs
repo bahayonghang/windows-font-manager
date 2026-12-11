@@ -10,12 +10,17 @@ use std::collections::HashMap;
 use font_core::activator::ActivationMode;
 use font_core::curation::normalize_family_key;
 use font_core::export::FamilyDetail;
+use font_core::model::LanguagePref;
 use font_core::raster::{DEFAULT_CJK_PREVIEW_TEXT, DEFAULT_LATIN_PREVIEW_TEXT};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use wfm::FontService;
 
+use crate::i18n::{
+    StrKey, fmt_compare_faces_active, fmt_compare_header, fmt_compare_subtitle,
+    fmt_conflicts_count, tr,
+};
 use crate::preview_cache::{PreviewLookup, PreviewRequest, ink_channels_from_tint};
 use crate::shell::AppShell;
 use crate::theme::{
@@ -142,6 +147,7 @@ pub fn render_compare_view(
     let tnum = theme::tnum_features();
     let hover = t.hover.color();
     let ink_channels = ink_channels_from_tint(t.ink);
+    let lang = shell.language();
 
     let col_count = details.len().max(2);
     let max_width_px = match col_count {
@@ -198,17 +204,14 @@ pub fn render_compare_view(
                         .type_title()
                         .font_features(tnum.clone())
                         .text_color(t.ink.color())
-                        .child(format!("字族对比 ({pinned_count}/{MAX_COMPARE_FAMILIES})")),
+                        .child(fmt_compare_header(lang, pinned_count, MAX_COMPARE_FAMILIES)),
                 )
                 .child(
                     div()
                         .type_meta()
                         .font_features(tnum.clone())
                         .text_color(t.muted.color())
-                        .child(format!(
-                            "同步字号 {} px · 共享预览文本（支持 Ctrl+滚轮缩放）",
-                            preview_size.round() as u32
-                        )),
+                        .child(fmt_compare_subtitle(lang, preview_size.round() as u32)),
                 ),
         )
         .child(
@@ -234,12 +237,13 @@ pub fn render_compare_view(
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.clear_compare_families(cx);
                             }))
-                            .child("清空"),
+                            .child(tr(lang, StrKey::CommonClear)),
                     )
                 })
                 .child(
                     div()
                         .id("compare-back-to-list")
+                        .accessibility_id("compare-back-to-list")
                         .h(px(28.))
                         .px(px(SPACE_MD))
                         .flex()
@@ -252,7 +256,7 @@ pub fn render_compare_view(
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             this.exit_compare_view(cx);
                         }))
-                        .child("← 返回列表"),
+                        .child(tr(lang, StrKey::CompareBackToList)),
                 ),
         );
 
@@ -274,7 +278,7 @@ pub fn render_compare_view(
                 div()
                     .type_meta()
                     .text_color(t.muted.color())
-                    .child("快速添加："),
+                    .child(tr(lang, StrKey::CompareQuickAdd)),
             );
         for (ix, name) in quick_add_candidates.into_iter().enumerate() {
             let add_name = name.clone();
@@ -313,7 +317,7 @@ pub fn render_compare_view(
                         div()
                             .type_title()
                             .text_color(t.ink.color())
-                            .child("尚未选择要对比的字族"),
+                            .child(tr(lang, StrKey::CompareEmptyTitle)),
                     )
                     .child(
                         div()
@@ -321,7 +325,7 @@ pub fn render_compare_view(
                             .text_center()
                             .type_body()
                             .text_color(t.muted.color())
-                            .child("可点击上方“快速添加”，或返回列表点击字体卡片上的“对比”按钮（支持 2–4 款字族并排对比）。"),
+                            .child(tr(lang, StrKey::CompareEmptyBody)),
                     ),
             )
             .into_any_element();
@@ -341,6 +345,7 @@ pub fn render_compare_view(
             slot_height,
             lookup,
             tnum.clone(),
+            lang,
             cx,
         ));
     }
@@ -362,7 +367,7 @@ pub fn render_compare_view(
                     div()
                         .type_body()
                         .text_color(t.muted.color())
-                        .child("再添加 1–3 个字族即可并排对比"),
+                        .child(tr(lang, StrKey::CompareNeedMoreHint)),
                 ),
         );
     }
@@ -388,6 +393,7 @@ fn render_compare_column(
     slot_height: f32,
     lookup: PreviewLookup,
     tnum: FontFeatures,
+    lang: LanguagePref,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
     let t = cx.global::<UiTheme>().tokens;
@@ -419,11 +425,7 @@ fn render_compare_column(
             .join(", ");
         format!("{} ({preview})", detail.opentype_features_total)
     };
-    let conflict_text = if detail.duplicate_conflicts.is_empty() {
-        "无".to_owned()
-    } else {
-        format!("{} 处冲突", detail.duplicate_conflicts.len())
-    };
+    let conflict_text = fmt_conflicts_count(lang, detail.duplicate_conflicts.len());
 
     let header = v_flex()
         .gap(px(SPACE_XS))
@@ -472,7 +474,7 @@ fn render_compare_column(
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             this.remove_compare_family(remove_family.clone(), cx);
                         }))
-                        .child("移除"),
+                        .child(tr(lang, StrKey::CommonRemove)),
                 ),
         )
         .child(
@@ -480,7 +482,7 @@ fn render_compare_column(
                 .flex_wrap()
                 .gap(px(4.))
                 .items_center()
-                .child(render_license_chip(detail.license_verdict, t))
+                .child(render_license_chip(detail.license_verdict, lang, t))
                 .child(if detail.is_system() {
                     div()
                         .px(px(SPACE_SM))
@@ -491,7 +493,7 @@ fn render_compare_column(
                         .border_color(t.border.color())
                         .type_meta()
                         .text_color(t.muted.color())
-                        .child("OS 锁定")
+                        .child(tr(lang, StrKey::BadgeOsLocked))
                         .into_any_element()
                 } else {
                     let active = detail.is_active();
@@ -527,7 +529,11 @@ fn render_compare_column(
                                 cx,
                             );
                         }))
-                        .child(if active { "已激活" } else { "激活" })
+                        .child(if active {
+                            tr(lang, StrKey::BadgeActive)
+                        } else {
+                            tr(lang, StrKey::BadgeActivate)
+                        })
                         .into_any_element()
                 })
                 .child(
@@ -546,52 +552,53 @@ fn render_compare_column(
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             this.open_detail_panel(info_family.clone(), window, cx);
                         }))
-                        .child("详情"),
+                        .child(tr(lang, StrKey::BadgeInfo)),
                 ),
         );
 
     let meta = v_flex()
         .gap(px(SPACE_XS))
         .child(compare_meta_row(
-            "字重数",
-            &format!(
-                "{}（已激活 {}）",
-                detail.face_count, detail.active_face_count
-            ),
+            tr(lang, StrKey::CompareMetaFaces),
+            &fmt_compare_faces_active(lang, detail.face_count, detail.active_face_count),
             t,
             tnum.clone(),
             false,
         ))
         .child(compare_meta_row(
-            "总字符",
+            tr(lang, StrKey::CompareMetaTotalChars),
             &detail.total_chars.to_string(),
             t,
             tnum.clone(),
             false,
         ))
         .child(compare_meta_row(
-            "汉字数",
+            tr(lang, StrKey::CompareMetaCjkChars),
             &detail.cjk_chars.to_string(),
             t,
             tnum.clone(),
             false,
         ))
         .child(compare_meta_row(
-            "格式",
+            tr(lang, StrKey::DetailFormat),
             &formats_text,
             t,
             tnum.clone(),
             false,
         ))
         .child(compare_meta_row(
-            "可变字体",
-            if detail.has_variable { "是" } else { "否" },
+            tr(lang, StrKey::DetailVariable),
+            if detail.has_variable {
+                tr(lang, StrKey::CommonYes)
+            } else {
+                tr(lang, StrKey::CommonNo)
+            },
             t,
             tnum.clone(),
             false,
         ))
         .child(compare_meta_row(
-            "覆盖文字",
+            tr(lang, StrKey::DetailScripts),
             &scripts_text,
             t,
             tnum.clone(),
@@ -605,7 +612,7 @@ fn render_compare_column(
             false,
         ))
         .child(compare_meta_row(
-            "同名冲突",
+            tr(lang, StrKey::CompareMetaConflicts),
             &conflict_text,
             t,
             tnum,
@@ -624,7 +631,7 @@ fn render_compare_column(
         .border_color(t.border.color())
         .child(header)
         .child(div().h(px(1.)).bg(t.divider.color()))
-        .child(render_preview_slot(lookup, slot_height, cx))
+        .child(render_preview_slot(lookup, slot_height, lang, cx))
         .child(div().h(px(1.)).bg(t.divider.color()))
         .child(meta)
 }

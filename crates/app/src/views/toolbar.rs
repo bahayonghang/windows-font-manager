@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use font_core::model::LanguagePref;
 use font_core::query::SortOrder;
 use gpui_kit::component::h_flex;
 use gpui_kit::component::input::{Input, InputState};
@@ -10,10 +11,10 @@ use gpui_kit::component::slider::{Slider, SliderState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::i18n::{StrKey, fmt_compare_button, fmt_filter_button, fmt_sort_button, tr};
 use crate::shell::AppShell;
 use crate::theme::{self, SPACE_MD, SPACE_SM, SPACE_XL, TypeScale, UiTheme};
 use crate::views::ViewMode;
-use crate::views::filter_popover::sort_label;
 
 pub const MIN_PREVIEW_SIZE: f32 = 8.0;
 pub const MAX_PREVIEW_SIZE: f32 = 96.0;
@@ -35,6 +36,7 @@ pub fn render_toolbar(
     compare_active: bool,
     filter_focus: &FocusHandle,
     sort_focus: &FocusHandle,
+    lang: LanguagePref,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement + use<> {
     let t = cx.global::<UiTheme>().tokens;
@@ -46,16 +48,18 @@ pub fn render_toolbar(
         .gap(px(SPACE_SM))
         .items_center()
         .child(
-            div()
-                .w(px(190.))
-                .flex_shrink_0()
-                .child(Input::new(search).cleanable(true)),
+            div().w(px(190.)).flex_shrink_0().child(
+                Input::new(search)
+                    .accessibility_id("toolbar-search-input")
+                    .cleanable(true),
+            ),
         )
         .child(
-            div()
-                .flex_1()
-                .min_w(px(140.))
-                .child(Input::new(preview_input).cleanable(true)),
+            div().flex_1().min_w(px(140.)).child(
+                Input::new(preview_input)
+                    .accessibility_id("toolbar-preview-input")
+                    .cleanable(true),
+            ),
         )
         .child(
             h_flex()
@@ -63,9 +67,10 @@ pub fn render_toolbar(
                 .items_center()
                 .flex_shrink_0()
                 .child(
-                    div()
-                        .w(px(104.))
-                        .child(Slider::new(size_slider).accessibility_label("预览字号")),
+                    div().w(px(104.)).child(
+                        Slider::new(size_slider)
+                            .accessibility_label(tr(lang, StrKey::ToolbarPreviewSizeA11y)),
+                    ),
                 )
                 .child(
                     div()
@@ -81,31 +86,38 @@ pub fn render_toolbar(
             active_filter_count,
             filter_open,
             filter_focus,
+            lang,
             cx,
         ))
-        .child(render_sort_button(sort_order, sort_open, sort_focus, cx))
-        .child(render_compare_button(compare_count, compare_active, cx))
-        .child(render_rescan_button(scanning, cx))
-        .child(render_view_switch(view_mode, cx))
+        .child(render_sort_button(
+            sort_order, sort_open, sort_focus, lang, cx,
+        ))
+        .child(render_compare_button(
+            compare_count,
+            compare_active,
+            lang,
+            cx,
+        ))
+        .child(render_rescan_button(scanning, lang, cx))
+        .child(render_view_switch(view_mode, lang, cx))
 }
 
 fn render_compare_button(
     compare_count: usize,
     compare_active: bool,
+    lang: LanguagePref,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
     let t = cx.global::<UiTheme>().tokens;
     let hover = t.hover.color();
     let tnum = theme::tnum_features();
     let highlighted = compare_active || compare_count > 0;
-    let label = if compare_count > 0 {
-        format!("对比 ({compare_count})")
-    } else {
-        "对比".to_owned()
-    };
+    let label = fmt_compare_button(lang, compare_count);
 
     div()
         .id("btn-compare")
+        .accessibility_id("btn-compare")
+        .aria_label(label.clone())
         .h(px(30.))
         .px(px(SPACE_MD))
         .flex()
@@ -143,19 +155,18 @@ fn render_filter_button(
     active_count: usize,
     open: bool,
     focus_handle: &FocusHandle,
+    lang: LanguagePref,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
     let t = cx.global::<UiTheme>().tokens;
     let hover = t.hover.color();
     let highlighted = open || active_count > 0;
-    let label = if active_count > 0 {
-        format!("筛选 ({active_count})")
-    } else {
-        "筛选".to_string()
-    };
+    let label = fmt_filter_button(lang, active_count);
 
     div()
         .id("btn-filter")
+        .accessibility_id("btn-filter")
+        .aria_label(label.clone())
         .track_focus(focus_handle)
         .h(px(30.))
         .px(px(SPACE_MD))
@@ -193,14 +204,17 @@ fn render_sort_button(
     sort_order: SortOrder,
     open: bool,
     focus_handle: &FocusHandle,
+    lang: LanguagePref,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
     let t = cx.global::<UiTheme>().tokens;
     let hover = t.hover.color();
-    let label = format!("排序：{} ▾", sort_label(sort_order));
+    let label = fmt_sort_button(lang, sort_order);
 
     div()
         .id("btn-sort")
+        .accessibility_id("btn-sort")
+        .aria_label(label.clone())
         .track_focus(focus_handle)
         .h(px(30.))
         .px(px(SPACE_MD))
@@ -234,17 +248,23 @@ fn render_sort_button(
         .child(label)
 }
 
-fn render_rescan_button(scanning: bool, cx: &mut Context<AppShell>) -> impl IntoElement {
+fn render_rescan_button(
+    scanning: bool,
+    lang: LanguagePref,
+    cx: &mut Context<AppShell>,
+) -> impl IntoElement {
     let t = cx.global::<UiTheme>().tokens;
     let hover = t.hover.color();
     let label = if scanning {
-        "扫描中…"
+        tr(lang, StrKey::ToolbarScanning)
     } else {
-        "重新扫描"
+        tr(lang, StrKey::ToolbarRescan)
     };
 
     div()
         .id("btn-rescan")
+        .accessibility_id("btn-rescan")
+        .aria_label(label)
         .h(px(30.))
         .px(px(SPACE_MD))
         .flex()
@@ -270,7 +290,11 @@ fn render_rescan_button(scanning: bool, cx: &mut Context<AppShell>) -> impl Into
         .child(label)
 }
 
-fn render_view_switch(view_mode: ViewMode, cx: &mut Context<AppShell>) -> impl IntoElement {
+fn render_view_switch(
+    view_mode: ViewMode,
+    lang: LanguagePref,
+    cx: &mut Context<AppShell>,
+) -> impl IntoElement {
     let t = cx.global::<UiTheme>().tokens;
     let mut track = h_flex()
         .p(px(2.))
@@ -284,9 +308,12 @@ fn render_view_switch(view_mode: ViewMode, cx: &mut Context<AppShell>) -> impl I
     for mode in ViewMode::ALL {
         let selected = view_mode == mode;
         let hover = t.hover.color();
+        let label = mode.label_for(lang);
         track = track.child(
             div()
                 .id(mode.id())
+                .accessibility_id(mode.id())
+                .aria_label(label)
                 .h(px(26.))
                 .px(px(SPACE_MD))
                 .flex()
@@ -308,7 +335,7 @@ fn render_view_switch(view_mode: ViewMode, cx: &mut Context<AppShell>) -> impl I
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.set_view_mode(mode, cx);
                 }))
-                .child(mode.label()),
+                .child(label),
         );
     }
     track

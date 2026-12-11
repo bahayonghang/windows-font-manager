@@ -8,8 +8,11 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use font_core::audit::AuditEntry;
-use font_core::model::{AgentPolicyConfig, AppearanceConfig, BackdropPref, ThemeModePref};
+use font_core::model::{
+    AgentPolicyConfig, AppearanceConfig, BackdropPref, LanguagePref, ThemeModePref,
+};
 
+use crate::i18n::{StrKey, tr};
 use crate::material::{MICA_MIN_BUILD, OsFacts};
 use crate::theme::{
     SETTINGS_COMPACT_RAIL_WIDTH, SETTINGS_MAX_CONTENT_WIDTH, SETTINGS_MIN_LABEL_WIDTH,
@@ -50,23 +53,34 @@ impl SettingsCategory {
     }
 
     pub const fn label(self) -> &'static str {
-        match self {
-            Self::Appearance => "外观",
-            Self::Libraries => "字体库",
-            Self::Agent => "AI Agent 与服务",
-            Self::Language => "语言",
-            Self::System => "系统",
-        }
+        self.label_for(LanguagePref::ZhCn)
     }
 
+    pub const fn label_for(self, lang: LanguagePref) -> &'static str {
+        let key = match self {
+            Self::Appearance => StrKey::SettingsCatAppearance,
+            Self::Libraries => StrKey::SettingsCatLibraries,
+            Self::Agent => StrKey::SettingsCatAgent,
+            Self::Language => StrKey::SettingsCatLanguage,
+            Self::System => StrKey::SettingsCatSystem,
+        };
+        tr(lang, key)
+    }
+
+    #[allow(dead_code)]
     pub const fn description(self) -> &'static str {
-        match self {
-            Self::Appearance => "主题模式、Windows 材质、强调色与辅助显示选项",
-            Self::Libraries => "多字体库目录、数据存储模式与 HKCU 注册表修复",
-            Self::Agent => "本地 127.0.0.1 HTTP API、Agent 分级授权、MCP 配置与审计日志",
-            Self::Language => "界面显示语言偏好（写入 config.json）",
-            Self::System => "单实例运行、托盘行为、开机自启与字体扫描范围",
-        }
+        self.description_for(LanguagePref::ZhCn)
+    }
+
+    pub const fn description_for(self, lang: LanguagePref) -> &'static str {
+        let key = match self {
+            Self::Appearance => StrKey::SettingsDescAppearance,
+            Self::Libraries => StrKey::SettingsDescLibraries,
+            Self::Agent => StrKey::SettingsDescAgent,
+            Self::Language => StrKey::SettingsDescLanguage,
+            Self::System => StrKey::SettingsDescSystem,
+        };
+        tr(lang, key)
     }
 
     /// Crisp monochrome glyph shown in the navigation rail and compact 56 px strip.
@@ -103,8 +117,18 @@ pub struct SettingIndexEntry {
     /// Direct child index inside the category's scrollable detail column (0 = header, 1+ = cards).
     pub scroll_index: usize,
     pub title: &'static str,
+    pub title_en: &'static str,
     pub description: &'static str,
     pub config_keys: &'static [&'static str],
+}
+
+impl SettingIndexEntry {
+    pub const fn title_for(self, lang: LanguagePref) -> &'static str {
+        match lang {
+            LanguagePref::ZhCn => self.title,
+            LanguagePref::En => self.title_en,
+        }
+    }
 }
 
 /// Pure, statically indexed registry of every setting card and child row.
@@ -118,6 +142,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         expander_id: None,
         scroll_index: 1,
         title: "主题模式",
+        title_en: "Theme Mode",
         description: "选择跟随系统、浅色、深色或 OLED 纯黑界面外观",
         config_keys: &["theme", "appearance", "oled", "dark", "light", "system"],
     },
@@ -127,6 +152,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         expander_id: Some(EXPANDER_BACKDROP),
         scroll_index: 2,
         title: "窗口材质",
+        title_en: "Window Material",
         description: "按 Windows 版本分层提供 Mica、Mica Alt 或不透明纯色背景",
         config_keys: &[
             "backdrop", "material", "mica", "mica_alt", "solid", "opaque",
@@ -138,6 +164,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         expander_id: Some(EXPANDER_BACKDROP),
         scroll_index: 2,
         title: "应用内减弱透明",
+        title_en: "Reduce Transparency",
         description: "强制全部界面表面使用不透明配色，关闭半透明玻璃透视",
         config_keys: &["reduce_transparency", "transparency", "opaque"],
     },
@@ -147,6 +174,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         expander_id: Some(EXPANDER_BACKDROP),
         scroll_index: 2,
         title: "系统减弱动态效果状态",
+        title_en: "System Reduce Motion",
         description: "只读同步 Windows 客户端动画设置（SPI_GETCLIENTAREAANIMATION）",
         config_keys: &["reduce_motion", "motion", "animation"],
     },
@@ -156,6 +184,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         expander_id: None,
         scroll_index: 3,
         title: "强调色（Colourway Dial）",
+        title_en: "Accent Color (Colourway Dial)",
         description: "在 6 套通过 WCAG 2.2 AA 对比度门禁的精选强调色间即时切换",
         config_keys: &[
             "accent_preset",
@@ -176,6 +205,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         expander_id: Some(EXPANDER_LIBRARIES),
         scroll_index: 1,
         title: "多字体库管理",
+        title_en: "Font Libraries",
         description: "查看、添加、切换或移除本地字体库目录（移除不删除磁盘文件）",
         config_keys: &["libraries", "library", "active_library_id", "add_library"],
     },
@@ -185,6 +215,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         expander_id: None,
         scroll_index: 2,
         title: "数据目录与运行模式",
+        title_en: "Data Directory & Mode",
         description: "显示当前配置、索引数据库存放路径及便携 / 标准运行模式",
         config_keys: &["data_root", "portable", "config.json", "state.db"],
     },
@@ -194,6 +225,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         expander_id: Some(EXPANDER_REGISTRY_REPAIR),
         scroll_index: 3,
         title: "修复重复字体名",
+        title_en: "Repair Duplicate Font Names",
         description: "预检扫描并备份修复 HKCU 字体注册表中的重复项、孤立编号与断链",
         config_keys: &[
             "repair_registry",
@@ -210,6 +242,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         expander_id: Some(EXPANDER_HTTP_API),
         scroll_index: 1,
         title: "本地 HTTP API 服务",
+        title_en: "Local HTTP API Service",
         description: "在 127.0.0.1 启动或停止 Bearer 鉴权 REST 与 Streamable HTTP MCP 服务",
         config_keys: &["http_api", "http", "127.0.0.1", "loopback", "api"],
     },
@@ -219,6 +252,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         expander_id: Some(EXPANDER_HTTP_API),
         scroll_index: 1,
         title: "HTTP 监听端口",
+        title_en: "HTTP Listen Port",
         description: "配置本地 127.0.0.1 HTTP API 监听端口并立即应用",
         config_keys: &["port", "http_api.port", "17890", "18423"],
     },
@@ -228,6 +262,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         expander_id: Some(EXPANDER_HTTP_API),
         scroll_index: 1,
         title: "Bearer 认证令牌",
+        title_en: "Bearer Auth Token",
         description: "查看、复制或重置 256 位随机 HTTP Bearer Token",
         config_keys: &["token", "bearer", "http_api.token", "secret"],
     },
@@ -237,6 +272,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         expander_id: Some(EXPANDER_AGENT_POLICY),
         scroll_index: 2,
         title: "HTTP 默认允许 L1 变更",
+        title_en: "Allow HTTP L1 Mutations",
         description: "允许通过本地 HTTP API 执行激活、停用、导入与分组等可逆操作",
         config_keys: &["allow_l1_http", "l1", "agent_policy"],
     },
@@ -246,6 +282,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         expander_id: Some(EXPANDER_AGENT_POLICY),
         scroll_index: 2,
         title: "L2 危险操作总开关",
+        title_en: "Allow L2 Destructive Actions",
         description: "允许 Agent 在提供严格布尔 confirm=true 时执行彻底删除与注册表修复",
         config_keys: &["allow_l2", "l2", "dangerous", "destructive"],
     },
@@ -255,6 +292,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         expander_id: Some(EXPANDER_AGENT_POLICY),
         scroll_index: 2,
         title: "自动拍摄安全快照",
+        title_en: "Auto Safety Snapshot",
         description: "批量停用或切换分组/快照前自动保存当前激活状态以便一键回滚",
         config_keys: &["auto_safety_snapshot", "safety_snapshot", "snapshot"],
     },
@@ -264,6 +302,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         expander_id: Some(EXPANDER_AGENT_CLIENTS),
         scroll_index: 3,
         title: "客户端独立权限",
+        title_en: "Per-Client Permissions",
         description: "为 Claude、Cursor、Codex、Antigravity 等客户端单独配置 L1 / L2 权限",
         config_keys: &[
             "clients",
@@ -280,6 +319,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         expander_id: Some(EXPANDER_MCP_CONFIG),
         scroll_index: 4,
         title: "MCP 客户端一键配置",
+        title_en: "MCP Client Snippets",
         description: "生成 Claude、Cursor、Codex、Antigravity 可直接粘贴的 MCP 配置片段",
         config_keys: &[
             "mcp",
@@ -296,6 +336,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         expander_id: Some(EXPANDER_AUDIT_LOG),
         scroll_index: 5,
         title: "操作审计日志",
+        title_en: "Audit Log",
         description: "按动作或客户端筛选并分页查阅不可篡改的操作审计记录",
         config_keys: &["audit_log", "audit", "history", "log"],
     },
@@ -306,6 +347,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         expander_id: None,
         scroll_index: 1,
         title: "界面语言",
+        title_en: "Display Language",
         description: "在简体中文（zh-CN）与 English（en）间切换并持久化至 config.json",
         config_keys: &["language", "zh-CN", "en", "i18n", "locale"],
     },
@@ -316,6 +358,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         expander_id: None,
         scroll_index: 1,
         title: "单实例运行",
+        title_en: "Single Instance",
         description: "重复启动应用时唤醒已有窗口，避免多实例争用写入锁",
         config_keys: &["single_instance", "instance", "system"],
     },
@@ -325,6 +368,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         expander_id: None,
         scroll_index: 2,
         title: "关闭窗口最小化到托盘",
+        title_en: "Minimize to Tray on Close",
         description: "关闭主窗口时保持后台会话激活与本地服务在系统托盘常驻",
         config_keys: &["close_to_tray", "tray", "minimize"],
     },
@@ -334,6 +378,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         expander_id: None,
         scroll_index: 3,
         title: "开机自动启动",
+        title_en: "Start with Windows",
         description: "登录 Windows 后自动在后台启动字体管理器",
         config_keys: &["autostart", "startup", "boot"],
     },
@@ -343,6 +388,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         expander_id: Some(EXPANDER_SCAN_SOURCES),
         scroll_index: 4,
         title: "扫描系统字体目录",
+        title_en: "Scan System Fonts",
         description: "索引 Windows 系统字体目录（始终保持只读保护）",
         config_keys: &["scan_system_fonts", "system_fonts"],
     },
@@ -352,6 +398,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         expander_id: Some(EXPANDER_SCAN_SOURCES),
         scroll_index: 4,
         title: "扫描用户字体目录",
+        title_en: "Scan User Fonts",
         description: "索引当前用户的本地已安装字体目录",
         config_keys: &["scan_user_fonts", "user_fonts"],
     },
@@ -363,7 +410,7 @@ impl SettingsSearchIndex {
         ENTRIES
     }
 
-    /// Search all settings (including child rows inside closed expanders) by Chinese title,
+    /// Search all settings (including child rows inside closed expanders) by Chinese/English title,
     /// description, category name, or canonical config key.
     pub fn search(query: &str) -> Vec<&'static SettingIndexEntry> {
         let tokens: Vec<String> = query
@@ -378,8 +425,13 @@ impl SettingsSearchIndex {
         let mut scored: Vec<(u8, usize, &'static SettingIndexEntry)> = Vec::new();
         for (idx, entry) in Self::all_entries().iter().enumerate() {
             let title_lc = entry.title.to_ascii_lowercase();
+            let title_en_lc = entry.title_en.to_ascii_lowercase();
             let desc_lc = entry.description.to_ascii_lowercase();
             let cat_lc = entry.category.label().to_ascii_lowercase();
+            let cat_en_lc = entry
+                .category
+                .label_for(LanguagePref::En)
+                .to_ascii_lowercase();
             let id_lc = entry.id.to_ascii_lowercase();
 
             let mut best_rank = 3u8;
@@ -397,8 +449,11 @@ impl SettingsSearchIndex {
                     .config_keys
                     .iter()
                     .any(|k| k.to_ascii_lowercase().contains(tok));
-                let in_title = title_lc.contains(tok);
-                let in_desc = desc_lc.contains(tok) || cat_lc.contains(tok) || id_lc.contains(tok);
+                let in_title = title_lc.contains(tok) || title_en_lc.contains(tok);
+                let in_desc = desc_lc.contains(tok)
+                    || cat_lc.contains(tok)
+                    || cat_en_lc.contains(tok)
+                    || id_lc.contains(tok);
 
                 if exact_key {
                     best_rank = 0;
@@ -469,24 +524,33 @@ pub fn available_backdrop_options(os_build: Option<u32>) -> &'static [BackdropPr
 
 /// Explain why the active window material is currently forced to `Opaque` (`Solid`), if any
 /// R1 precedence override is active.
+#[allow(dead_code)]
 pub fn backdrop_override_reason(
     facts: &OsFacts,
     appearance: &AppearanceConfig,
 ) -> Option<&'static str> {
+    backdrop_override_reason_for(facts, appearance, LanguagePref::ZhCn)
+}
+
+pub fn backdrop_override_reason_for(
+    facts: &OsFacts,
+    appearance: &AppearanceConfig,
+    lang: LanguagePref,
+) -> Option<&'static str> {
     if facts.high_contrast {
-        return Some("系统已开启高对比度模式，窗口材质已强制回退为不透明纯色。");
+        return Some(tr(lang, StrKey::OverrideHighContrast));
     }
     if appearance.theme == ThemeModePref::Oled {
-        return Some("OLED 纯黑主题下，窗口材质始终为不透明纯黑（alpha = 1.0）。");
+        return Some(tr(lang, StrKey::OverrideOled));
     }
     if facts.reduce_transparency || appearance.reduce_transparency {
-        return Some("已启用减弱透明效果，窗口材质已强制回退为不透明纯色。");
+        return Some(tr(lang, StrKey::OverrideReduceTransparency));
     }
     if !facts.transparency_effects {
-        return Some("Windows 设置中的“透明效果”已关闭，窗口材质已回退为不透明纯色。");
+        return Some(tr(lang, StrKey::OverrideOsTransparency));
     }
     if !matches!(facts.os_build, Some(build) if build >= MICA_MIN_BUILD) {
-        return Some("当前系统版本不支持 Mica / Mica Alt 系统材质，已回退为不透明分层表面。");
+        return Some(tr(lang, StrKey::OverrideOsBuild));
     }
     None
 }

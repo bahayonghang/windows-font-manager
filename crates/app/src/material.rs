@@ -6,8 +6,10 @@
 //! Win32/WinRT APIs; [`sync_dwm_dark_mode`] keeps `DWMWA_USE_IMMERSIVE_DARK_MODE`
 //! synchronized with the active theme.
 
-use font_core::model::{BackdropPref, ThemeModePref};
+use font_core::model::{BackdropPref, LanguagePref, ThemeModePref};
 use gpui_kit::{Window, WindowBackgroundAppearance};
+
+use crate::i18n::{StrKey, tr};
 
 /// First Windows build with `DWMWA_SYSTEMBACKDROP_TYPE` (Windows 11 22H2).
 pub const MICA_MIN_BUILD: u32 = 22621;
@@ -36,11 +38,16 @@ impl Material {
         matches!(self, Material::Opaque)
     }
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
+        self.label_for(LanguagePref::ZhCn)
+    }
+
+    pub fn label_for(self, lang: LanguagePref) -> &'static str {
         match self {
             Material::Mica => "Mica",
             Material::MicaAlt => "Mica Alt",
-            Material::Opaque => "不透明",
+            Material::Opaque => tr(lang, StrKey::MaterialOpaque),
         }
     }
 }

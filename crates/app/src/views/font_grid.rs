@@ -5,11 +5,12 @@
 
 use std::ops::Range;
 
-use font_core::model::FamilySummary;
+use font_core::model::{FamilySummary, LanguagePref};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::i18n::{StrKey, tr};
 use crate::preview_cache::{PreviewRequest, ink_channels_from_tint};
 use crate::shell::AppShell;
 use crate::theme::{self, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, TypeScale, UiTheme};
@@ -20,7 +21,11 @@ use crate::views::{render_family_badges, render_preview_slot};
 pub const CARDS_PER_ROW: usize = 3;
 
 /// Render the virtualized 3-column Grid view over all filtered families.
-pub fn render_font_grid(total_families: usize, cx: &mut Context<AppShell>) -> AnyElement {
+pub fn render_font_grid(
+    total_families: usize,
+    scroll_handle: &UniformListScrollHandle,
+    cx: &mut Context<AppShell>,
+) -> AnyElement {
     let row_count = total_families.div_ceil(CARDS_PER_ROW);
     uniform_list(
         "family-grid",
@@ -31,6 +36,7 @@ pub fn render_font_grid(total_families: usize, cx: &mut Context<AppShell>) -> An
             let slot_height = (preview_size * 1.55 + 16.0).clamp(56.0, 168.0);
             let t = cx.global::<UiTheme>().tokens;
             let ink_channels = ink_channels_from_tint(t.ink);
+            let lang = this.language();
 
             range
                 .map(|row_ix| {
@@ -63,6 +69,7 @@ pub fn render_font_grid(total_families: usize, cx: &mut Context<AppShell>) -> An
                                 in_compare,
                                 slot_height,
                                 lookup,
+                                lang,
                                 cx,
                             ));
                         } else {
@@ -75,11 +82,13 @@ pub fn render_font_grid(total_families: usize, cx: &mut Context<AppShell>) -> An
                 .collect()
         }),
     )
+    .track_scroll(scroll_handle)
     .flex_1()
     .py(px(SPACE_SM))
     .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_grid_card(
     family: &FamilySummary,
     idx: usize,
@@ -87,11 +96,13 @@ fn render_grid_card(
     in_compare: bool,
     slot_height: f32,
     lookup: crate::preview_cache::PreviewLookup,
+    lang: LanguagePref,
     cx: &mut Context<AppShell>,
 ) -> Stateful<Div> {
     let t = cx.global::<UiTheme>().tokens;
     let hover = t.hover.color();
     let family_name = family.family.clone();
+    let ctx_family = family.family.clone();
     let drag_family = family.family.clone();
     let cmp_family = family.family.clone();
     let info_family = family.family.clone();
@@ -103,6 +114,7 @@ fn render_grid_card(
 
     v_flex()
         .id(("family-card", idx))
+        .aria_label(display_title.clone())
         .flex_1()
         .min_w_0()
         .p(px(SPACE_LG))
@@ -124,13 +136,22 @@ fn render_grid_card(
         .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
             this.handle_family_click(family_name.clone(), ev.modifiers(), window, cx);
         }))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.open_family_context_menu(ctx_family.clone(), ev.position, window, cx);
+            }),
+        )
         .on_drag(
             DraggedFamily {
                 family: drag_family,
+                lang,
             },
             |drag, _, _, cx| {
                 cx.new(|_| DraggedFamilyBadge {
                     family: drag.family.clone(),
+                    lang: drag.lang,
                 })
             },
         )
@@ -190,7 +211,11 @@ fn render_grid_card(
                                                 this.toggle_compare_family(cmp_family.clone(), cx);
                                             },
                                         ))
-                                        .child(if in_compare { "已对比" } else { "对比" }),
+                                        .child(if in_compare {
+                                            tr(lang, StrKey::BadgeCompared)
+                                        } else {
+                                            tr(lang, StrKey::ToolbarCompare)
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -215,11 +240,11 @@ fn render_grid_card(
                                                 );
                                             },
                                         ))
-                                        .child("详情"),
+                                        .child(tr(lang, StrKey::BadgeInfo)),
                                 ),
                         ),
                 )
-                .child(render_family_badges(family, idx, cx)),
+                .child(render_family_badges(family, idx, lang, cx)),
         )
-        .child(render_preview_slot(lookup, slot_height, cx))
+        .child(render_preview_slot(lookup, slot_height, lang, cx))
 }

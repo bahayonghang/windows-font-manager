@@ -4,13 +4,14 @@
 //! `TypeScale`, and `NORMAL`/`SEMIBOLD` weights) so Mica never halos.
 
 use font_core::db::FamilyFilter;
-use font_core::model::FontFormat;
+use font_core::model::{FontFormat, LanguagePref};
 use font_core::query::{FamilyScope, LicenseCoverage, LicenseFilter, SortOrder};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
+use crate::i18n::{StrKey, fmt_license_coverage, license_filter_label, sort_label, tr};
 use crate::overlays::AnchoredPopover;
 use crate::shell::AppShell;
 use crate::theme::{
@@ -84,26 +85,6 @@ impl FilterState {
     }
 }
 
-pub fn sort_label(sort: SortOrder) -> &'static str {
-    match sort {
-        SortOrder::NameAsc => "名称 A-Z",
-        SortOrder::NameDesc => "名称 Z-A",
-        SortOrder::FacesDesc => "字重数",
-        SortOrder::RecentDesc => "最近导入",
-        SortOrder::ActiveFirst => "激活优先",
-    }
-}
-
-pub fn license_filter_label(filter: LicenseFilter) -> &'static str {
-    match filter {
-        LicenseFilter::Free => "免费(聚合)",
-        LicenseFilter::FreeCommercial => "商用免费",
-        LicenseFilter::FreePersonal => "个人免费",
-        LicenseFilter::Paid => "付费",
-        LicenseFilter::Unknown => "未知",
-    }
-}
-
 fn chip_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -158,6 +139,7 @@ pub fn render_filter_popover(
     coverage: LicenseCoverage,
     contains_chars_input: &Entity<InputState>,
     opentype_feature_input: &Entity<InputState>,
+    lang: LanguagePref,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement + use<> {
     let solid = cx.global::<UiTheme>().tokens.opaque();
@@ -182,9 +164,9 @@ pub fn render_filter_popover(
     let var_chip = chip_button(
         "filter-variable",
         if filter.variable_only {
-            "✓ 仅可变字体"
+            tr(lang, StrKey::FilterVariableOnlyChecked)
         } else {
-            "仅可变字体"
+            tr(lang, StrKey::FilterVariableOnly)
         },
         filter.variable_only,
         solid,
@@ -209,14 +191,14 @@ pub fn render_filter_popover(
         );
     }
 
-    // License chips (including aggregate `免费(聚合)`)
+    // License chips (including aggregate Free)
     let mut license_row = h_flex().flex_wrap().gap(px(SPACE_XS));
     for (idx, lic) in LicenseFilter::ALL.into_iter().enumerate() {
         let selected = filter.license == Some(lic);
         license_row = license_row.child(
             chip_button(
                 ("filter-license", idx),
-                license_filter_label(lic),
+                license_filter_label(lang, lic),
                 selected,
                 solid,
             )
@@ -233,7 +215,7 @@ pub fn render_filter_popover(
             div()
                 .type_title()
                 .text_color(solid.ink.color())
-                .child("多维筛选"),
+                .child(tr(lang, StrKey::FilterTitle)),
         )
         .child(
             div()
@@ -254,7 +236,7 @@ pub fn render_filter_popover(
                             this.clear_all_filters(window, cx);
                         }))
                 })
-                .child("清除筛选"),
+                .child(tr(lang, StrKey::FilterClearAll)),
         );
 
     let coverage_summary = h_flex()
@@ -268,9 +250,11 @@ pub fn render_filter_popover(
                 .type_meta()
                 .font_features(theme::tnum_features())
                 .text_color(solid.muted.color())
-                .child(format!(
-                    "授权覆盖：已判定 {} / {} 字重（未知 {}）",
-                    coverage.classified, coverage.faces, coverage.unclassified
+                .child(fmt_license_coverage(
+                    lang,
+                    coverage.classified,
+                    coverage.faces,
+                    coverage.unclassified,
                 )),
         );
 
@@ -280,37 +264,43 @@ pub fn render_filter_popover(
         .child(
             v_flex()
                 .gap(px(SPACE_XS))
-                .child(section_heading("文件格式", solid))
+                .child(section_heading(tr(lang, StrKey::FilterFormat), solid))
                 .child(format_row),
         )
         .child(
             v_flex()
                 .gap(px(SPACE_XS))
-                .child(section_heading("字重属性", solid))
+                .child(section_heading(
+                    tr(lang, StrKey::FilterFaceAttributes),
+                    solid,
+                ))
                 .child(h_flex().child(var_chip)),
         )
         .child(
             v_flex()
                 .gap(px(SPACE_XS))
-                .child(section_heading("包含字符（全匹配 cmap）", solid))
+                .child(section_heading(
+                    tr(lang, StrKey::FilterContainsChars),
+                    solid,
+                ))
                 .child(Input::new(contains_chars_input).cleanable(true)),
         )
         .child(
             v_flex()
                 .gap(px(SPACE_XS))
-                .child(section_heading("文字系统", solid))
+                .child(section_heading(tr(lang, StrKey::FilterScript), solid))
                 .child(script_row),
         )
         .child(
             v_flex()
                 .gap(px(SPACE_XS))
-                .child(section_heading("OpenType 特性标签", solid))
+                .child(section_heading(tr(lang, StrKey::FilterOpenType), solid))
                 .child(Input::new(opentype_feature_input).cleanable(true)),
         )
         .child(
             v_flex()
                 .gap(px(SPACE_XS))
-                .child(section_heading("授权判定", solid))
+                .child(section_heading(tr(lang, StrKey::FilterLicense), solid))
                 .child(license_row),
         )
         .child(coverage_summary);
@@ -333,6 +323,7 @@ pub fn render_sort_popover(
     focus_handle: FocusHandle,
     return_focus: FocusHandle,
     current: SortOrder,
+    lang: LanguagePref,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement + use<> {
     let solid = cx.global::<UiTheme>().tokens.opaque();
@@ -365,7 +356,7 @@ pub fn render_sort_popover(
                         } else {
                             solid.ink.color()
                         })
-                        .child(sort_label(order)),
+                        .child(sort_label(lang, order)),
                 )
                 .when(selected, |el| {
                     el.child(
