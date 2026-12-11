@@ -23,7 +23,7 @@ use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use wfm::{FontService, MAX_LIMIT, PageParams, ServiceError};
+use wfm::{FontService, IpcServerHandle, MAX_LIMIT, PageParams, ServiceError};
 
 use crate::material;
 use crate::preview_cache::{DEFAULT_CACHE_BYTES, PreviewCache};
@@ -261,6 +261,7 @@ pub struct AppShell {
     pub(crate) detail_state: DetailPanelState,
     pub(crate) specimen_state: SpecimenWallState,
     pub(crate) compare_state: CompareState,
+    _ipc_server: Option<IpcServerHandle>,
     _appearance: Subscription,
     _activation: Subscription,
     _search_sub: Subscription,
@@ -460,6 +461,45 @@ impl AppShell {
         let specimen_state = SpecimenWallState::default();
         let compare_state = CompareState::default();
 
+        let ipc_server = service.as_ref().and_then(|svc| {
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            let rx = Arc::new(std::sync::Mutex::new(rx));
+            match svc.start_ipc_server(move || {
+                let _ = tx.send(());
+            }) {
+                Ok(handle) => {
+                    cx.spawn(async move |this, cx| {
+                        loop {
+                            let rx_clone = Arc::clone(&rx);
+                            let got_event = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    let guard = rx_clone.lock().ok()?;
+                                    guard.recv().ok()?;
+                                    while guard.try_recv().is_ok() {}
+                                    Some(())
+                                })
+                                .await;
+                            if got_event.is_none() {
+                                break;
+                            }
+                            let updated = this.update(cx, |shell, cx| {
+                                shell.reload_cached();
+                                shell.preview_cache.bump_generation();
+                                cx.notify();
+                            });
+                            if updated.is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
+                    Some(handle)
+                }
+                Err(_) => None,
+            }
+        });
+
         let mut shell = Self {
             nav: Nav::Library,
             view_mode: ViewMode::Grid,
@@ -501,6 +541,7 @@ impl AppShell {
             detail_state,
             specimen_state,
             compare_state,
+            _ipc_server: ipc_server,
             _appearance: appearance,
             _activation: activation,
             _search_sub: search_sub,
