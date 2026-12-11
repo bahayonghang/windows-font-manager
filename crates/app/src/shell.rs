@@ -1,123 +1,2963 @@
-//! Main window shell: title bar, sidebar, toolbar and content area.
+//! Main window shell: title bar, sidebar, live-preview toolbar, and virtualized font views.
 //!
-//! No font data is wired yet; the content area shows an honest empty state.
-//! Layout follows `DESIGN.md` (232 px sidebar, 3 px joined selection pill,
-//! neutral washes over Mica, no card shadows).
+//! Connects directly to [`wfm::FontService`] (`ADR-0005`) and [`PreviewCache`] (`ADR-0006`):
+//! reads cached SQLite state immediately on startup, runs one incremental scan on a
+//! background executor thread, rasterizes visible previews off the UI thread into a
+//! bounded 64 MiB LRU cache, and refreshes the UI only when background work completes
+//! (zero idle timers).
 
-use gpui_kit::component::input::{Input, InputState};
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use font_core::activator::ActivationMode;
+use font_core::curation::{CollectionRecord, TagRecord, normalize_family_key};
+use font_core::db::{FamilyFilter, FamilyScope};
+use font_core::model::{
+    AppearanceConfig, FamilySummary, FontFormat, LanguagePref, LicenseVerdict, StatusSummary,
+    SystemConfig, TagColorKey,
+};
+use font_core::query::{LicenseCoverage, LicenseFilter, ScopeCounts, SortOrder};
+use font_core::raster::{DEFAULT_CJK_PREVIEW_TEXT, DEFAULT_LATIN_PREVIEW_TEXT};
+
+/// Stock mixed Latin+CJK string stored by default `AppearanceConfig`; treated as
+/// empty in the GUI so script-aware per-family defaults avoid `.notdef` tofu boxes.
+pub(crate) const STOCK_MIXED_PREVIEW_TEXT: &str =
+    "Sphinx of black quartz, judge my vow. 永和九年，岁在癸丑。";
+use font_core::snapshot::{SnapshotApplyMode, SnapshotSummary};
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use wfm::{
+    FontService, HttpServerHandle, IpcServerHandle, MAX_LIMIT, PageParams, ServiceError,
+    generate_bearer_token,
+};
 
-use crate::material::Material;
+use crate::i18n::{
+    StrKey, fmt_ctx_add_to_collection, fmt_error_banner, fmt_material_status,
+    fmt_selected_families, fmt_status_summary, fmt_tray_status, tr,
+};
+use crate::material;
+use crate::overlays::{ContextMenu, ContextMenuItem, ContextSearchCandidate};
+use crate::platform_win::{self, TrayEvent, TrayHandle, TrayMenuSnapshot, TrayPalette};
+use crate::preview_cache::{DEFAULT_CACHE_BYTES, PreviewCache};
 use crate::theme::{self, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, TypeScale, UiTheme};
+use crate::views::collections::{
+    CurationModalKind, render_collections_section, render_curation_modal, render_tags_section,
+};
+use crate::views::command_palette::{
+    CommandPaletteState, close_command_palette, handle_command_palette_key, render_command_palette,
+    toggle_command_palette,
+};
+use crate::views::compare::{
+    CompareState, CompareToggleOutcome, MAX_COMPARE_FAMILIES, render_compare_view,
+};
+use crate::views::detail_panel::{
+    DEFAULT_DETAIL_WIDTH, DetailPanelState, open_detail_for_family, refresh_open_detail,
+    render_detail_panel, resized_detail_width,
+};
+use crate::views::filter_popover::{FilterState, render_filter_popover, render_sort_popover};
+use crate::views::settings::{
+    SettingsState, close_settings, handle_settings_capture_key_down, handle_settings_key_down,
+    refresh_audit_log, render_settings_confirm_dialog, render_settings_view,
+    toggle_http_api_enabled, toggle_settings,
+};
+use crate::views::shortcuts_modal::render_shortcuts_modal;
+use crate::views::snapshots::render_snapshots_section;
+use crate::views::specimen_wall::{SPECIMEN_WALL_COLS, SpecimenWallState, render_specimen_wall};
+use crate::views::toolbar::{MAX_PREVIEW_SIZE, MIN_PREVIEW_SIZE, render_toolbar};
+use crate::views::trash::{
+    TrashAndLibraryState, TrashConfirmAction, handle_external_paths_drop, move_families_to_trash,
+    render_import_button, render_library_switcher, render_trash_confirm_dialog, render_trash_view,
+};
+use crate::views::{ViewMode, font_grid, font_list};
 
 /// Sidebar destinations. Mirrors the browse scopes in `GLOSSARY.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Nav {
     Library,
     Favorites,
+    RecentImports,
     Active,
+    SessionActive,
     Inactive,
     System,
     Trash,
 }
 
 impl Nav {
-    const BROWSE: [Nav; 5] = [
+    const BROWSE: [Nav; 7] = [
         Nav::Library,
         Nav::Favorites,
+        Nav::RecentImports,
         Nav::Active,
+        Nav::SessionActive,
         Nav::Inactive,
         Nav::System,
     ];
 
-    fn label(self) -> &'static str {
-        match self {
-            Nav::Library => "全部字体",
-            Nav::Favorites => "收藏",
-            Nav::Active => "已激活",
-            Nav::Inactive => "已停用",
-            Nav::System => "系统字体",
-            Nav::Trash => "回收站",
-        }
+    fn label_for(self, lang: LanguagePref) -> &'static str {
+        let key = match self {
+            Nav::Library => StrKey::NavAllFonts,
+            Nav::Favorites => StrKey::NavFavorites,
+            Nav::RecentImports => StrKey::NavRecentImports,
+            Nav::Active => StrKey::NavActive,
+            Nav::SessionActive => StrKey::NavSessionActive,
+            Nav::Inactive => StrKey::NavInactive,
+            Nav::System => StrKey::NavSystemFonts,
+            Nav::Trash => StrKey::NavTrash,
+        };
+        tr(lang, key)
     }
 
     fn id(self) -> &'static str {
         match self {
             Nav::Library => "nav-library",
             Nav::Favorites => "nav-favorites",
+            Nav::RecentImports => "nav-recent-imports",
             Nav::Active => "nav-active",
+            Nav::SessionActive => "nav-session-active",
             Nav::Inactive => "nav-inactive",
             Nav::System => "nav-system",
             Nav::Trash => "nav-trash",
         }
     }
-}
 
-/// How the font list is laid out.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ViewMode {
-    Grid,
-    List,
-    Specimen,
-}
-
-impl ViewMode {
-    const ALL: [ViewMode; 3] = [ViewMode::Grid, ViewMode::List, ViewMode::Specimen];
-
-    fn label(self) -> &'static str {
+    fn scope(self) -> Option<FamilyScope> {
         match self {
-            ViewMode::Grid => "卡片",
-            ViewMode::List => "列表",
-            ViewMode::Specimen => "样张",
+            Nav::Library => Some(FamilyScope::All),
+            Nav::Favorites => Some(FamilyScope::Favorites),
+            Nav::RecentImports => Some(FamilyScope::RecentImports),
+            Nav::Active => Some(FamilyScope::Active),
+            Nav::SessionActive => Some(FamilyScope::SessionActive),
+            Nav::Inactive => Some(FamilyScope::Inactive),
+            Nav::System => Some(FamilyScope::System),
+            Nav::Trash => None,
         }
     }
 
-    fn id(self) -> &'static str {
+    fn count(self, counts: &ScopeCounts) -> usize {
         match self {
-            ViewMode::Grid => "view-grid",
-            ViewMode::List => "view-list",
-            ViewMode::Specimen => "view-specimen",
+            Nav::Library => counts.all,
+            Nav::Favorites => counts.favorites,
+            Nav::RecentImports => counts.recent_imports,
+            Nav::Active => counts.active,
+            Nav::SessionActive => counts.session_active,
+            Nav::Inactive => counts.inactive,
+            Nav::System => counts.system,
+            Nav::Trash => counts.trash,
         }
     }
+}
+
+/// Snapshot loaded from `FontService` for one UI view state.
+struct LoadedSnapshot {
+    status: StatusSummary,
+    scope_counts: ScopeCounts,
+    families: Vec<FamilySummary>,
+    collections: Vec<CollectionRecord>,
+    tags: Vec<TagRecord>,
+    snapshots: Vec<SnapshotSummary>,
+    coverage: LicenseCoverage,
+}
+
+/// Page through `FontService::list_families` without bypassing service limits.
+fn load_snapshot(
+    service: &FontService,
+    nav: Nav,
+    search: &str,
+    filter_state: &FilterState,
+) -> Result<LoadedSnapshot, ServiceError> {
+    load_snapshot_filtered(service, nav, search, filter_state, None, None)
+}
+
+fn load_snapshot_filtered(
+    service: &FontService,
+    nav: Nav,
+    search: &str,
+    filter_state: &FilterState,
+    collection_filter: Option<&str>,
+    tag_filter: Option<&str>,
+) -> Result<LoadedSnapshot, ServiceError> {
+    let status = service.status()?;
+    let scope_counts = service.scope_counts()?;
+    let collections = service.list_collections().unwrap_or_default();
+    let tags = service.list_tags().unwrap_or_default();
+    let snapshots = service
+        .list_snapshots(false)
+        .map(|s| s.snapshots)
+        .unwrap_or_default();
+
+    let Some(scope) = nav.scope() else {
+        return Ok(LoadedSnapshot {
+            status,
+            scope_counts,
+            families: Vec::new(),
+            collections,
+            tags,
+            snapshots,
+            coverage: LicenseCoverage::default(),
+        });
+    };
+
+    let filter = filter_state.to_family_filter(scope, search);
+
+    let mut families = Vec::new();
+    let mut offset = 0usize;
+    let coverage = loop {
+        let page =
+            service.list_families(&filter, PageParams::new(Some(MAX_LIMIT), Some(offset)))?;
+        let cov = page.coverage;
+        let has_more = page.has_more;
+        let next_offset = page.next_offset;
+        families.extend(page.into_items());
+        match next_offset {
+            Some(next) if has_more => offset = next,
+            _ => break cov,
+        }
+    };
+
+    if let Some(col_name) = collection_filter
+        && let Some(col) = collections
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(col_name))
+    {
+        let allowed: HashSet<String> = col
+            .families
+            .iter()
+            .map(|f| normalize_family_key(f))
+            .collect();
+        families.retain(|f| allowed.contains(&normalize_family_key(&f.family)));
+    }
+
+    if let Some(tag_name) = tag_filter {
+        families.retain(|f| f.tags.iter().any(|t| t.eq_ignore_ascii_case(tag_name)));
+    }
+
+    Ok(LoadedSnapshot {
+        status,
+        scope_counts,
+        families,
+        collections,
+        tags,
+        snapshots,
+        coverage,
+    })
 }
 
 pub struct AppShell {
     nav: Nav,
     view_mode: ViewMode,
+    language: LanguagePref,
+    root_focus: FocusHandle,
+    grid_scroll_handle: UniformListScrollHandle,
+    list_scroll_handle: UniformListScrollHandle,
+    specimen_scroll_handle: UniformListScrollHandle,
     search: Entity<InputState>,
+    search_query: String,
+    preview_input: Entity<InputState>,
+    preview_text: String,
+    size_slider: Entity<SliderState>,
+    preview_size: f32,
+    filter_state: FilterState,
+    contains_chars_input: Entity<InputState>,
+    opentype_feature_input: Entity<InputState>,
+    filter_popover_anchor: Option<Point<Pixels>>,
+    sort_popover_anchor: Option<Point<Pixels>>,
+    filter_popover_focus: FocusHandle,
+    sort_popover_focus: FocusHandle,
+    filter_trigger_focus: FocusHandle,
+    sort_trigger_focus: FocusHandle,
+    service: Option<Arc<FontService>>,
+    status: StatusSummary,
+    scope_counts: ScopeCounts,
+    coverage: LicenseCoverage,
+    families: Vec<FamilySummary>,
+    collections: Vec<CollectionRecord>,
+    tags: Vec<TagRecord>,
+    snapshots: Vec<SnapshotSummary>,
+    active_collection_filter: Option<String>,
+    active_tag_filter: Option<String>,
+    modal_kind: Option<CurationModalKind>,
+    modal_input: Entity<InputState>,
+    modal_tag_color: TagColorKey,
+    selected_family: Option<String>,
+    selection_anchor: Option<String>,
+    selected_families: HashSet<String>,
+    context_menu: Option<Entity<ContextMenu>>,
+    pub(crate) command_palette: CommandPaletteState,
+    pub(crate) shortcuts_modal_open: bool,
+    shortcuts_return_focus: Option<FocusHandle>,
+    preview_cache: PreviewCache,
+    scanning: bool,
+    last_notice: Option<String>,
+    last_error: Option<String>,
+    pub(crate) trash_state: TrashAndLibraryState,
+    pub(crate) detail_state: DetailPanelState,
+    pub(crate) specimen_state: SpecimenWallState,
+    pub(crate) compare_state: CompareState,
+    pub(crate) settings_state: SettingsState,
+    http_server: Option<HttpServerHandle>,
+    _ipc_server: Option<IpcServerHandle>,
+    window_hwnd: Option<isize>,
+    close_to_tray_flag: Arc<AtomicBool>,
+    quitting_flag: Arc<AtomicBool>,
+    tray_handle: Option<TrayHandle>,
     _appearance: Subscription,
+    _activation: Subscription,
+    _search_sub: Subscription,
+    _preview_sub: Subscription,
+    _slider_sub: Subscription,
+    _contains_chars_sub: Subscription,
+    _opentype_feature_sub: Subscription,
 }
 
 impl AppShell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索字体名称"));
-        // Follow the system light/dark switch; the material stays as resolved.
-        let appearance = window.observe_window_appearance(|window, cx| {
-            let material = cx.global::<UiTheme>().material;
-            theme::install(cx, window.appearance(), material);
-            window.refresh();
+        // Moment 1: sync DWM immersive dark mode before the first frame paints.
+        let initial_dark = cx.global::<UiTheme>().tokens.mode.is_dark();
+        material::sync_dwm_dark_mode(window, initial_dark);
+
+        let initial_filter = FilterState::default();
+        let (
+            service,
+            status,
+            scope_counts,
+            families,
+            collections,
+            tags,
+            snapshots,
+            coverage,
+            last_error,
+            initial_appearance,
+            initial_language,
+            initial_system,
+        ) = match FontService::open_default() {
+            Ok(svc) => {
+                let cfg = svc.config();
+                let appearance_cfg = cfg.appearance;
+                let lang_cfg = cfg.language;
+                let sys_cfg = cfg.system;
+                let svc = Arc::new(svc);
+                match load_snapshot(&svc, Nav::Library, "", &initial_filter) {
+                    Ok(snap) => (
+                        Some(svc),
+                        snap.status,
+                        snap.scope_counts,
+                        snap.families,
+                        snap.collections,
+                        snap.tags,
+                        snap.snapshots,
+                        snap.coverage,
+                        None,
+                        appearance_cfg,
+                        lang_cfg,
+                        sys_cfg,
+                    ),
+                    Err(err) => (
+                        Some(svc),
+                        StatusSummary::default(),
+                        ScopeCounts::default(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        LicenseCoverage::default(),
+                        Some(err.to_string()),
+                        appearance_cfg,
+                        lang_cfg,
+                        sys_cfg,
+                    ),
+                }
+            }
+            Err(err) => (
+                None,
+                StatusSummary::default(),
+                ScopeCounts::default(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                LicenseCoverage::default(),
+                Some(err.to_string()),
+                AppearanceConfig::default(),
+                LanguagePref::default(),
+                SystemConfig::default(),
+            ),
+        };
+
+        crate::i18n::apply_gpui_locale(initial_language);
+
+        let initial_preview_text =
+            if initial_appearance.preview_text.trim() == STOCK_MIXED_PREVIEW_TEXT {
+                String::new()
+            } else {
+                initial_appearance.preview_text
+            };
+        let initial_preview_size =
+            (initial_appearance.preview_size as f32).clamp(MIN_PREVIEW_SIZE, MAX_PREVIEW_SIZE);
+
+        let root_focus = cx.focus_handle();
+        window.focus(&root_focus, cx);
+
+        let search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr(initial_language, StrKey::ToolbarSearchPlaceholder))
         });
-        Self {
+        let modal_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                initial_language,
+                StrKey::ModalCreateCollectionPlaceholder,
+            ))
+        });
+        let preview_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr(initial_language, StrKey::ToolbarPreviewPlaceholder))
+                .default_value(initial_preview_text.clone())
+        });
+        let contains_chars_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr(initial_language, StrKey::FilterContainsCharsPlaceholder))
+        });
+        let opentype_feature_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr(initial_language, StrKey::FilterOpenTypePlaceholder))
+        });
+        let size_slider = cx.new(|_| {
+            SliderState::new()
+                .min(MIN_PREVIEW_SIZE)
+                .max(MAX_PREVIEW_SIZE)
+                .step(1.0)
+                .default_value(initial_preview_size)
+        });
+
+        // Moment 2: follow system light/dark switches and re-sync DWM dark mode.
+        let appearance = window.observe_window_appearance(|window, cx| {
+            let ui = cx.global::<UiTheme>();
+            let config = ui.appearance.clone();
+            let facts = ui.facts;
+            theme::apply_appearance(window, cx, &config, &facts);
+        });
+        // Moment 3: re-sync DWM dark mode whenever window activation changes.
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            let is_dark = cx.global::<UiTheme>().tokens.mode.is_dark();
+            material::sync_dwm_dark_mode(window, is_dark);
+            this.refresh_tray_snapshot(cx);
+        });
+
+        let search_sub = cx.subscribe(&search, |this, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.search_query = input.read(cx).value().to_string();
+                this.reload_cached();
+                this.preview_cache.bump_generation();
+                cx.notify();
+            }
+        });
+
+        let preview_sub = cx.subscribe(&preview_input, |this, input, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.preview_text = input.read(cx).value().to_string();
+                this.preview_cache.bump_generation();
+                cx.notify();
+            }
+        });
+
+        let contains_chars_sub = cx.subscribe(
+            &contains_chars_input,
+            |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.filter_state.contains_chars = input.read(cx).value().to_string();
+                    this.reload_cached();
+                    this.preview_cache.bump_generation();
+                    cx.notify();
+                }
+            },
+        );
+
+        let opentype_feature_sub = cx.subscribe(
+            &opentype_feature_input,
+            |this, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.filter_state.opentype_feature = input.read(cx).value().to_string();
+                    this.reload_cached();
+                    this.preview_cache.bump_generation();
+                    cx.notify();
+                }
+            },
+        );
+
+        let slider_sub = cx.subscribe(&size_slider, |this, _, event: &SliderEvent, cx| {
+            let next_val = match event {
+                SliderEvent::Change(val) | SliderEvent::Release(val) => {
+                    val.end().round().clamp(MIN_PREVIEW_SIZE, MAX_PREVIEW_SIZE)
+                }
+            };
+            if (this.preview_size - next_val).abs() >= 0.5 {
+                this.preview_size = next_val;
+                this.preview_cache.bump_generation();
+                cx.notify();
+            }
+        });
+
+        let (preview_cache, completed_queue) = PreviewCache::new(DEFAULT_CACHE_BYTES);
+
+        // Single event-driven completion bridge: parks on Condvar when idle (zero polling timers).
+        cx.spawn(async move |this, cx| {
+            loop {
+                let batch = cx
+                    .background_executor()
+                    .spawn({
+                        let q = completed_queue.clone();
+                        async move { q.wait_drain_blocking() }
+                    })
+                    .await;
+                let Some(batch) = batch else {
+                    break;
+                };
+                let updated = this.update(cx, |shell, cx| {
+                    shell.preview_cache.ingest_completed(batch);
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let selected_family = families.first().map(|f| f.family.clone());
+        let selection_anchor = selected_family.clone();
+        let mut selected_families = HashSet::new();
+        if let Some(ref f) = selected_family {
+            selected_families.insert(f.clone());
+        }
+
+        let initial_http_port = service
+            .as_deref()
+            .map(|svc| svc.config().http_api.port)
+            .unwrap_or_else(|| font_core::model::HttpApiConfig::default().port);
+        let initial_http_enabled = service
+            .as_deref()
+            .is_some_and(|svc| svc.config().http_api.enabled);
+        let trash_state = TrashAndLibraryState::new(service.as_deref(), cx);
+        let detail_state = DetailPanelState::new(initial_language, window, cx);
+        let specimen_state = SpecimenWallState::default();
+        let compare_state = CompareState::default();
+        let settings_state = SettingsState::new(initial_http_port, initial_language, window, cx);
+        let command_palette = CommandPaletteState::new(initial_language, window, cx);
+
+        let window_hwnd = platform_win::window_hwnd(window);
+        let close_to_tray_flag = Arc::new(AtomicBool::new(initial_system.close_to_tray));
+        let quitting_flag = Arc::new(AtomicBool::new(false));
+
+        // Close-to-tray interception: hides the window while keeping Session activations,
+        // directory watcher, Named Pipe IPC, and local HTTP API alive unless explicit Quit.
+        {
+            let close_to_tray = Arc::clone(&close_to_tray_flag);
+            let quitting = Arc::clone(&quitting_flag);
+            let svc_close = service.clone();
+            window.on_window_should_close(cx, move |_window, _cx| {
+                if quitting.load(Ordering::Acquire) {
+                    return true;
+                }
+                if close_to_tray.load(Ordering::Acquire)
+                    && let Some(hwnd) = window_hwnd
+                {
+                    platform_win::hide_hwnd(hwnd);
+                    return false;
+                }
+                if let Some(ref svc) = svc_close {
+                    let _ = svc.cleanup_session_activations();
+                }
+                true
+            });
+        }
+
+        let ipc_server = service.as_ref().and_then(|svc| {
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            let rx = Arc::new(std::sync::Mutex::new(rx));
+            let (wake_tx, wake_rx) = std::sync::mpsc::channel::<()>();
+            let wake_rx = Arc::new(std::sync::Mutex::new(wake_rx));
+            let wake_hwnd = window_hwnd;
+            match svc.start_ipc_server_with_wake(
+                move || {
+                    let _ = tx.send(());
+                },
+                move || {
+                    if let Some(hwnd) = wake_hwnd {
+                        platform_win::wake_hwnd(hwnd);
+                    }
+                    let _ = wake_tx.send(());
+                },
+            ) {
+                Ok(handle) => {
+                    cx.spawn(async move |this, cx| {
+                        loop {
+                            let rx_clone = Arc::clone(&rx);
+                            let got_event = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    let guard = rx_clone.lock().ok()?;
+                                    guard.recv().ok()?;
+                                    while guard.try_recv().is_ok() {}
+                                    Some(())
+                                })
+                                .await;
+                            if got_event.is_none() {
+                                break;
+                            }
+                            let updated = this.update(cx, |shell, cx| {
+                                shell.reload_cached();
+                                if shell.settings_state.open {
+                                    refresh_audit_log(shell, cx);
+                                }
+                                shell.refresh_tray_snapshot(cx);
+                                shell.preview_cache.bump_generation();
+                                cx.notify();
+                            });
+                            if updated.is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
+
+                    cx.spawn_in(window, async move |_this, cx| {
+                        loop {
+                            let wake_rx_clone = Arc::clone(&wake_rx);
+                            let woken = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    let guard = wake_rx_clone.lock().ok()?;
+                                    guard.recv().ok()?;
+                                    while guard.try_recv().is_ok() {}
+                                    Some(())
+                                })
+                                .await;
+                            if woken.is_none() {
+                                break;
+                            }
+                            let alive = cx.update(|window, cx| {
+                                if let Some(hwnd) = wake_hwnd {
+                                    platform_win::wake_hwnd(hwnd);
+                                }
+                                cx.activate(true);
+                                window.activate_window();
+                            });
+                            if alive.is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .detach();
+                    Some(handle)
+                }
+                Err(_) => None,
+            }
+        });
+
+        let initial_tray_snapshot = build_tray_snapshot(
+            cx.global::<UiTheme>().tokens,
+            initial_language,
+            scope_counts.active,
+            scope_counts.session_active,
+            initial_http_enabled,
+        );
+        let tray_handle = match TrayHandle::start(initial_tray_snapshot) {
+            Ok((handle, tray_rx)) => {
+                let tray_rx = Arc::new(std::sync::Mutex::new(tray_rx));
+                let tray_hwnd = window_hwnd;
+                cx.spawn_in(window, async move |this, cx| {
+                    loop {
+                        let rx_clone = Arc::clone(&tray_rx);
+                        let event = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let guard = rx_clone.lock().ok()?;
+                                guard.recv().ok()
+                            })
+                            .await;
+                        let Some(ev) = event else {
+                            break;
+                        };
+                        let alive = this.update_in(cx, |shell, window, cx| match ev {
+                            TrayEvent::ShowWindow => {
+                                if let Some(hwnd) = tray_hwnd {
+                                    platform_win::wake_hwnd(hwnd);
+                                }
+                                cx.activate(true);
+                                window.activate_window();
+                            }
+                            TrayEvent::ToggleHttpApi => {
+                                toggle_http_api_enabled(shell, cx);
+                                shell.refresh_tray_snapshot(cx);
+                            }
+                            TrayEvent::Quit => {
+                                shell.quit_cleanly(cx);
+                            }
+                        });
+                        if alive.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+                Some(handle)
+            }
+            Err(_) => None,
+        };
+
+        let mut shell = Self {
             nav: Nav::Library,
             view_mode: ViewMode::Grid,
+            language: initial_language,
+            root_focus,
+            grid_scroll_handle: UniformListScrollHandle::new(),
+            list_scroll_handle: UniformListScrollHandle::new(),
+            specimen_scroll_handle: UniformListScrollHandle::new(),
             search,
+            search_query: String::new(),
+            preview_input,
+            preview_text: initial_preview_text,
+            size_slider,
+            preview_size: initial_preview_size,
+            filter_state: initial_filter,
+            contains_chars_input,
+            opentype_feature_input,
+            filter_popover_anchor: None,
+            sort_popover_anchor: None,
+            filter_popover_focus: cx.focus_handle(),
+            sort_popover_focus: cx.focus_handle(),
+            filter_trigger_focus: cx.focus_handle(),
+            sort_trigger_focus: cx.focus_handle(),
+            service,
+            status,
+            scope_counts,
+            coverage,
+            families,
+            collections,
+            tags,
+            snapshots,
+            active_collection_filter: None,
+            active_tag_filter: None,
+            modal_kind: None,
+            modal_input,
+            modal_tag_color: TagColorKey::Blue,
+            selected_family,
+            selection_anchor,
+            selected_families,
+            context_menu: None,
+            command_palette,
+            shortcuts_modal_open: false,
+            shortcuts_return_focus: None,
+            preview_cache,
+            scanning: false,
+            last_notice: None,
+            last_error,
+            trash_state,
+            detail_state,
+            specimen_state,
+            compare_state,
+            settings_state,
+            http_server: None,
+            _ipc_server: ipc_server,
+            window_hwnd,
+            close_to_tray_flag,
+            quitting_flag,
+            tray_handle,
             _appearance: appearance,
+            _activation: activation,
+            _search_sub: search_sub,
+            _preview_sub: preview_sub,
+            _slider_sub: slider_sub,
+            _contains_chars_sub: contains_chars_sub,
+            _opentype_feature_sub: opentype_feature_sub,
+        };
+        shell.start_background_scan(cx);
+        if initial_http_enabled {
+            shell.sync_http_server(cx);
         }
+        shell
+    }
+
+    pub fn language(&self) -> LanguagePref {
+        self.language
+    }
+
+    pub fn snapshots(&self) -> &[SnapshotSummary] {
+        &self.snapshots
+    }
+
+    pub fn focus_root(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.root_focus, cx);
+    }
+
+    pub fn sync_system_runtime_flags(&self, sys: &SystemConfig) {
+        self.close_to_tray_flag
+            .store(sys.close_to_tray, Ordering::Release);
+    }
+
+    pub fn refresh_tray_snapshot(&self, cx: &App) {
+        if let Some(ref tray) = self.tray_handle {
+            let snap = build_tray_snapshot(
+                cx.global::<UiTheme>().tokens,
+                self.language,
+                self.scope_counts.active,
+                self.scope_counts.session_active,
+                self.http_server.is_some(),
+            );
+            tray.update_snapshot(snap);
+        }
+    }
+
+    /// Persist and immediately apply a new display language across all views, inputs,
+    /// GPUI Kit component locale, and system tray menu.
+    pub fn apply_language(
+        &mut self,
+        lang: LanguagePref,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ref svc) = self.service {
+            match svc.update_language(lang) {
+                Ok(saved) => {
+                    self.language = saved;
+                    self.last_notice = Some(match saved {
+                        LanguagePref::ZhCn => format!("已切换界面语言：{}", saved.as_str()),
+                        LanguagePref::En => {
+                            format!("Switched display language to {}", saved.as_str())
+                        }
+                    });
+                    self.last_error = None;
+                }
+                Err(err) => {
+                    self.last_error = Some(err.to_string());
+                    cx.notify();
+                    return;
+                }
+            }
+        } else {
+            self.language = lang;
+        }
+
+        crate::i18n::apply_gpui_locale(self.language);
+        self.search.update(cx, |s, cx| {
+            s.set_placeholder(
+                tr(self.language, StrKey::ToolbarSearchPlaceholder),
+                window,
+                cx,
+            )
+        });
+        self.preview_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                tr(self.language, StrKey::ToolbarPreviewPlaceholder),
+                window,
+                cx,
+            )
+        });
+        self.contains_chars_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                tr(self.language, StrKey::FilterContainsCharsPlaceholder),
+                window,
+                cx,
+            )
+        });
+        self.opentype_feature_input.update(cx, |s, cx| {
+            s.set_placeholder(
+                tr(self.language, StrKey::FilterOpenTypePlaceholder),
+                window,
+                cx,
+            )
+        });
+        self.detail_state
+            .update_placeholder(self.language, window, cx);
+        self.settings_state
+            .update_placeholders(self.language, window, cx);
+        self.command_palette
+            .update_placeholder(self.language, window, cx);
+        self.refresh_tray_snapshot(cx);
+        cx.notify();
+    }
+
+    /// Explicit clean shutdown: unloads all Session activations, stops local HTTP API
+    /// (deleting `api.json`), removes the system tray icon, and exits the app cleanly.
+    pub fn quit_cleanly(&mut self, cx: &mut Context<Self>) {
+        self.quitting_flag.store(true, Ordering::Release);
+        if let Some(ref svc) = self.service {
+            let _ = svc.cleanup_session_activations();
+        }
+        self.http_server.take();
+        self.tray_handle.take();
+        if let Some(hwnd) = self.window_hwnd {
+            platform_win::hide_hwnd(hwnd);
+        }
+        cx.quit();
+    }
+
+    pub fn families(&self) -> &[FamilySummary] {
+        &self.families
+    }
+
+    pub fn all_tags(&self) -> &[TagRecord] {
+        &self.tags
+    }
+
+    pub fn raw_preview_text(&self) -> &str {
+        &self.preview_text
+    }
+
+    pub fn preview_size(&self) -> f32 {
+        self.preview_size
+    }
+
+    pub fn preview_cache_mut(&mut self) -> &mut PreviewCache {
+        &mut self.preview_cache
+    }
+
+    pub fn is_family_selected(&self, family: &str) -> bool {
+        self.selected_families.contains(family)
+    }
+
+    pub fn handle_family_click(
+        &mut self,
+        family: String,
+        modifiers: Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_context_menu(cx);
+        if modifiers.shift {
+            let anchor_name = self
+                .selection_anchor
+                .as_deref()
+                .or(self.selected_family.as_deref());
+            if let (Some(anchor), Some(target_idx)) = (
+                anchor_name.and_then(|a| self.families.iter().position(|f| f.family == a)),
+                self.families.iter().position(|f| f.family == family),
+            ) {
+                let (lo, hi) = if anchor <= target_idx {
+                    (anchor, target_idx)
+                } else {
+                    (target_idx, anchor)
+                };
+                if !modifiers.control {
+                    self.selected_families.clear();
+                }
+                for fam in &self.families[lo..=hi] {
+                    self.selected_families.insert(fam.family.clone());
+                }
+                self.selected_family = Some(family);
+            } else {
+                self.selected_families.insert(family.clone());
+                self.selected_family = Some(family.clone());
+                self.selection_anchor = Some(family);
+            }
+            window.focus(&self.root_focus, cx);
+            cx.notify();
+        } else if modifiers.control {
+            if !self.selected_families.remove(&family) {
+                self.selected_families.insert(family.clone());
+                self.selected_family = Some(family.clone());
+                self.selection_anchor = Some(family);
+            }
+            window.focus(&self.root_focus, cx);
+            cx.notify();
+        } else {
+            self.selected_families.clear();
+            self.selected_families.insert(family.clone());
+            self.selected_family = Some(family.clone());
+            self.selection_anchor = Some(family.clone());
+            window.focus(&self.root_focus, cx);
+            open_detail_for_family(self, &family, window, cx);
+        }
+    }
+
+    pub fn select_nav(&mut self, nav: Nav, cx: &mut Context<Self>) {
+        if self.nav != nav
+            || self.active_collection_filter.is_some()
+            || self.active_tag_filter.is_some()
+            || self.compare_state.active
+        {
+            self.nav = nav;
+            self.compare_state.active = false;
+            self.active_collection_filter = None;
+            self.active_tag_filter = None;
+            self.reload_cached();
+            self.preview_cache.bump_generation();
+            cx.notify();
+        }
+    }
+
+    pub fn open_shortcuts_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_context_menu(cx);
+        self.close_popovers(cx);
+        close_command_palette(self, window, cx);
+        self.shortcuts_return_focus = window.focused(cx);
+        self.shortcuts_modal_open = true;
+        window.focus(&self.root_focus, cx);
+        cx.notify();
+    }
+
+    pub fn close_shortcuts_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.shortcuts_modal_open {
+            return;
+        }
+        self.shortcuts_modal_open = false;
+        let ret = self.shortcuts_return_focus.take();
+        if let Some(handle) = ret {
+            window.focus(&handle, cx);
+        } else {
+            window.focus(&self.root_focus, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_shortcuts_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shortcuts_modal_open {
+            self.close_shortcuts_modal(window, cx);
+        } else {
+            self.open_shortcuts_modal(window, cx);
+        }
+    }
+
+    pub fn close_context_menu(&mut self, cx: &mut Context<Self>) {
+        if self.context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn collect_context_search_candidates(&self) -> Vec<ContextSearchCandidate> {
+        if let Some(ref svc) = self.service {
+            let filter = FamilyFilter {
+                scope: FamilyScope::All,
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            let mut offset = 0usize;
+            while let Ok(page) =
+                svc.list_families(&filter, PageParams::new(Some(MAX_LIMIT), Some(offset)))
+            {
+                let has_more = page.has_more;
+                let next_offset = page.next_offset;
+                for fam in page.into_items() {
+                    let is_active = fam.is_active();
+                    out.push(ContextSearchCandidate {
+                        family: fam.family,
+                        localized_family: fam.localized_family,
+                        is_active,
+                    });
+                }
+                match next_offset {
+                    Some(next) if has_more => offset = next,
+                    _ => break,
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+        self.families
+            .iter()
+            .map(|f| ContextSearchCandidate {
+                family: f.family.clone(),
+                localized_family: f.localized_family.clone(),
+                is_active: f.is_active(),
+            })
+            .collect()
+    }
+
+    pub fn open_family_context_menu(
+        &mut self,
+        family: String,
+        anchor: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_popovers(cx);
+        if !self.selected_families.contains(&family) {
+            self.selected_families.clear();
+            self.selected_families.insert(family.clone());
+            self.selected_family = Some(family.clone());
+            self.selection_anchor = Some(family.clone());
+        }
+
+        let summary = self
+            .families
+            .iter()
+            .find(|f| f.family.eq_ignore_ascii_case(&family))
+            .cloned();
+        let is_system = summary.as_ref().is_some_and(FamilySummary::is_system);
+        let is_active = summary.as_ref().is_some_and(FamilySummary::is_active);
+        let is_fav = summary.as_ref().is_some_and(|f| f.favorite);
+        let in_compare = self.is_in_compare(&family);
+        let lang = self.language;
+
+        let mut items = vec![
+            ContextMenuItem::action(
+                "ctx-toggle-activate",
+                if is_active {
+                    tr(lang, StrKey::CtxDeactivate)
+                } else {
+                    tr(lang, StrKey::CtxActivate)
+                },
+            )
+            .shortcut("Space")
+            .disabled(is_system),
+            ContextMenuItem::action("ctx-session-activate", tr(lang, StrKey::CtxSessionActivate))
+                .disabled(is_system || is_active),
+            ContextMenuItem::divider(),
+            ContextMenuItem::action(
+                "ctx-favorite",
+                if is_fav {
+                    tr(lang, StrKey::CtxFavoriteRemove)
+                } else {
+                    tr(lang, StrKey::CtxFavoriteAdd)
+                },
+            )
+            .shortcut("F"),
+            ContextMenuItem::action(
+                "ctx-compare",
+                if in_compare {
+                    tr(lang, StrKey::CtxCompareRemove)
+                } else {
+                    tr(lang, StrKey::CtxCompareAdd)
+                },
+            )
+            .shortcut("C"),
+            ContextMenuItem::action("ctx-open-detail", tr(lang, StrKey::CtxOpenDetail)),
+        ];
+
+        if !self.collections.is_empty() {
+            items.push(ContextMenuItem::divider());
+            for col in self.collections.iter().take(6) {
+                items.push(ContextMenuItem::action(
+                    format!("ctx-add-col:{}", col.name),
+                    fmt_ctx_add_to_collection(lang, &col.name),
+                ));
+            }
+        }
+
+        items.push(ContextMenuItem::divider());
+        items.push(
+            ContextMenuItem::danger("ctx-trash", tr(lang, StrKey::CtxMoveToTrash))
+                .shortcut("Del")
+                .disabled(is_system),
+        );
+
+        let candidates = self.collect_context_search_candidates();
+        let target_family = family;
+        let weak_select = cx.entity().downgrade();
+        let weak_jump = cx.entity().downgrade();
+        let weak_dismiss = cx.entity().downgrade();
+        let return_focus = Some(self.root_focus.clone());
+
+        let menu = cx.new(|cx| {
+            ContextMenu::new("family-context-menu", anchor, items, window, cx)
+                .language(lang)
+                .search_candidates(candidates)
+                .return_focus(return_focus)
+                .on_select(move |action_id, window, cx| {
+                    let action_str = action_id.to_string();
+                    let fam = target_family.clone();
+                    let _ = weak_select.update(cx, |this, cx| {
+                        this.execute_context_menu_action(&action_str, &fam, is_active, window, cx);
+                    });
+                })
+                .on_jump_family(move |jump_fam, window, cx| {
+                    let jump_owned = jump_fam.to_owned();
+                    let _ = weak_jump.update(cx, |this, cx| {
+                        this.jump_to_family(jump_owned, window, cx);
+                    });
+                })
+                .on_dismiss(move |_, cx| {
+                    let _ = weak_dismiss.update(cx, |this, cx| {
+                        this.context_menu = None;
+                        cx.notify();
+                    });
+                })
+        });
+
+        self.context_menu = Some(menu);
+        cx.notify();
+    }
+
+    fn execute_context_menu_action(
+        &mut self,
+        action_id: &str,
+        family: &str,
+        currently_active: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(col_name) = action_id.strip_prefix("ctx-add-col:") {
+            self.add_family_to_collection(col_name.to_owned(), family.to_owned(), cx);
+            return;
+        }
+        match action_id {
+            "ctx-toggle-activate" => {
+                self.toggle_family_activation(
+                    family.to_owned(),
+                    currently_active,
+                    ActivationMode::Persistent,
+                    cx,
+                );
+            }
+            "ctx-session-activate" => {
+                self.toggle_family_activation(
+                    family.to_owned(),
+                    false,
+                    ActivationMode::Session,
+                    cx,
+                );
+            }
+            "ctx-favorite" => {
+                self.toggle_family_favorite(family.to_owned(), cx);
+            }
+            "ctx-compare" => {
+                self.toggle_compare_family(family.to_owned(), cx);
+            }
+            "ctx-open-detail" => {
+                self.open_detail_panel(family.to_owned(), window, cx);
+            }
+            "ctx-trash" => {
+                move_families_to_trash(self, vec![family.to_owned()], cx);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn jump_to_family(&mut self, family: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_state.open {
+            close_settings(self, window, cx);
+        }
+        self.compare_state.active = false;
+        let visible_idx = self
+            .families
+            .iter()
+            .position(|f| f.family.eq_ignore_ascii_case(&family));
+        if visible_idx.is_none() {
+            self.nav = Nav::Library;
+            self.active_collection_filter = None;
+            self.active_tag_filter = None;
+            self.search_query.clear();
+            self.search.update(cx, |s, cx| s.set_value("", window, cx));
+            self.filter_state.clear_filters();
+            self.reload_cached();
+            self.preview_cache.bump_generation();
+        }
+        if let Some(idx) = self
+            .families
+            .iter()
+            .position(|f| f.family.eq_ignore_ascii_case(&family))
+        {
+            let exact = self.families[idx].family.clone();
+            self.selected_families.clear();
+            self.selected_families.insert(exact.clone());
+            self.selected_family = Some(exact.clone());
+            self.selection_anchor = Some(exact.clone());
+            self.scroll_to_family_index(idx);
+            open_detail_for_family(self, &exact, window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn scroll_to_family_index(&self, idx: usize) {
+        match self.view_mode {
+            ViewMode::Grid => {
+                let cols = font_grid::grid_columns(self.detail_state.detail.is_some());
+                let row = idx / cols;
+                self.grid_scroll_handle
+                    .scroll_to_item(row, ScrollStrategy::Nearest);
+            }
+            ViewMode::List => {
+                self.list_scroll_handle
+                    .scroll_to_item(idx, ScrollStrategy::Nearest);
+            }
+            ViewMode::Specimen => {
+                let row = idx / SPECIMEN_WALL_COLS;
+                self.specimen_scroll_handle
+                    .scroll_to_item(row, ScrollStrategy::Nearest);
+            }
+        }
+    }
+
+    fn is_text_input_focused(&self, window: &Window, cx: &App) -> bool {
+        [
+            &self.search,
+            &self.preview_input,
+            &self.contains_chars_input,
+            &self.opentype_feature_input,
+            &self.modal_input,
+            &self.detail_state.note_input,
+            &self.command_palette.input,
+            &self.settings_state.search_input,
+            &self.settings_state.port_input,
+            &self.settings_state.add_client_input,
+            &self.settings_state.audit_action_input,
+            &self.settings_state.audit_client_input,
+        ]
+        .iter()
+        .any(|input| input.focus_handle(cx).is_focused(window))
+    }
+
+    fn selected_target_families(&self) -> Vec<String> {
+        let mut targets: Vec<String> = self
+            .families
+            .iter()
+            .filter(|f| self.selected_families.contains(&f.family))
+            .map(|f| f.family.clone())
+            .collect();
+        if targets.is_empty()
+            && let Some(ref single) = self.selected_family
+        {
+            targets.push(single.clone());
+        }
+        targets
+    }
+
+    pub fn activate_selected_families(&mut self, mode: ActivationMode, cx: &mut Context<Self>) {
+        let targets = self.selected_target_families();
+        if targets.len() <= 1 {
+            if let Some(fam) = targets.into_iter().next() {
+                self.toggle_family_activation(fam, false, mode, cx);
+            }
+        } else {
+            self.batch_set_activation(true, mode, cx);
+        }
+    }
+
+    pub fn deactivate_selected_families(&mut self, cx: &mut Context<Self>) {
+        let targets = self.selected_target_families();
+        if targets.len() <= 1 {
+            if let Some(fam) = targets.into_iter().next() {
+                self.toggle_family_activation(fam, true, ActivationMode::Persistent, cx);
+            }
+        } else {
+            self.batch_set_activation(false, ActivationMode::Persistent, cx);
+        }
+    }
+
+    pub fn toggle_activation_for_selection(&mut self, cx: &mut Context<Self>) {
+        let selected_summaries: Vec<FamilySummary> = self
+            .families
+            .iter()
+            .filter(|f| self.selected_families.contains(&f.family))
+            .cloned()
+            .collect();
+        let non_sys: Vec<&FamilySummary> = selected_summaries
+            .iter()
+            .filter(|f| !f.is_system())
+            .collect();
+        if non_sys.is_empty() {
+            return;
+        }
+        let any_inactive = non_sys.iter().any(|f| !f.is_active());
+        if non_sys.len() == 1 {
+            let fam = non_sys[0];
+            self.toggle_family_activation(
+                fam.family.clone(),
+                fam.is_active(),
+                ActivationMode::Persistent,
+                cx,
+            );
+        } else {
+            self.batch_set_activation(any_inactive, ActivationMode::Persistent, cx);
+        }
+    }
+
+    pub fn toggle_favorite_for_selection(&mut self, cx: &mut Context<Self>) {
+        let targets = self.selected_target_families();
+        if targets.is_empty() {
+            return;
+        }
+        let Some(ref svc) = self.service else {
+            return;
+        };
+        if targets.len() == 1 {
+            self.toggle_family_favorite(targets[0].clone(), cx);
+            return;
+        }
+        let mut toggled = 0usize;
+        for fam in &targets {
+            if svc.toggle_favorite(fam).is_ok() {
+                toggled += 1;
+            }
+        }
+        self.last_notice = Some(match self.language {
+            LanguagePref::ZhCn => format!("已切换 {toggled} 个字族的收藏状态"),
+            LanguagePref::En => format!("Toggled Favorite on {toggled} families"),
+        });
+        self.last_error = None;
+        self.reload_cached();
+        cx.notify();
+    }
+
+    fn handle_compare_shortcut(&mut self, cx: &mut Context<Self>) {
+        let Some(family) = self.selected_family.clone() else {
+            if self.compare_state.count() >= 2 {
+                self.toggle_compare_view(cx);
+            }
+            return;
+        };
+        if self.compare_state.contains(&family) && self.compare_state.count() >= 2 {
+            self.toggle_compare_view(cx);
+        } else {
+            self.toggle_compare_family(family, cx);
+        }
+    }
+
+    fn handle_delete_shortcut(&mut self, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.nav == Nav::Trash {
+            if let Some(item) = self.trash_state.trash_items.first() {
+                self.trash_state.pending_confirm = Some(TrashConfirmAction::PermanentDelete {
+                    id: item.id.clone(),
+                    family_name: item.family_name.clone(),
+                });
+                window.focus(&self.trash_state.dialog_focus, cx);
+                cx.notify();
+            }
+            return;
+        }
+        let non_sys_targets: Vec<String> = self
+            .families
+            .iter()
+            .filter(|f| self.selected_families.contains(&f.family) && !f.is_system())
+            .map(|f| f.family.clone())
+            .collect();
+        if non_sys_targets.is_empty() {
+            return;
+        }
+        if shift {
+            self.trash_state.pending_confirm = Some(TrashConfirmAction::MoveFamiliesToTrash {
+                families: non_sys_targets,
+            });
+            window.focus(&self.trash_state.dialog_focus, cx);
+            cx.notify();
+        } else {
+            move_families_to_trash(self, non_sys_targets, cx);
+        }
+    }
+
+    fn move_cursor_by_key(&mut self, key: &str, mods: Modifiers, cx: &mut Context<Self>) -> bool {
+        if self.families.is_empty() || self.nav == Nav::Trash || self.compare_state.active {
+            return false;
+        }
+        let current = self
+            .selected_family
+            .as_deref()
+            .and_then(|sel| self.families.iter().position(|f| f.family == sel));
+        let cols = match self.view_mode {
+            ViewMode::Grid => font_grid::grid_columns(self.detail_state.detail.is_some()),
+            ViewMode::List => 1,
+            ViewMode::Specimen => SPECIMEN_WALL_COLS,
+        };
+        let Some(next_idx) = compute_next_cursor_index(current, self.families.len(), cols, key)
+        else {
+            return false;
+        };
+        let next_family = self.families[next_idx].family.clone();
+
+        if mods.shift {
+            let anchor_idx = self
+                .selection_anchor
+                .as_deref()
+                .and_then(|a| self.families.iter().position(|f| f.family == a))
+                .or(current)
+                .unwrap_or(0);
+            let (lo, hi) = if anchor_idx <= next_idx {
+                (anchor_idx, next_idx)
+            } else {
+                (next_idx, anchor_idx)
+            };
+            if !mods.control {
+                self.selected_families.clear();
+            }
+            for fam in &self.families[lo..=hi] {
+                self.selected_families.insert(fam.family.clone());
+            }
+            self.selected_family = Some(next_family);
+        } else if mods.control {
+            self.selected_families.insert(next_family.clone());
+            self.selected_family = Some(next_family);
+        } else {
+            self.selected_families.clear();
+            self.selected_families.insert(next_family.clone());
+            self.selected_family = Some(next_family.clone());
+            self.selection_anchor = Some(next_family);
+        }
+
+        self.scroll_to_family_index(next_idx);
+        cx.notify();
+        true
+    }
+
+    /// Layered `Esc` dismissal order (`#13 / T12`):
+    /// Context Menu (clears search first, then closes) -> Command Palette ->
+    /// Shortcuts Modal -> Confirm Dialog / Curation Modal -> Popovers ->
+    /// Detail Panel -> Settings / Compare -> clear multi-selection -> blur input.
+    fn handle_escape_layered(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.command_palette.open {
+            close_command_palette(self, window, cx);
+            return true;
+        }
+        if self.shortcuts_modal_open {
+            self.close_shortcuts_modal(window, cx);
+            return true;
+        }
+        if self.trash_state.pending_confirm.is_some() {
+            self.trash_state.pending_confirm = None;
+            window.focus(&self.root_focus, cx);
+            cx.notify();
+            return true;
+        }
+        if self.settings_state.repair_confirm_open {
+            self.settings_state.repair_confirm_open = false;
+            cx.notify();
+            return true;
+        }
+        if self.modal_kind.is_some() {
+            self.close_curation_modal(cx);
+            window.focus(&self.root_focus, cx);
+            return true;
+        }
+        if self.filter_popover_anchor.is_some()
+            || self.sort_popover_anchor.is_some()
+            || self.trash_state.library_picker_open
+        {
+            self.close_popovers(cx);
+            self.trash_state.library_picker_open = false;
+            window.focus(&self.root_focus, cx);
+            cx.notify();
+            return true;
+        }
+        if self.detail_state.is_open() {
+            self.close_detail_panel(cx);
+            window.focus(&self.root_focus, cx);
+            return true;
+        }
+        if self.settings_state.open {
+            close_settings(self, window, cx);
+            window.focus(&self.root_focus, cx);
+            return true;
+        }
+        if self.compare_state.active {
+            self.exit_compare_view(cx);
+            window.focus(&self.root_focus, cx);
+            return true;
+        }
+        if self.selected_families.len() > 1 {
+            self.clear_multi_selection(cx);
+            return true;
+        }
+        if self.is_text_input_focused(window, cx) {
+            window.focus(&self.root_focus, cx);
+            return true;
+        }
+        false
+    }
+
+    /// Capture-phase key handler on `app-shell-root`: runs BEFORE focused child `InputState`s
+    /// so `Ctrl+K`, Command Palette navigation, Context Menu type-to-search, and layered `Esc`
+    /// always behave deterministically.
+    fn handle_root_capture_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+
+        // `Ctrl+K` ALWAYS toggles Command Palette (even inside an Input or Settings).
+        if mods.control && !mods.alt && key.eq_ignore_ascii_case("k") {
+            toggle_command_palette(self, window, cx);
+            return true;
+        }
+
+        // Command Palette owns Up/Down/Enter/Esc while open.
+        if self.command_palette.open && handle_command_palette_key(self, event, window, cx) {
+            return true;
+        }
+
+        // Context Menu owns type-to-search & Esc (first clears query, second closes).
+        if let Some(menu) = self.context_menu.clone() {
+            let handled = menu.update(cx, |m, cx| m.handle_key_from_shell(event, window, cx));
+            if handled {
+                return true;
+            }
+        }
+
+        // Shortcuts Modal closes on Esc or `?`.
+        if self.shortcuts_modal_open {
+            let is_question = key == "?"
+                || (key == "/" && mods.shift)
+                || event.keystroke.key_char.as_deref() == Some("?");
+            if key == "escape" || is_question {
+                self.close_shortcuts_modal(window, cx);
+                return true;
+            }
+            return false;
+        }
+
+        // Settings capture shortcuts (Ctrl+F, search navigation, clear search on Esc).
+        if self.settings_state.open && handle_settings_capture_key_down(self, event, window, cx) {
+            return true;
+        }
+
+        // Layered Esc works even if a toolbar Input currently holds focus.
+        if key == "escape" && self.handle_escape_layered(window, cx) {
+            return true;
+        }
+
+        false
+    }
+
+    /// Bubble-phase global keyboard shortcuts (skipped while typing in any `InputState`).
+    fn handle_root_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.settings_state.open {
+            return handle_settings_key_down(self, event, window, cx);
+        }
+        if self.command_palette.open
+            || self.shortcuts_modal_open
+            || self.context_menu.is_some()
+            || self.modal_kind.is_some()
+            || self.trash_state.pending_confirm.is_some()
+        {
+            return false;
+        }
+        if self.is_text_input_focused(window, cx) {
+            return false;
+        }
+
+        let key = event.keystroke.key.as_str();
+        let key_char = event.keystroke.key_char.as_deref();
+        let mods = event.keystroke.modifiers;
+
+        let is_question = key == "?" || (key == "/" && mods.shift) || key_char == Some("?");
+        if is_question && !mods.control && !mods.alt {
+            self.toggle_shortcuts_modal(window, cx);
+            return true;
+        }
+
+        if key == "/" && !mods.control && !mods.alt && !mods.shift {
+            let handle = self.search.focus_handle(cx);
+            window.focus(&handle, cx);
+            return true;
+        }
+
+        if matches!(key, "up" | "down" | "left" | "right" | "home" | "end")
+            && self.move_cursor_by_key(key, mods, cx)
+        {
+            return true;
+        }
+
+        if !mods.control && !mods.alt {
+            match key {
+                "space" => {
+                    self.toggle_activation_for_selection(cx);
+                    return true;
+                }
+                k if k.eq_ignore_ascii_case("f") => {
+                    self.toggle_favorite_for_selection(cx);
+                    return true;
+                }
+                k if k.eq_ignore_ascii_case("c") => {
+                    self.handle_compare_shortcut(cx);
+                    return true;
+                }
+                "delete" => {
+                    self.handle_delete_shortcut(mods.shift, window, cx);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
+        false
+    }
+
+    pub fn open_detail_panel(
+        &mut self,
+        family: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_families.clear();
+        self.selected_families.insert(family.clone());
+        self.selected_family = Some(family.clone());
+        open_detail_for_family(self, &family, window, cx);
+    }
+
+    pub fn close_detail_panel(&mut self, cx: &mut Context<Self>) {
+        if self.detail_state.open_family.is_some() || self.detail_state.detail.is_some() {
+            self.detail_state.open_family = None;
+            self.detail_state.detail = None;
+            self.detail_state.resize_drag = None;
+            cx.notify();
+        }
+    }
+
+    pub fn begin_detail_resize(&mut self, start_x: f32, cx: &mut Context<Self>) {
+        self.detail_state.resize_drag = Some((start_x, self.detail_state.width));
+        cx.notify();
+    }
+
+    pub fn reset_detail_width(&mut self, cx: &mut Context<Self>) {
+        self.detail_state.resize_drag = None;
+        self.detail_state.width = DEFAULT_DETAIL_WIDTH;
+        cx.notify();
+    }
+
+    pub fn set_family_license_override(
+        &mut self,
+        family: String,
+        verdict: Option<LicenseVerdict>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ref svc) = self.service else {
+            return;
+        };
+        let lang = self.language;
+        let reason =
+            verdict.map(|_| crate::i18n::pick(lang, "用户手动设置", "Manual override").to_owned());
+        match svc.set_license_override(&family, verdict, reason) {
+            Ok(assessment) => {
+                self.last_notice = Some(if verdict.is_some() {
+                    match lang {
+                        LanguagePref::ZhCn => format!(
+                            "已手动更新「{family}」授权为：{}",
+                            assessment.verdict.as_str()
+                        ),
+                        LanguagePref::En => format!(
+                            "Updated \"{family}\" license verdict to: {}",
+                            assessment.verdict.as_str()
+                        ),
+                    }
+                } else {
+                    match lang {
+                        LanguagePref::ZhCn => format!("已恢复「{family}」自动授权判定"),
+                        LanguagePref::En => {
+                            format!("Restored automatic license verdict for \"{family}\"")
+                        }
+                    }
+                });
+                self.last_error = None;
+                self.reload_cached();
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_family_tag(
+        &mut self,
+        family: String,
+        tag_name: String,
+        currently_attached: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ref svc) = self.service else {
+            return;
+        };
+        let res = if currently_attached {
+            svc.detach_tag(&family, &tag_name)
+        } else {
+            svc.attach_tag(&family, &tag_name)
+        };
+        match res {
+            Ok(_) => {
+                self.last_error = None;
+                self.reload_cached();
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn cycle_specimen_face(
+        &mut self,
+        family: String,
+        face_count: usize,
+        step: isize,
+        cx: &mut Context<Self>,
+    ) {
+        self.specimen_state.cycle_face(&family, face_count, step);
+        self.preview_cache.bump_generation();
+        cx.notify();
+    }
+
+    pub fn adjust_specimen_card_size(
+        &mut self,
+        family: String,
+        delta_px: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.specimen_state
+            .adjust_font_size(&family, self.preview_size, delta_px);
+        self.preview_cache.bump_generation();
+        cx.notify();
+    }
+
+    pub fn reset_specimen_card_size(&mut self, family: String, cx: &mut Context<Self>) {
+        self.specimen_state.reset_font_size(&family);
+        self.preview_cache.bump_generation();
+        cx.notify();
+    }
+
+    pub fn is_in_compare(&self, family: &str) -> bool {
+        self.compare_state.contains(family)
+    }
+
+    pub fn toggle_compare_family(&mut self, family: String, cx: &mut Context<Self>) {
+        let lang = self.language;
+        match self.compare_state.toggle_family(family.clone()) {
+            CompareToggleOutcome::Added => {
+                let count = self.compare_state.count();
+                self.last_notice = Some(match lang {
+                    LanguagePref::ZhCn => {
+                        format!("已将「{family}」加入对比（{count}/{MAX_COMPARE_FAMILIES}）")
+                    }
+                    LanguagePref::En => {
+                        format!("Added \"{family}\" to Compare ({count}/{MAX_COMPARE_FAMILIES})")
+                    }
+                });
+                self.last_error = None;
+            }
+            CompareToggleOutcome::Removed => {
+                self.last_notice = Some(match lang {
+                    LanguagePref::ZhCn => format!("已将「{family}」移出对比"),
+                    LanguagePref::En => format!("Removed \"{family}\" from Compare"),
+                });
+                self.last_error = None;
+            }
+            CompareToggleOutcome::LimitReached => {
+                self.last_notice = Some(match lang {
+                    LanguagePref::ZhCn => {
+                        format!("最多同时对比 {MAX_COMPARE_FAMILIES} 个字族，请先移除一个后再添加")
+                    }
+                    LanguagePref::En => format!(
+                        "Compare supports up to {MAX_COMPARE_FAMILIES} families — remove one first"
+                    ),
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn add_compare_family(&mut self, family: String, cx: &mut Context<Self>) {
+        let lang = self.language;
+        match self.compare_state.add_family(family.clone()) {
+            CompareToggleOutcome::Added => {
+                let count = self.compare_state.count();
+                self.last_notice = Some(match lang {
+                    LanguagePref::ZhCn => {
+                        format!("已将「{family}」加入对比（{count}/{MAX_COMPARE_FAMILIES}）")
+                    }
+                    LanguagePref::En => {
+                        format!("Added \"{family}\" to Compare ({count}/{MAX_COMPARE_FAMILIES})")
+                    }
+                });
+                self.last_error = None;
+            }
+            CompareToggleOutcome::LimitReached => {
+                self.last_notice = Some(match lang {
+                    LanguagePref::ZhCn => format!("最多同时对比 {MAX_COMPARE_FAMILIES} 个字族"),
+                    LanguagePref::En => {
+                        format!("Compare supports up to {MAX_COMPARE_FAMILIES} families")
+                    }
+                });
+            }
+            CompareToggleOutcome::Removed => {}
+        }
+        cx.notify();
+    }
+
+    pub fn remove_compare_family(&mut self, family: String, cx: &mut Context<Self>) {
+        if self.compare_state.remove_family(&family) {
+            self.last_notice = Some(match self.language {
+                LanguagePref::ZhCn => format!("已将「{family}」移出对比"),
+                LanguagePref::En => format!("Removed \"{family}\" from Compare"),
+            });
+            cx.notify();
+        }
+    }
+
+    pub fn clear_compare_families(&mut self, cx: &mut Context<Self>) {
+        self.compare_state.clear();
+        self.last_notice = Some(
+            crate::i18n::pick(self.language, "已清空对比列表", "Cleared Compare list").to_owned(),
+        );
+        cx.notify();
+    }
+
+    pub fn toggle_compare_view(&mut self, cx: &mut Context<Self>) {
+        self.compare_state.active = !self.compare_state.active;
+        if self.compare_state.active && self.nav == Nav::Trash {
+            self.nav = Nav::Library;
+        }
+        self.preview_cache.bump_generation();
+        cx.notify();
+    }
+
+    pub fn exit_compare_view(&mut self, cx: &mut Context<Self>) {
+        if self.compare_state.active {
+            self.compare_state.active = false;
+            self.preview_cache.bump_generation();
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_family_activation(
+        &mut self,
+        family: String,
+        currently_active: bool,
+        mode: ActivationMode,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ref svc) = self.service else {
+            return;
+        };
+        let lang = self.language;
+        let targets = [family];
+        let res = if currently_active {
+            svc.deactivate_fonts(&targets).map(|r| {
+                if !r.skipped_system.is_empty() {
+                    Some(match lang {
+                        LanguagePref::ZhCn => {
+                            format!("已跳过 {} 个系统字体（只读保护）", r.skipped_system.len())
+                        }
+                        LanguagePref::En => format!(
+                            "Skipped {} System font(s) (read-only)",
+                            r.skipped_system.len()
+                        ),
+                    })
+                } else {
+                    None
+                }
+            })
+        } else {
+            svc.activate_fonts(&targets, mode).map(|r| {
+                if !r.skipped_system.is_empty() {
+                    Some(match lang {
+                        LanguagePref::ZhCn => {
+                            format!("已跳过 {} 个系统字体（只读保护）", r.skipped_system.len())
+                        }
+                        LanguagePref::En => format!(
+                            "Skipped {} System font(s) (read-only)",
+                            r.skipped_system.len()
+                        ),
+                    })
+                } else if matches!(mode, ActivationMode::Session) && r.changed {
+                    Some(
+                        crate::i18n::pick(
+                            lang,
+                            "已启用会话激活（退出应用自动卸载）",
+                            "Session activation enabled (unloads on exit)",
+                        )
+                        .to_owned(),
+                    )
+                } else {
+                    None
+                }
+            })
+        };
+        match res {
+            Ok(notice) => {
+                self.last_notice = notice;
+                self.last_error = None;
+                self.reload_cached();
+                self.refresh_tray_snapshot(cx);
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn batch_set_activation(
+        &mut self,
+        activate: bool,
+        mode: ActivationMode,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ref svc) = self.service else {
+            return;
+        };
+        let targets: Vec<String> = self
+            .families
+            .iter()
+            .filter(|f| self.selected_families.contains(&f.family))
+            .map(|f| f.family.clone())
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let lang = self.language;
+        let res = if activate {
+            svc.activate_fonts(&targets, mode).map(|r| match lang {
+                LanguagePref::ZhCn => format!(
+                    "批量激活完成：{} 项生效，{} 项已激活，{} 项系统跳过",
+                    r.activated.len(),
+                    r.already_active.len(),
+                    r.skipped_system.len()
+                ),
+                LanguagePref::En => format!(
+                    "Batch activate: {} activated, {} already active, {} System skipped",
+                    r.activated.len(),
+                    r.already_active.len(),
+                    r.skipped_system.len()
+                ),
+            })
+        } else {
+            svc.deactivate_fonts(&targets).map(|r| match lang {
+                LanguagePref::ZhCn => format!(
+                    "批量停用完成：{} 项停用，{} 项已停用，{} 项系统跳过",
+                    r.deactivated.len(),
+                    r.already_inactive.len(),
+                    r.skipped_system.len()
+                ),
+                LanguagePref::En => format!(
+                    "Batch deactivate: {} deactivated, {} already inactive, {} System skipped",
+                    r.deactivated.len(),
+                    r.already_inactive.len(),
+                    r.skipped_system.len()
+                ),
+            })
+        };
+        match res {
+            Ok(msg) => {
+                self.last_notice = Some(msg);
+                self.last_error = None;
+                self.reload_cached();
+                self.refresh_tray_snapshot(cx);
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn clear_multi_selection(&mut self, cx: &mut Context<Self>) {
+        self.selected_families.clear();
+        if let Some(ref f) = self.selected_family {
+            self.selected_families.insert(f.clone());
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_family_favorite(&mut self, family: String, cx: &mut Context<Self>) {
+        let Some(ref svc) = self.service else {
+            return;
+        };
+        let lang = self.language;
+        match svc.toggle_favorite(&family) {
+            Ok(updated) => {
+                self.last_notice = Some(match (lang, updated.favorite) {
+                    (LanguagePref::ZhCn, true) => format!("已收藏字族「{}」", updated.family),
+                    (LanguagePref::ZhCn, false) => format!("已取消收藏「{}」", updated.family),
+                    (LanguagePref::En, true) => format!("Favorited \"{}\"", updated.family),
+                    (LanguagePref::En, false) => format!("Unfavorited \"{}\"", updated.family),
+                });
+                self.last_error = None;
+                self.reload_cached();
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub fn set_family_rating(&mut self, family: String, rating: u8, cx: &mut Context<Self>) {
+        let Some(ref svc) = self.service else {
+            return;
+        };
+        match svc.set_rating(&family, rating) {
+            Ok(_) => {
+                self.last_error = None;
+                self.reload_cached();
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub fn set_family_note(&mut self, family: String, note: String, cx: &mut Context<Self>) {
+        let Some(ref svc) = self.service else {
+            return;
+        };
+        match svc.set_note(&family, &note) {
+            Ok(_) => {
+                self.last_notice = Some(
+                    crate::i18n::pick(self.language, "已更新字族备注", "Updated family note")
+                        .to_owned(),
+                );
+                self.last_error = None;
+                self.reload_cached();
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn open_curation_modal(
+        &mut self,
+        kind: CurationModalKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let lang = self.language;
+        self.modal_kind = Some(kind);
+        self.modal_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(kind.placeholder(lang)));
+        cx.notify();
+    }
+
+    pub fn close_curation_modal(&mut self, cx: &mut Context<Self>) {
+        self.modal_kind = None;
+        cx.notify();
+    }
+
+    pub fn set_modal_tag_color(&mut self, color: TagColorKey, cx: &mut Context<Self>) {
+        self.modal_tag_color = color;
+        cx.notify();
+    }
+
+    pub fn confirm_curation_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(kind) = self.modal_kind else {
+            return;
+        };
+        let lang = self.language;
+        let name = self.modal_input.read(cx).value().trim().to_owned();
+        if name.is_empty() {
+            self.last_error =
+                Some(crate::i18n::pick(lang, "名称不能为空", "Name cannot be empty").to_owned());
+            cx.notify();
+            return;
+        }
+        let Some(ref svc) = self.service else {
+            return;
+        };
+        let res = match kind {
+            CurationModalKind::CreateCollection => {
+                svc.create_collection(&name, None).map(|c| match lang {
+                    LanguagePref::ZhCn => format!("已创建分组「{}」", c.name),
+                    LanguagePref::En => format!("Created Collection \"{}\"", c.name),
+                })
+            }
+            CurationModalKind::CreateTag => {
+                svc.create_tag(&name, self.modal_tag_color)
+                    .map(|t| match lang {
+                        LanguagePref::ZhCn => format!("已创建标签「{}」", t.name),
+                        LanguagePref::En => format!("Created Tag \"{}\"", t.name),
+                    })
+            }
+            CurationModalKind::TakeSnapshot => {
+                svc.take_snapshot(&name, None, None)
+                    .map(|r| match (lang, r.overwritten) {
+                        (LanguagePref::ZhCn, true) => format!(
+                            "已覆盖快照「{}」（{} 个字重）",
+                            r.snapshot.name, r.snapshot.face_count
+                        ),
+                        (LanguagePref::ZhCn, false) => format!(
+                            "已保存快照「{}」（{} 个字重）",
+                            r.snapshot.name, r.snapshot.face_count
+                        ),
+                        (LanguagePref::En, true) => format!(
+                            "Overwrote Snapshot \"{}\" ({} face(s))",
+                            r.snapshot.name, r.snapshot.face_count
+                        ),
+                        (LanguagePref::En, false) => format!(
+                            "Saved Snapshot \"{}\" ({} face(s))",
+                            r.snapshot.name, r.snapshot.face_count
+                        ),
+                    })
+            }
+            CurationModalKind::TakePartialSnapshot => {
+                let selected: Vec<String> = self
+                    .families
+                    .iter()
+                    .filter(|f| self.selected_families.contains(&f.family))
+                    .map(|f| f.family.clone())
+                    .collect();
+                svc.take_snapshot(&name, Some(&selected), None).map(|r| {
+                    match (lang, r.overwritten) {
+                        (LanguagePref::ZhCn, true) => format!(
+                            "已覆盖部分快照「{}」（{} 个字重）",
+                            r.snapshot.name, r.snapshot.face_count
+                        ),
+                        (LanguagePref::ZhCn, false) => format!(
+                            "已保存部分快照「{}」（{} 个字重）",
+                            r.snapshot.name, r.snapshot.face_count
+                        ),
+                        (LanguagePref::En, true) => format!(
+                            "Overwrote partial Snapshot \"{}\" ({} face(s))",
+                            r.snapshot.name, r.snapshot.face_count
+                        ),
+                        (LanguagePref::En, false) => format!(
+                            "Saved partial Snapshot \"{}\" ({} face(s))",
+                            r.snapshot.name, r.snapshot.face_count
+                        ),
+                    }
+                })
+            }
+        };
+        match res {
+            Ok(msg) => {
+                self.modal_kind = None;
+                self.last_notice = Some(msg);
+                self.last_error = None;
+                self.reload_cached();
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn add_family_to_collection(
+        &mut self,
+        collection_name: String,
+        family: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ref svc) = self.service else {
+            return;
+        };
+        let lang = self.language;
+        match svc.add_to_collection(&collection_name, &family) {
+            Ok(col) => {
+                self.last_notice = Some(match lang {
+                    LanguagePref::ZhCn => format!("已将「{family}」加入分组「{}」", col.name),
+                    LanguagePref::En => {
+                        format!("Added \"{family}\" to Collection \"{}\"", col.name)
+                    }
+                });
+                self.last_error = None;
+                self.reload_cached();
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_collection_filter(&mut self, collection_name: String, cx: &mut Context<Self>) {
+        if self
+            .active_collection_filter
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case(&collection_name))
+        {
+            self.active_collection_filter = None;
+        } else {
+            self.active_collection_filter = Some(collection_name);
+            self.nav = Nav::Library;
+        }
+        self.reload_cached();
+        self.preview_cache.bump_generation();
+        cx.notify();
+    }
+
+    pub fn toggle_tag_filter(&mut self, tag_name: String, cx: &mut Context<Self>) {
+        if self
+            .active_tag_filter
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case(&tag_name))
+        {
+            self.active_tag_filter = None;
+        } else {
+            self.active_tag_filter = Some(tag_name);
+            self.nav = Nav::Library;
+        }
+        self.reload_cached();
+        self.preview_cache.bump_generation();
+        cx.notify();
+    }
+
+    pub fn apply_collection(
+        &mut self,
+        collection_name: String,
+        mode: SnapshotApplyMode,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ref svc) = self.service else {
+            return;
+        };
+        let lang = self.language;
+        let res = match mode {
+            SnapshotApplyMode::Switch => svc.switch_collection(&collection_name),
+            SnapshotApplyMode::Merge => svc.merge_collection(&collection_name),
+        };
+        match res {
+            Ok(r) => {
+                let msg = match lang {
+                    LanguagePref::ZhCn => {
+                        let safety_suffix = r
+                            .safety_snapshot
+                            .as_deref()
+                            .map(|s| format!("（已自动保存安全快照：{s}）"))
+                            .unwrap_or_default();
+                        format!(
+                            "分组「{}」已{}：激活 {}、停用 {}{}",
+                            r.collection,
+                            if mode == SnapshotApplyMode::Switch {
+                                "切换"
+                            } else {
+                                "合并"
+                            },
+                            r.activated.len(),
+                            r.deactivated.len(),
+                            safety_suffix
+                        )
+                    }
+                    LanguagePref::En => {
+                        let safety_suffix = r
+                            .safety_snapshot
+                            .as_deref()
+                            .map(|s| format!(" (Safety snapshot: {s})"))
+                            .unwrap_or_default();
+                        format!(
+                            "Collection \"{}\" {}: {} activated, {} deactivated{}",
+                            r.collection,
+                            if mode == SnapshotApplyMode::Switch {
+                                "switched"
+                            } else {
+                                "merged"
+                            },
+                            r.activated.len(),
+                            r.deactivated.len(),
+                            safety_suffix
+                        )
+                    }
+                };
+                self.last_notice = Some(msg);
+                self.last_error = None;
+                self.reload_cached();
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn delete_collection(&mut self, collection_name: String, cx: &mut Context<Self>) {
+        let Some(ref svc) = self.service else {
+            return;
+        };
+        match svc.delete_collection(&collection_name) {
+            Ok(()) => {
+                if self
+                    .active_collection_filter
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(&collection_name))
+                {
+                    self.active_collection_filter = None;
+                }
+                self.last_notice = Some(match self.language {
+                    LanguagePref::ZhCn => format!("已删除分组「{collection_name}」"),
+                    LanguagePref::En => format!("Deleted Collection \"{collection_name}\""),
+                });
+                self.last_error = None;
+                self.reload_cached();
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn apply_snapshot(
+        &mut self,
+        snapshot_name: String,
+        mode: SnapshotApplyMode,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ref svc) = self.service else {
+            return;
+        };
+        let lang = self.language;
+        match svc.apply_snapshot(&snapshot_name, mode) {
+            Ok(r) => {
+                let msg = match lang {
+                    LanguagePref::ZhCn => {
+                        let safety_suffix = r
+                            .safety_snapshot
+                            .as_deref()
+                            .map(|s| format!("（已自动保存安全快照：{s}）"))
+                            .unwrap_or_default();
+                        format!(
+                            "快照「{}」已{}：激活 {}、停用 {}、缺失 {}{}",
+                            r.snapshot,
+                            if mode == SnapshotApplyMode::Switch {
+                                "切换"
+                            } else {
+                                "合并"
+                            },
+                            r.activated.len(),
+                            r.deactivated.len(),
+                            r.missing_files.len(),
+                            safety_suffix
+                        )
+                    }
+                    LanguagePref::En => {
+                        let safety_suffix = r
+                            .safety_snapshot
+                            .as_deref()
+                            .map(|s| format!(" (Safety snapshot: {s})"))
+                            .unwrap_or_default();
+                        format!(
+                            "Snapshot \"{}\" {}: {} activated, {} deactivated, {} missing{}",
+                            r.snapshot,
+                            if mode == SnapshotApplyMode::Switch {
+                                "switched"
+                            } else {
+                                "merged"
+                            },
+                            r.activated.len(),
+                            r.deactivated.len(),
+                            r.missing_files.len(),
+                            safety_suffix
+                        )
+                    }
+                };
+                self.last_notice = Some(msg);
+                self.last_error = None;
+                self.reload_cached();
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn delete_snapshot(&mut self, snapshot_name: String, cx: &mut Context<Self>) {
+        let Some(ref svc) = self.service else {
+            return;
+        };
+        match svc.delete_snapshot(&snapshot_name) {
+            Ok(deleted) => {
+                self.last_notice = Some(match self.language {
+                    LanguagePref::ZhCn => format!("已删除快照「{}」", deleted.name),
+                    LanguagePref::En => format!("Deleted Snapshot \"{}\"", deleted.name),
+                });
+                self.last_error = None;
+                self.reload_cached();
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn trigger_import_snapshot_json(&mut self, cx: &mut Context<Self>) {
+        let Some(svc) = self.service.clone() else {
+            return;
+        };
+        let lang = self.language;
+        let title = crate::i18n::pick(lang, "导入快照 JSON 文件", "Import Snapshot JSON");
+        let filter_label = crate::i18n::pick(lang, "JSON 快照文件", "JSON Snapshot");
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .set_title(title)
+                        .add_filter(filter_label, &["json"])
+                        .pick_file()
+                })
+                .await;
+            let Some(path) = picked else {
+                return;
+            };
+            let res = cx
+                .background_executor()
+                .spawn(async move { svc.import_snapshot_json(&path) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                match res {
+                    Ok(imported) => {
+                        let msg = match shell.language() {
+                            LanguagePref::ZhCn => format!(
+                                "已导入快照「{}」（{} 个字重）",
+                                imported.snapshot.name, imported.snapshot.face_count
+                            ),
+                            LanguagePref::En => format!(
+                                "Imported Snapshot \"{}\" ({} face(s))",
+                                imported.snapshot.name, imported.snapshot.face_count
+                            ),
+                        };
+                        shell.last_notice = Some(msg);
+                        shell.last_error = None;
+                        shell.reload_cached();
+                    }
+                    Err(err) => {
+                        shell.last_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_export_snapshot_json(&mut self, snapshot_name: String, cx: &mut Context<Self>) {
+        let Some(svc) = self.service.clone() else {
+            return;
+        };
+        let lang = self.language;
+        let title = crate::i18n::pick(lang, "导出快照为 JSON 文件", "Export Snapshot as JSON");
+        let filter_label = crate::i18n::pick(lang, "JSON 快照文件", "JSON Snapshot");
+        let default_file = format!(
+            "{}.json",
+            snapshot_name
+                .chars()
+                .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                })
+                .collect::<String>()
+        );
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .set_title(title)
+                        .set_file_name(&default_file)
+                        .add_filter(filter_label, &["json"])
+                        .save_file()
+                })
+                .await;
+            let Some(path) = picked else {
+                return;
+            };
+            let name_for_task = snapshot_name.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { svc.export_snapshot_json(&name_for_task, &path) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                match res {
+                    Ok(exported) => {
+                        let msg = match shell.language() {
+                            LanguagePref::ZhCn => format!(
+                                "已导出快照「{}」（{} 个字重）",
+                                exported.name, exported.face_count
+                            ),
+                            LanguagePref::En => format!(
+                                "Exported Snapshot \"{}\" ({} face(s))",
+                                exported.name, exported.face_count
+                            ),
+                        };
+                        shell.last_notice = Some(msg);
+                        shell.last_error = None;
+                    }
+                    Err(err) => {
+                        shell.last_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        if self.view_mode != mode || self.compare_state.active {
+            self.view_mode = mode;
+            self.compare_state.active = false;
+            self.preview_cache.bump_generation();
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_filter_popover(
+        &mut self,
+        click_pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sort_popover_anchor = None;
+        if self.filter_popover_anchor.is_some() {
+            self.filter_popover_anchor = None;
+        } else {
+            self.filter_popover_anchor = Some(Point::new(click_pos.x, click_pos.y + px(16.)));
+            window.focus(&self.filter_popover_focus, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_sort_popover(
+        &mut self,
+        click_pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.filter_popover_anchor = None;
+        if self.sort_popover_anchor.is_some() {
+            self.sort_popover_anchor = None;
+        } else {
+            self.sort_popover_anchor = Some(Point::new(click_pos.x, click_pos.y + px(16.)));
+            window.focus(&self.sort_popover_focus, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn close_popovers(&mut self, cx: &mut Context<Self>) {
+        if self.filter_popover_anchor.is_some() || self.sort_popover_anchor.is_some() {
+            self.filter_popover_anchor = None;
+            self.sort_popover_anchor = None;
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_format_filter(&mut self, fmt: FontFormat, cx: &mut Context<Self>) {
+        self.filter_state.format = if self.filter_state.format == Some(fmt) {
+            None
+        } else {
+            Some(fmt)
+        };
+        self.reload_cached();
+        self.preview_cache.bump_generation();
+        cx.notify();
+    }
+
+    pub fn toggle_variable_filter(&mut self, cx: &mut Context<Self>) {
+        self.filter_state.variable_only = !self.filter_state.variable_only;
+        self.reload_cached();
+        self.preview_cache.bump_generation();
+        cx.notify();
+    }
+
+    pub fn toggle_script_filter(&mut self, script: &'static str, cx: &mut Context<Self>) {
+        let already = self
+            .filter_state
+            .script
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case(script));
+        self.filter_state.script = if already {
+            None
+        } else {
+            Some(script.to_owned())
+        };
+        self.reload_cached();
+        self.preview_cache.bump_generation();
+        cx.notify();
+    }
+
+    pub fn toggle_license_filter(&mut self, license: LicenseFilter, cx: &mut Context<Self>) {
+        self.filter_state.license = if self.filter_state.license == Some(license) {
+            None
+        } else {
+            Some(license)
+        };
+        self.reload_cached();
+        self.preview_cache.bump_generation();
+        cx.notify();
+    }
+
+    pub fn set_sort_order(&mut self, order: SortOrder, cx: &mut Context<Self>) {
+        self.filter_state.sort = order;
+        self.sort_popover_anchor = None;
+        self.reload_cached();
+        self.preview_cache.bump_generation();
+        cx.notify();
+    }
+
+    pub fn clear_all_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter_state.clear_filters();
+        self.contains_chars_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.opentype_feature_input
+            .update(cx, |state, cx| state.set_value("", window, cx));
+        self.reload_cached();
+        self.preview_cache.bump_generation();
+        cx.notify();
+    }
+
+    /// Resolve effective Preview text: user input if non-empty, otherwise script-aware default.
+    pub fn effective_preview_text(&self, family: &FamilySummary) -> String {
+        let trimmed = self.preview_text.trim();
+        if !trimmed.is_empty() && trimmed != STOCK_MIXED_PREVIEW_TEXT {
+            return trimmed.to_owned();
+        }
+        if family.localized_family.is_some() {
+            DEFAULT_CJK_PREVIEW_TEXT.to_owned()
+        } else {
+            DEFAULT_LATIN_PREVIEW_TEXT.to_owned()
+        }
+    }
+
+    fn apply_zoom_delta(&mut self, delta_px: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let next = (self.preview_size + delta_px)
+            .round()
+            .clamp(MIN_PREVIEW_SIZE, MAX_PREVIEW_SIZE);
+        if (next - self.preview_size).abs() >= 0.5 {
+            self.preview_size = next;
+            self.size_slider
+                .update(cx, |slider, cx| slider.set_value(next, window, cx));
+            self.preview_cache.bump_generation();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn service_arc(&self) -> Option<Arc<FontService>> {
+        self.service.clone()
+    }
+
+    pub(crate) fn set_notice(&mut self, msg: Option<String>) {
+        self.last_notice = msg;
+    }
+
+    pub(crate) fn set_error(&mut self, msg: Option<String>) {
+        self.last_error = msg;
+    }
+
+    pub(crate) fn last_notice(&self) -> Option<&str> {
+        self.last_notice.as_deref()
+    }
+
+    pub(crate) fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    pub(crate) fn http_running_port(&self) -> Option<u16> {
+        self.http_server.as_ref().map(|h| h.port())
+    }
+
+    /// Synchronize the live `127.0.0.1` [`HttpServerHandle`] against persisted `config.json`.
+    ///
+    /// Starts, stops, or restarts the server immediately, bridging external mutations back to
+    /// GPUI via a single event-driven channel (zero idle polling timers).
+    pub(crate) fn sync_http_server(&mut self, cx: &mut Context<Self>) {
+        let was_running = self.http_server.take().is_some();
+        let Some(svc) = self.service.clone() else {
+            cx.notify();
+            return;
+        };
+        let mut http_cfg = svc.config().http_api;
+        if !http_cfg.enabled {
+            if was_running {
+                self.last_notice = Some(
+                    crate::i18n::pick(
+                        self.language,
+                        "已停止本地 127.0.0.1 HTTP API 服务",
+                        "Stopped local 127.0.0.1 HTTP API server",
+                    )
+                    .to_owned(),
+                );
+                self.last_error = None;
+            }
+            cx.notify();
+            return;
+        }
+
+        let token = match http_cfg
+            .token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(existing) => existing.to_owned(),
+            None => {
+                let generated = generate_bearer_token();
+                http_cfg.token = Some(generated.clone());
+                let _ = svc.update_http_api_config(http_cfg.clone());
+                generated
+            }
+        };
+
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let rx = Arc::new(std::sync::Mutex::new(rx));
+        match HttpServerHandle::start(
+            Arc::clone(&svc),
+            http_cfg.port,
+            token,
+            Arc::new(move || {
+                let _ = tx.send(());
+            }),
+        ) {
+            Ok(handle) => {
+                let bound_port = handle.port();
+                self.http_server = Some(handle);
+                self.last_notice = Some(match self.language {
+                    LanguagePref::ZhCn => {
+                        format!("本地 HTTP API 与 Streamable MCP 已监听 127.0.0.1:{bound_port}")
+                    }
+                    LanguagePref::En => {
+                        format!(
+                            "Local HTTP API & Streamable MCP listening on 127.0.0.1:{bound_port}"
+                        )
+                    }
+                });
+                self.last_error = None;
+
+                cx.spawn(async move |this, cx| {
+                    loop {
+                        let rx_clone = Arc::clone(&rx);
+                        let got_event = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let guard = rx_clone.lock().ok()?;
+                                guard.recv().ok()?;
+                                while guard.try_recv().is_ok() {}
+                                Some(())
+                            })
+                            .await;
+                        if got_event.is_none() {
+                            break;
+                        }
+                        let updated = this.update(cx, |shell, cx| {
+                            shell.reload_cached();
+                            if shell.settings_state.open {
+                                refresh_audit_log(shell, cx);
+                            }
+                            shell.preview_cache.bump_generation();
+                            cx.notify();
+                        });
+                        if updated.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
+            Err(err) => {
+                http_cfg.enabled = false;
+                let _ = svc.update_http_api_config(http_cfg);
+                self.last_error = Some(match self.language {
+                    LanguagePref::ZhCn => format!("启动本地 HTTP API 失败：{err}"),
+                    LanguagePref::En => format!("Failed to start local HTTP API: {err}"),
+                });
+            }
+        }
+        self.refresh_tray_snapshot(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn bump_preview_generation(&mut self) {
+        self.preview_cache.bump_generation();
+    }
+
+    pub(crate) fn reload_cached(&mut self) {
+        let Some(ref svc) = self.service else {
+            return;
+        };
+        self.trash_state.refresh_from_service(svc);
+        match load_snapshot_filtered(
+            svc,
+            self.nav,
+            &self.search_query,
+            &self.filter_state,
+            self.active_collection_filter.as_deref(),
+            self.active_tag_filter.as_deref(),
+        ) {
+            Ok(snap) => {
+                self.status = snap.status;
+                self.scope_counts = snap.scope_counts;
+                self.families = snap.families;
+                self.collections = snap.collections;
+                self.tags = snap.tags;
+                self.snapshots = snap.snapshots;
+                self.coverage = snap.coverage;
+                if self
+                    .selected_family
+                    .as_deref()
+                    .is_none_or(|sel| !self.families.iter().any(|f| f.family == sel))
+                {
+                    self.selected_family = self.families.first().map(|f| f.family.clone());
+                }
+                self.last_error = None;
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        self.specimen_state.invalidate_face_cache();
+        self.compare_state.invalidate_cache();
+        refresh_open_detail(self);
+    }
+
+    pub fn start_background_scan(&mut self, cx: &mut Context<Self>) {
+        if self.scanning {
+            return;
+        }
+        let Some(svc) = self.service.clone() else {
+            return;
+        };
+        self.scanning = true;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let scan_res = cx
+                .background_executor()
+                .spawn(async move {
+                    let _ = svc.reconcile_startup();
+                    svc.scan()
+                })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                shell.scanning = false;
+                match scan_res {
+                    Ok(_) => {
+                        shell.reload_cached();
+                        shell.refresh_tray_snapshot(cx);
+                        shell.preview_cache.bump_generation();
+                    }
+                    Err(err) => {
+                        shell.last_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn nav_item(&self, nav: Nav, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.global::<UiTheme>().tokens;
         let selected = self.nav == nav;
         let hover = t.hover.color();
+        let count = nav.count(&self.scope_counts);
+        let label = nav.label_for(self.language);
         div()
             .id(nav.id())
+            .accessibility_id(nav.id())
+            .aria_label(label)
             .relative()
             .h(px(36.))
             .px(px(SPACE_MD))
             .flex()
             .items_center()
+            .justify_between()
             .rounded(px(theme::RADIUS_CONTROL))
             .type_body()
             .text_color(t.ink.color())
@@ -127,8 +2967,8 @@ impl AppShell {
                     div()
                         .absolute()
                         .left_0()
-                        .top(px(10.))
-                        .bottom(px(10.))
+                        .top(px(8.))
+                        .bottom(px(8.))
                         .w(px(theme::SELECTION_PILL))
                         .rounded_full()
                         .bg(t.accent.color()),
@@ -136,19 +2976,28 @@ impl AppShell {
             })
             .when(!selected, |el| el.hover(move |s| s.bg(hover)))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.nav = nav;
-                cx.notify();
+                this.select_nav(nav, cx);
             }))
-            .child(nav.label())
+            .child(div().child(label))
+            .child(
+                div()
+                    .type_meta()
+                    .text_color(t.muted.color())
+                    .child(count.to_string()),
+            )
     }
 
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let ui = cx.global::<UiTheme>();
         let t = ui.tokens;
-        let material = match ui.material {
-            Material::Mica => "Mica",
-            Material::Opaque => "不透明",
+        let lang = self.language;
+        let material = ui.material.label_for(lang);
+        let status_line = if self.scanning {
+            tr(lang, StrKey::SidebarScanning).to_owned()
+        } else {
+            fmt_status_summary(lang, self.status.total_families, self.status.total_faces)
         };
+
         let mut browse = v_flex().gap(px(2.));
         for nav in Nav::BROWSE {
             browse = browse.child(self.nav_item(nav, cx));
@@ -159,91 +3008,83 @@ impl AppShell {
             .flex_shrink_0()
             .px(px(SPACE_SM))
             .pb(px(SPACE_MD))
-            .gap(px(SPACE_LG))
+            .gap(px(SPACE_MD))
+            .child(
+                v_flex()
+                    .gap(px(SPACE_SM))
+                    .child(render_library_switcher(self, cx))
+                    .child(render_import_button(self, cx)),
+            )
             .child(browse)
             .child(
                 v_flex()
-                    .gap(px(SPACE_XS))
+                    .id("sidebar-curation-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .gap(px(SPACE_LG))
+                    .child(render_collections_section(
+                        &self.collections,
+                        self.active_collection_filter.as_deref(),
+                        lang,
+                        cx,
+                    ))
+                    .child(render_tags_section(
+                        &self.tags,
+                        self.active_tag_filter.as_deref(),
+                        lang,
+                        cx,
+                    ))
+                    .child(render_snapshots_section(
+                        &self.snapshots,
+                        !self.selected_families.is_empty(),
+                        lang,
+                        cx,
+                    )),
+            )
+            .child(self.nav_item(Nav::Trash, cx))
+            .child(
+                v_flex()
+                    .px(px(SPACE_MD))
+                    .gap(px(2.))
                     .child(
                         div()
-                            .px(px(SPACE_MD))
                             .type_meta()
                             .text_color(t.muted.color())
-                            .child("分组"),
+                            .child(status_line),
                     )
                     .child(
                         div()
-                            .px(px(SPACE_MD))
                             .type_meta()
                             .text_color(t.muted.color())
-                            .child("还没有分组"),
+                            .child(fmt_material_status(lang, material)),
                     ),
             )
-            .child(div().flex_1())
-            .child(self.nav_item(Nav::Trash, cx))
-            .child(
-                div()
-                    .px(px(SPACE_MD))
-                    .type_meta()
-                    .text_color(t.muted.color())
-                    .child(format!("材质：{material}")),
-            )
-    }
-
-    fn view_switch(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = cx.global::<UiTheme>().tokens;
-        let mut track = h_flex()
-            .p(px(2.))
-            .gap(px(2.))
-            .rounded(px(theme::RADIUS_CONTROL))
-            .bg(t.tile_bg.color())
-            .border_1()
-            .border_color(t.border.color());
-        for mode in ViewMode::ALL {
-            let selected = self.view_mode == mode;
-            let hover = t.hover.color();
-            track = track.child(
-                div()
-                    .id(mode.id())
-                    .h(px(26.))
-                    .px(px(SPACE_MD))
-                    .flex()
-                    .items_center()
-                    .rounded(px(4.))
-                    .type_body()
-                    .cursor_pointer()
-                    .text_color(if selected {
-                        t.ink.color()
-                    } else {
-                        t.muted.color()
-                    })
-                    .when(selected, |el| {
-                        el.bg(t.card_bg.color())
-                            .border_1()
-                            .border_color(t.border.color())
-                    })
-                    .when(!selected, |el| el.hover(move |s| s.bg(hover)))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.view_mode = mode;
-                        cx.notify();
-                    }))
-                    .child(mode.label()),
-            );
-        }
-        track
     }
 
     fn empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let t = cx.global::<UiTheme>().tokens;
-        let (title, body) = match self.nav {
-            Nav::Trash => (
-                "回收站是空的",
-                "移入回收站的字体会显示在这里，可以恢复或彻底删除。",
-            ),
-            _ => (
-                "还没有字体",
-                "扫描系统、用户和字体库目录的功能还在开发中，完成后字体会出现在这里。",
-            ),
+        let lang = self.language;
+        let (title, body) = if self.nav == Nav::Trash {
+            (
+                tr(lang, StrKey::EmptyTrashTitle),
+                tr(lang, StrKey::EmptyTrashBody),
+            )
+        } else if self.scanning {
+            (
+                tr(lang, StrKey::EmptyScanningTitle),
+                tr(lang, StrKey::EmptyScanningBody),
+            )
+        } else if !self.search_query.trim().is_empty() || self.filter_state.has_active_filters() {
+            (
+                tr(lang, StrKey::EmptyNoMatchTitle),
+                tr(lang, StrKey::EmptyNoMatchBody),
+            )
+        } else {
+            (
+                tr(lang, StrKey::EmptyLibraryTitle),
+                tr(lang, StrKey::EmptyLibraryBody),
+            )
         };
         v_flex()
             .flex_1()
@@ -260,19 +3101,510 @@ impl AppShell {
                     .child(body),
             )
     }
+
+    fn content_area(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.compare_state.active {
+            let inner = render_compare_view(self, window, cx);
+            return self.wrap_zoom_host(inner, cx);
+        }
+        if self.nav == Nav::Trash {
+            return render_trash_view(self, cx);
+        }
+        if self.families.is_empty() {
+            return self.empty_state(cx).into_any_element();
+        }
+        let count = self.families.len();
+        let inner = match self.view_mode {
+            ViewMode::Grid => {
+                let cols = font_grid::grid_columns(self.detail_state.detail.is_some());
+                font_grid::render_font_grid(count, cols, &self.grid_scroll_handle, cx)
+            }
+            ViewMode::List => font_list::render_font_list(count, &self.list_scroll_handle, cx),
+            ViewMode::Specimen => render_specimen_wall(count, &self.specimen_scroll_handle, cx),
+        };
+        self.wrap_zoom_host(inner, cx)
+    }
+
+    fn wrap_zoom_host(&self, inner: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+        // Ctrl + ScrollWheel adjusts live preview size smoothly within 8..=96 px.
+        div()
+            .id("content-zoom-host")
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                if !event.modifiers.control {
+                    return;
+                }
+                let delta_px = match event.delta {
+                    ScrollDelta::Lines(pt) => pt.y * 4.0,
+                    ScrollDelta::Pixels(pt) => f32::from(pt.y) / 16.0,
+                };
+                if delta_px.abs() > 0.01 {
+                    this.apply_zoom_delta(delta_px, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(inner)
+            .into_any_element()
+    }
+    fn render_batch_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
+        if self.selected_families.len() <= 1 {
+            return None;
+        }
+        let t = cx.global::<UiTheme>().tokens;
+        let hover = t.hover.color();
+        let lang = self.language;
+        let count = self.selected_families.len();
+        Some(
+            h_flex()
+                .px(px(SPACE_XL))
+                .py(px(SPACE_SM))
+                .gap(px(SPACE_SM))
+                .items_center()
+                .bg(t.bar_bg.color())
+                .border_b_1()
+                .border_color(t.divider.color())
+                .child(
+                    div()
+                        .type_body()
+                        .text_color(t.ink.color())
+                        .child(fmt_selected_families(lang, count)),
+                )
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .id("batch-activate")
+                        .accessibility_id("batch-activate")
+                        .px(px(SPACE_MD))
+                        .py(px(SPACE_XS))
+                        .rounded(px(theme::RADIUS_CONTROL))
+                        .bg(t.accent.color())
+                        .type_meta()
+                        .text_color(t.on_accent.color())
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.batch_set_activation(true, ActivationMode::Persistent, cx);
+                        }))
+                        .child(tr(lang, StrKey::BatchActivate)),
+                )
+                .child(
+                    div()
+                        .id("batch-session-activate")
+                        .accessibility_id("batch-session-activate")
+                        .px(px(SPACE_MD))
+                        .py(px(SPACE_XS))
+                        .rounded(px(theme::RADIUS_CONTROL))
+                        .bg(t.tile_bg.color())
+                        .border_1()
+                        .border_color(t.border.color())
+                        .type_meta()
+                        .text_color(t.ink.color())
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.batch_set_activation(true, ActivationMode::Session, cx);
+                        }))
+                        .child(tr(lang, StrKey::BatchSessionActivate)),
+                )
+                .child(
+                    div()
+                        .id("batch-deactivate")
+                        .accessibility_id("batch-deactivate")
+                        .px(px(SPACE_MD))
+                        .py(px(SPACE_XS))
+                        .rounded(px(theme::RADIUS_CONTROL))
+                        .bg(t.tile_bg.color())
+                        .border_1()
+                        .border_color(t.border.color())
+                        .type_meta()
+                        .text_color(t.ink.color())
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.batch_set_activation(false, ActivationMode::Persistent, cx);
+                        }))
+                        .child(tr(lang, StrKey::BatchDeactivate)),
+                )
+                .child(
+                    div()
+                        .id("batch-trash")
+                        .accessibility_id("batch-trash")
+                        .px(px(SPACE_MD))
+                        .py(px(SPACE_XS))
+                        .rounded(px(theme::RADIUS_CONTROL))
+                        .bg(t.tile_bg.color())
+                        .border_1()
+                        .border_color(t.border.color())
+                        .type_meta()
+                        .text_color(t.danger.color())
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            let targets: Vec<String> = this
+                                .families
+                                .iter()
+                                .filter(|f| this.selected_families.contains(&f.family))
+                                .map(|f| f.family.clone())
+                                .collect();
+                            move_families_to_trash(this, targets, cx);
+                        }))
+                        .child(tr(lang, StrKey::BatchMoveToTrash)),
+                )
+                .child(
+                    div()
+                        .id("batch-clear")
+                        .accessibility_id("batch-clear")
+                        .px(px(SPACE_SM))
+                        .py(px(SPACE_XS))
+                        .rounded(px(theme::RADIUS_CONTROL))
+                        .type_meta()
+                        .text_color(t.muted.color())
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.clear_multi_selection(cx);
+                        }))
+                        .child(tr(lang, StrKey::BatchClear)),
+                ),
+        )
+    }
+}
+
+/// Build an up-to-date [`TrayMenuSnapshot`] from the active opaque theme tokens & live counts.
+fn build_tray_snapshot(
+    tokens: theme::Tokens,
+    lang: LanguagePref,
+    active_count: usize,
+    session_count: usize,
+    http_running: bool,
+) -> TrayMenuSnapshot {
+    let solid = tokens.opaque();
+    TrayMenuSnapshot {
+        tooltip: tr(lang, StrKey::AppTitle).to_owned(),
+        show_window_label: tr(lang, StrKey::TrayShowWindow).to_owned(),
+        status_line: fmt_tray_status(lang, active_count, session_count),
+        http_toggle_label: if http_running {
+            tr(lang, StrKey::TrayPauseHttp).to_owned()
+        } else {
+            tr(lang, StrKey::TrayResumeHttp).to_owned()
+        },
+        quit_label: tr(lang, StrKey::TrayQuit).to_owned(),
+        palette: TrayPalette {
+            card_bg: solid.card_bg.rgb,
+            border: solid.border.rgb,
+            divider: solid.divider.rgb,
+            hover: solid.hover.rgb,
+            ink: solid.ink.rgb,
+            muted: solid.muted.rgb,
+            danger: solid.danger.rgb,
+        },
+    }
+}
+
+/// Pure cursor movement calculator for Grid (`cols=3`), Specimen (`cols=2`), and List (`cols=1`).
+pub fn compute_next_cursor_index(
+    current: Option<usize>,
+    total: usize,
+    cols: usize,
+    key: &str,
+) -> Option<usize> {
+    if total == 0 {
+        return None;
+    }
+    let step = cols.max(1);
+    let last = total - 1;
+    let cur = current.map(|i| i.min(last));
+    match key {
+        "home" => Some(0),
+        "end" => Some(last),
+        "right" => Some(cur.map_or(0, |i| (i + 1).min(last))),
+        "left" => Some(cur.map_or(0, |i| i.saturating_sub(1))),
+        "down" => Some(cur.map_or(0, |i| (i + step).min(last))),
+        "up" => Some(cur.map_or(0, |i| i.saturating_sub(step))),
+        _ => None,
+    }
+}
+
+impl Drop for AppShell {
+    fn drop(&mut self) {
+        if let Some(ref svc) = self.service {
+            let _ = svc.cleanup_session_activations();
+        }
+        self.http_server.take();
+        self.tray_handle.take();
+    }
 }
 
 impl Render for AppShell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Release GPU textures for any LRU-evicted preview bitmaps before painting this frame.
+        self.preview_cache.drain_evicted(window);
+
         let t = cx.global::<UiTheme>().tokens;
-        let title = div()
-            .type_body()
-            .text_color(t.ink.color())
-            .child("字体管理器");
+        let hover = t.hover.color();
+        let lang = self.language;
+        let settings_open = self.settings_state.open;
+        let palette_open = self.command_palette.open;
+        let shortcuts_open = self.shortcuts_modal_open;
+
+        let title_row = h_flex()
+            .items_center()
+            .gap(px(SPACE_SM))
+            .child(
+                div()
+                    .type_body()
+                    .text_color(t.ink.color())
+                    .child(tr(lang, StrKey::AppTitle)),
+            )
+            .child(
+                div()
+                    .id("titlebar-settings-toggle")
+                    .accessibility_id("titlebar-settings-toggle")
+                    .aria_label(if settings_open {
+                        tr(lang, StrKey::TitleBackToLibrary)
+                    } else {
+                        tr(lang, StrKey::TitleSettings)
+                    })
+                    .h(px(24.))
+                    .px(px(SPACE_SM))
+                    .flex()
+                    .items_center()
+                    .rounded(px(theme::RADIUS_CONTROL))
+                    .border_1()
+                    .shadow_none()
+                    .type_meta()
+                    .cursor_pointer()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .when(settings_open, |el| {
+                        el.bg(t.selection.color())
+                            .border_color(t.accent.color())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.accent_text.color())
+                    })
+                    .when(!settings_open, |el| {
+                        el.bg(t.tile_bg.color())
+                            .border_color(t.border.color())
+                            .text_color(t.ink.color())
+                            .hover(move |s| s.bg(hover))
+                    })
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        toggle_settings(this, window, cx);
+                    }))
+                    .child(if settings_open {
+                        tr(lang, StrKey::TitleBackToLibrary)
+                    } else {
+                        tr(lang, StrKey::TitleSettings)
+                    }),
+            )
+            .child(
+                div()
+                    .id("titlebar-command-palette")
+                    .accessibility_id("titlebar-command-palette")
+                    .aria_label(tr(lang, StrKey::TitleCommandPalette))
+                    .h(px(24.))
+                    .px(px(SPACE_SM))
+                    .flex()
+                    .items_center()
+                    .rounded(px(theme::RADIUS_CONTROL))
+                    .border_1()
+                    .shadow_none()
+                    .type_meta()
+                    .cursor_pointer()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .when(palette_open, |el| {
+                        el.bg(t.selection.color())
+                            .border_color(t.accent.color())
+                            .text_color(t.accent_text.color())
+                    })
+                    .when(!palette_open, |el| {
+                        el.bg(t.tile_bg.color())
+                            .border_color(t.border.color())
+                            .text_color(t.muted.color())
+                            .hover(move |s| s.bg(hover))
+                    })
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        toggle_command_palette(this, window, cx);
+                    }))
+                    .child(format!(
+                        "{} (Ctrl+K)",
+                        tr(lang, StrKey::TitleCommandPalette)
+                    )),
+            )
+            .child(
+                div()
+                    .id("titlebar-shortcuts-help")
+                    .accessibility_id("titlebar-shortcuts-help")
+                    .aria_label(tr(lang, StrKey::TitleShortcuts))
+                    .h(px(24.))
+                    .px(px(SPACE_SM))
+                    .flex()
+                    .items_center()
+                    .rounded(px(theme::RADIUS_CONTROL))
+                    .border_1()
+                    .shadow_none()
+                    .type_meta()
+                    .cursor_pointer()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .when(shortcuts_open, |el| {
+                        el.bg(t.selection.color())
+                            .border_color(t.accent.color())
+                            .text_color(t.accent_text.color())
+                    })
+                    .when(!shortcuts_open, |el| {
+                        el.bg(t.tile_bg.color())
+                            .border_color(t.border.color())
+                            .text_color(t.muted.color())
+                            .hover(move |s| s.bg(hover))
+                    })
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.toggle_shortcuts_modal(window, cx);
+                    }))
+                    .child("?"),
+            );
+
+        let command_palette_overlay = render_command_palette(self, cx);
+        let shortcuts_overlay = render_shortcuts_modal(self, cx);
+
+        if settings_open {
+            let settings_body = render_settings_view(self, window, cx);
+            let repair_confirm = render_settings_confirm_dialog(self, cx);
+
+            return v_flex()
+                .id("app-shell-root")
+                .track_focus(&self.root_focus)
+                .size_full()
+                .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    if this.handle_root_capture_key_down(event, window, cx) {
+                        cx.stop_propagation();
+                    }
+                }))
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    if this.handle_root_key_down(event, window, cx) {
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(TitleBar::new().child(title_row))
+                .child(settings_body)
+                .when_some(repair_confirm, |el, dlg| el.child(dlg))
+                .when_some(command_palette_overlay, |el, pal| el.child(pal))
+                .when_some(shortcuts_overlay, |el, dlg| el.child(dlg));
+        }
+
+        let toolbar = render_toolbar(
+            &self.search,
+            &self.preview_input,
+            &self.size_slider,
+            self.preview_size,
+            self.view_mode,
+            self.scanning,
+            self.filter_state.active_filter_count(),
+            self.filter_popover_anchor.is_some(),
+            self.filter_state.sort,
+            self.sort_popover_anchor.is_some(),
+            self.compare_state.count(),
+            self.compare_state.active,
+            &self.filter_trigger_focus,
+            &self.sort_trigger_focus,
+            lang,
+            cx,
+        );
+        let content = self.content_area(window, cx);
+        let detail_panel = render_detail_panel(self, window, cx);
+        let filter_popover = self.filter_popover_anchor.map(|anchor| {
+            render_filter_popover(
+                anchor,
+                self.filter_popover_focus.clone(),
+                self.filter_trigger_focus.clone(),
+                &self.filter_state,
+                self.coverage,
+                &self.contains_chars_input,
+                &self.opentype_feature_input,
+                lang,
+                cx,
+            )
+        });
+        let sort_popover = self.sort_popover_anchor.map(|anchor| {
+            render_sort_popover(
+                anchor,
+                self.sort_popover_focus.clone(),
+                self.sort_trigger_focus.clone(),
+                self.filter_state.sort,
+                lang,
+                cx,
+            )
+        });
+
+        let confirm_dialog = render_trash_confirm_dialog(self, cx);
+        let modal = self.modal_kind.map(|kind| {
+            render_curation_modal(kind, &self.modal_input, self.modal_tag_color, lang, cx)
+        });
+        let context_menu = self.context_menu.clone();
 
         v_flex()
+            .id("app-shell-root")
+            .track_focus(&self.root_focus)
             .size_full()
-            .child(TitleBar::new().child(title))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.handle_root_capture_key_down(event, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.handle_root_key_down(event, window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if let Some((start_x, start_width)) = this.detail_state.resize_drag {
+                    if !event.dragging() {
+                        this.detail_state.resize_drag = None;
+                        cx.notify();
+                    } else {
+                        let next =
+                            resized_detail_width(start_x, start_width, f32::from(event.position.x));
+                        if (next - this.detail_state.width).abs() >= 0.5 {
+                            this.detail_state.width = next;
+                            cx.notify();
+                        }
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if this.detail_state.resize_drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if this.detail_state.resize_drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                handle_external_paths_drop(this, paths, cx);
+            }))
+            .child(TitleBar::new().child(title_row))
             .child(
                 h_flex()
                     .flex_1()
@@ -289,23 +3621,188 @@ impl Render for AppShell {
                             .border_l_1()
                             .border_color(t.border.color())
                             .rounded_tl(px(theme::RADIUS_CARD))
+                            .child(toolbar)
+                            .when_some(self.render_batch_bar(cx), |el, bar| el.child(bar))
+                            .when_some(self.last_notice.clone(), |el, note| {
+                                el.child(
+                                    div()
+                                        .px(px(SPACE_XL))
+                                        .pb(px(SPACE_SM))
+                                        .type_meta()
+                                        .text_color(t.accent_text.color())
+                                        .child(note),
+                                )
+                            })
+                            .when_some(self.last_error.clone(), |el, err| {
+                                el.child(
+                                    div()
+                                        .px(px(SPACE_XL))
+                                        .pb(px(SPACE_SM))
+                                        .type_meta()
+                                        .text_color(t.danger.color())
+                                        .child(fmt_error_banner(lang, &err)),
+                                )
+                            })
+                            .child(div().h(px(1.)).bg(t.divider.color()))
                             .child(
                                 h_flex()
-                                    .px(px(SPACE_XL))
-                                    .py(px(SPACE_MD))
-                                    .gap(px(SPACE_MD))
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .w(px(280.))
-                                            .child(Input::new(&self.search).cleanable(true)),
-                                    )
-                                    .child(div().flex_1())
-                                    .child(self.view_switch(cx)),
-                            )
-                            .child(div().h(px(1.)).bg(t.divider.color()))
-                            .child(self.empty_state(cx)),
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .items_start()
+                                    .child(content)
+                                    .when_some(detail_panel, |el, panel| el.child(panel)),
+                            ),
                     ),
             )
+            .when_some(confirm_dialog, |el, dlg| el.child(dlg))
+            .when_some(modal, |el, dialog| el.child(dialog))
+            .when_some(filter_popover, |el, pop| el.child(pop))
+            .when_some(sort_popover, |el, pop| el.child(pop))
+            .when_some(context_menu, |el, menu| el.child(menu))
+            .when_some(command_palette_overlay, |el, pal| el.child(pal))
+            .when_some(shortcuts_overlay, |el, dlg| el.child(dlg))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::Arc;
+
+    use font_core::activator::{ActivationMode, InMemoryFontActivator};
+    use font_core::model::{Source, TagColorKey};
+    use font_core::paths::DataRoot;
+    use font_core::query::{LicenseFilter, SortOrder};
+    use font_core::scanner::ScanSourceDir;
+    use font_core::test_fixtures::{TestFontSpec, build_ttf};
+    use tempfile::TempDir;
+    use wfm::FontService;
+
+    use super::{Nav, compute_next_cursor_index, load_snapshot, load_snapshot_filtered};
+    use crate::views::filter_popover::FilterState;
+
+    #[test]
+    fn keyboard_cursor_navigation_handles_grid_list_specimen_and_bounds() {
+        assert_eq!(compute_next_cursor_index(None, 0, 3, "down"), None);
+        assert_eq!(compute_next_cursor_index(None, 7, 3, "down"), Some(0));
+        assert_eq!(compute_next_cursor_index(Some(0), 7, 3, "right"), Some(1));
+        assert_eq!(compute_next_cursor_index(Some(1), 7, 3, "down"), Some(4));
+        assert_eq!(compute_next_cursor_index(Some(4), 7, 3, "down"), Some(6));
+        assert_eq!(compute_next_cursor_index(Some(4), 7, 3, "up"), Some(1));
+        assert_eq!(compute_next_cursor_index(Some(1), 7, 3, "up"), Some(0));
+        assert_eq!(compute_next_cursor_index(Some(5), 7, 1, "left"), Some(4));
+        assert_eq!(compute_next_cursor_index(Some(0), 7, 2, "end"), Some(6));
+        assert_eq!(compute_next_cursor_index(Some(6), 7, 2, "home"), Some(0));
+    }
+
+    #[test]
+    fn load_snapshot_reads_real_scanned_families_and_sidebar_counts() {
+        let tmp = TempDir::new().unwrap();
+        let sys_dir = tmp.path().join("sys");
+        let lib_dir = tmp.path().join("lib");
+        fs::create_dir_all(&sys_dir).unwrap();
+        fs::create_dir_all(&lib_dir).unwrap();
+
+        fs::write(
+            sys_dir.join("SysFont.ttf"),
+            build_ttf(&TestFontSpec::regular("SysFont")),
+        )
+        .unwrap();
+        fs::write(
+            lib_dir.join("CustomFont.ttf"),
+            build_ttf(
+                &TestFontSpec::regular("CustomFont")
+                    .with_localized_family("定制测试体")
+                    .with_variable(true),
+            ),
+        )
+        .unwrap();
+
+        let svc = FontService::open_with_activator(
+            DataRoot::new(tmp.path().join("data"), true),
+            Some(vec![
+                ScanSourceDir {
+                    source: Source::System,
+                    path: sys_dir,
+                },
+                ScanSourceDir {
+                    source: Source::Library,
+                    path: lib_dir,
+                },
+            ]),
+            Arc::new(InMemoryFontActivator::new()),
+        )
+        .unwrap();
+        svc.scan().unwrap();
+
+        let default_filter = FilterState::default();
+        let all = load_snapshot(&svc, Nav::Library, "", &default_filter).unwrap();
+        assert_eq!(Nav::Library.count(&all.scope_counts), 2);
+        assert_eq!(Nav::RecentImports.count(&all.scope_counts), 1);
+        assert_eq!(Nav::System.count(&all.scope_counts), 1);
+        assert_eq!(Nav::Active.count(&all.scope_counts), 1);
+        assert_eq!(Nav::SessionActive.count(&all.scope_counts), 0);
+        assert_eq!(Nav::Inactive.count(&all.scope_counts), 1);
+        assert_eq!(all.families.len(), 2);
+        assert_eq!(
+            all.coverage.classified + all.coverage.unclassified,
+            all.coverage.faces
+        );
+
+        // Session activate CustomFont and verify live SessionActive scope count.
+        svc.activate_fonts(&["CustomFont".into()], ActivationMode::Session)
+            .unwrap();
+        let session = load_snapshot(&svc, Nav::SessionActive, "", &default_filter).unwrap();
+        assert_eq!(Nav::SessionActive.count(&session.scope_counts), 1);
+        assert_eq!(session.families.len(), 1);
+        assert_eq!(session.families[0].family, "CustomFont");
+
+        let searched = load_snapshot(&svc, Nav::Library, "定制", &default_filter).unwrap();
+        assert_eq!(searched.families.len(), 1);
+        assert_eq!(searched.families[0].family, "CustomFont");
+        assert!(searched.families[0].has_variable);
+
+        // Filtering by Collection and Tag works cleanly through load_snapshot_filtered.
+        svc.create_collection("Poster", None).unwrap();
+        svc.add_to_collection("Poster", "CustomFont").unwrap();
+        svc.create_tag("Display", TagColorKey::Amber).unwrap();
+        svc.attach_tag("CustomFont", "Display").unwrap();
+
+        let by_col = load_snapshot_filtered(
+            &svc,
+            Nav::Library,
+            "",
+            &default_filter,
+            Some("Poster"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(by_col.families.len(), 1);
+        assert_eq!(by_col.families[0].family, "CustomFont");
+        assert_eq!(by_col.collections.len(), 1);
+
+        let by_tag = load_snapshot_filtered(
+            &svc,
+            Nav::Library,
+            "",
+            &default_filter,
+            None,
+            Some("Display"),
+        )
+        .unwrap();
+        assert_eq!(by_tag.families.len(), 1);
+        assert_eq!(by_tag.families[0].family, "CustomFont");
+        assert_eq!(by_tag.tags.len(), 1);
+
+        let free_desc = FilterState {
+            license: Some(LicenseFilter::Free),
+            sort: SortOrder::NameDesc,
+            ..Default::default()
+        };
+        assert_eq!(free_desc.active_filter_count(), 1);
+        let filtered = load_snapshot(&svc, Nav::Library, "", &free_desc).unwrap();
+        assert_eq!(filtered.families.len(), 2);
+        assert_eq!(filtered.families[0].family, "SysFont");
     }
 }

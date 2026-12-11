@@ -48,7 +48,7 @@ The core is small and fully Windows-native: scan three places, parse names, grou
 - Rows show format badge, family in its own face, style count, licence chip, star, and an activation toggle or a lock badge for System fonts.
 - Keyboard: Ctrl+K palette, `/` search, arrows / Home / End, Shift and Ctrl selection, Space toggles activation, F favourite, C compare, Del / Shift+Del, Ctrl+wheel zoom.
 
-## Resolved decisions (settled in v1.0 Spec #1 & ADRs, not yet implemented)
+## Resolved decisions (implemented in v1.0 Spec #1 & ADRs)
 
 1. **Preview rendering in GPUI** -> Resolved in [ADR-0006](../../docs/adr/0006-off-thread-raster-preview.md): off-thread pure-Rust rasterization (`read-fonts`/`skrifa` + `swash`/`zeno`, plus `encoding_rs` for legacy CJK `name` tables) into a bounded LRU `RenderImage` cache keyed by exact `FaceId`, also powering Agent PNG Specimen export.
 2. **Data root location & storage** -> Resolved in [ADR-0007](../../docs/adr/0007-sqlite-state-and-data-root.md): SQLite `state.db` (WAL) + `config.json` + `Trash/` under `%LOCALAPPDATA%\WindowsFontManager\` by default, with `WFM_DATA_DIR` and `portable.flag` opt-in portable mode.

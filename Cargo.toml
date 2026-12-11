@@ -12,7 +12,26 @@ publish = false
 [workspace.dependencies]
 # UI: GPUI Kit (gpui-pre + gpui-base + gpui-component). See docs/adr/0001.
 gpui-kit = "0.13"
-# Internal crates (font-core, win-fonts) are added here when app first uses them.
+
+# Internal crates (ADR-0005: app -> wfm -> {win-fonts, font-core}, win-fonts -> font-core).
+font-core = { path = "crates/font-core" }
+win-fonts = { path = "crates/win-fonts" }
+wfm = { path = "crates/wfm" }
+
+# Shared dependencies
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+rusqlite = { version = "0.37", features = ["bundled"] }
+read-fonts = "0.41"
+skrifa = "0.44"
+encoding_rs = "0.8"
+flate2 = "1"
+walkdir = "2"
+chrono = { version = "0.4", features = ["serde"] }
+sha2 = "0.10"
+clap = { version = "4", features = ["derive"] }
+tempfile = "3"
 
 [profile.release]
 lto = "thin"

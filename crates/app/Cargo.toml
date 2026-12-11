@@ -12,14 +12,32 @@ name = "windows-font-manager"
 path = "src/main.rs"
 
 [dependencies]
+font-core.workspace = true
 gpui-kit.workspace = true
-# font-core / win-fonts join here with the first scanning ticket (ADR-0003).
+raw-window-handle = "0.6"
+rfd = "0.17"
+image = { version = "0.25", default-features = false }
+lru = "0.12"
+sha2.workspace = true
+smallvec = "1"
+wfm.workspace = true
+
+[dev-dependencies]
+font-core = { workspace = true, features = ["test-fixtures"] }
+tempfile.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
     "Wdk_System_SystemServices",
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
     "Win32_System_SystemInformation",
+    "Win32_System_Threading",
     "Win32_UI_Accessibility",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "UI_ViewManagement",
 ] }
