@@ -55,10 +55,12 @@ pub fn render_font_grid(total_families: usize, cx: &mut Context<AppShell>) -> An
                                 max_lines: 2,
                             });
                             let selected = this.is_family_selected(&family.family);
+                            let in_compare = this.is_in_compare(&family.family);
                             row = row.child(render_grid_card(
                                 &family,
                                 ix,
                                 selected,
+                                in_compare,
                                 slot_height,
                                 lookup,
                                 cx,
@@ -82,6 +84,7 @@ fn render_grid_card(
     family: &FamilySummary,
     idx: usize,
     selected: bool,
+    in_compare: bool,
     slot_height: f32,
     lookup: crate::preview_cache::PreviewLookup,
     cx: &mut Context<AppShell>,
@@ -90,6 +93,8 @@ fn render_grid_card(
     let hover = t.hover.color();
     let family_name = family.family.clone();
     let drag_family = family.family.clone();
+    let cmp_family = family.family.clone();
+    let info_family = family.family.clone();
 
     let display_title = match &family.localized_family {
         Some(loc) => format!("{} · {}", family.family, loc),
@@ -116,8 +121,8 @@ fn render_grid_card(
         })
         .cursor_pointer()
         .when(!selected, |el| el.hover(move |s| s.bg(hover)))
-        .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-            this.handle_family_click(family_name.clone(), ev.modifiers(), cx);
+        .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+            this.handle_family_click(family_name.clone(), ev.modifiers(), window, cx);
         }))
         .on_drag(
             DraggedFamily {
@@ -134,14 +139,85 @@ fn render_grid_card(
                 .gap(px(SPACE_XS))
                 .min_w_0()
                 .child(
-                    div()
-                        .w_full()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .type_title()
-                        .text_color(t.ink.color())
-                        .child(display_title),
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(SPACE_XS))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .type_title()
+                                .text_color(t.ink.color())
+                                .child(display_title),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(px(4.))
+                                .flex_shrink_0()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .id(("card-cmp", idx))
+                                        .px(px(SPACE_SM))
+                                        .py(px(1.))
+                                        .rounded(px(theme::RADIUS_CONTROL))
+                                        .bg(if in_compare {
+                                            t.selection.color()
+                                        } else {
+                                            t.tile_bg.color()
+                                        })
+                                        .border_1()
+                                        .border_color(if in_compare {
+                                            t.accent.color()
+                                        } else {
+                                            t.border.color()
+                                        })
+                                        .type_meta()
+                                        .text_color(if in_compare {
+                                            t.accent_text.color()
+                                        } else {
+                                            t.muted.color()
+                                        })
+                                        .cursor_pointer()
+                                        .when(!in_compare, |el| el.hover(move |s| s.bg(hover)))
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, _, cx| {
+                                                cx.stop_propagation();
+                                                this.toggle_compare_family(cmp_family.clone(), cx);
+                                            },
+                                        ))
+                                        .child(if in_compare { "已对比" } else { "对比" }),
+                                )
+                                .child(
+                                    div()
+                                        .id(("card-info", idx))
+                                        .px(px(SPACE_SM))
+                                        .py(px(1.))
+                                        .rounded(px(theme::RADIUS_CONTROL))
+                                        .bg(t.tile_bg.color())
+                                        .border_1()
+                                        .border_color(t.border.color())
+                                        .type_meta()
+                                        .text_color(t.muted.color())
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover))
+                                        .on_click(cx.listener(
+                                            move |this, _: &ClickEvent, window, cx| {
+                                                cx.stop_propagation();
+                                                this.open_detail_panel(
+                                                    info_family.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            },
+                                        ))
+                                        .child("详情"),
+                                ),
+                        ),
                 )
                 .child(render_family_badges(family, idx, cx)),
         )

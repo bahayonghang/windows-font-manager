@@ -161,6 +161,27 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect detailed metadata, union character/CJK counts, conflicts, license, and faces for a Family.
+    Detail {
+        /// Target Family name (case-insensitive).
+        family: String,
+        /// Expand full per-face metadata (copyright, license text/url, version, designer, manufacturer, file size/path, all OpenType features, note).
+        #[arg(long)]
+        full: bool,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export all font files of a Family to a directory or `.zip` archive (bundling sibling licenses only from dedicated subfolders).
+    ExportFamily {
+        /// Target Family name (case-insensitive).
+        family: String,
+        /// Destination directory or `.zip` archive path.
+        dest: PathBuf,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Activate one or more font Families or font file paths in place.
     Activate {
         /// Target Family names or font file paths.
@@ -609,6 +630,8 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
         | Command::ListFamilies { json, .. }
         | Command::ListFaces { json, .. }
         | Command::SetLicense { json, .. }
+        | Command::Detail { json, .. }
+        | Command::ExportFamily { json, .. }
         | Command::Activate { json, .. }
         | Command::Deactivate { json, .. }
         | Command::RepairRegistry { json, .. }
@@ -811,6 +834,53 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
                     assessment.verdict.as_str(),
                     assessment.source.as_str(),
                     assessment.evidence
+                );
+            }
+        }
+        Command::Detail { family, full, json } => {
+            let service = open_readonly_service(&data_root).map_err(|e| (json, e))?;
+            let detail = service
+                .get_family_detail(&family, full)
+                .map_err(|e| (json, e))?;
+            if json {
+                print_json(&detail);
+            } else {
+                match &detail.localized_family {
+                    Some(loc) => println!("{} ({})", detail.family, loc),
+                    None => println!("{}", detail.family),
+                }
+                println!(
+                    "Faces: {} (active: {}), Chars: {} (CJK: {}), License: {} ({})",
+                    detail.face_count,
+                    detail.active_face_count,
+                    detail.total_chars,
+                    detail.cjk_chars,
+                    detail.license_verdict.as_str(),
+                    detail.license_source.as_str()
+                );
+                if !detail.duplicate_conflicts.is_empty() {
+                    println!("Conflicts ({}):", detail.duplicate_conflicts.len());
+                    for c in &detail.duplicate_conflicts {
+                        println!("  - {}", c.summary);
+                    }
+                }
+            }
+        }
+        Command::ExportFamily { family, dest, json } => {
+            let service = open_readonly_service(&data_root).map_err(|e| (json, e))?;
+            let res = service
+                .export_family(&family, &dest)
+                .map_err(|e| (json, e))?;
+            if json {
+                print_json(&res);
+            } else {
+                println!(
+                    "Exported '{}' to {} (zip={}): {} font file(s), {} license file(s)",
+                    family,
+                    res.destination.display(),
+                    res.is_zip,
+                    res.exported_font_files.len(),
+                    res.exported_license_files.len()
                 );
             }
         }

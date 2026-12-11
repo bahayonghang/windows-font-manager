@@ -15,6 +15,7 @@ use font_core::curation::{
     CollectionRecord, CurationError, CurationList, FamilyCuration, TagRecord,
 };
 use font_core::db::{DbError, FaceFilter, FamilyFilter, StateDb};
+use font_core::export::{ExportError, ExportFamilyResult, FamilyDetail, GlyphPage};
 use font_core::importer::ImportError;
 use font_core::license::LicenseAssessment;
 use font_core::model::{
@@ -98,6 +99,8 @@ pub enum ServiceError {
     Ipc(String),
     #[error("{message}")]
     Remote { code: String, message: String },
+    #[error("{0}")]
+    Export(#[from] ExportError),
     #[error("internal state lock poisoned")]
     LockPoisoned,
 }
@@ -144,6 +147,14 @@ impl ServiceError {
             ServiceError::SessionRequiresGuiHost => "session_requires_gui_host",
             ServiceError::Ipc(_) => "ipc_error",
             ServiceError::Remote { code, .. } => code.as_str(),
+            ServiceError::Export(err) => match err {
+                ExportError::NotFound(_) | ExportError::MissingSourceFile(_) => "not_found",
+                ExportError::InvalidArgument(_) => "invalid_argument",
+                ExportError::Io { .. } => "io_error",
+                ExportError::Zip(_) => "zip_error",
+                ExportError::Db(_) => "db_error",
+                ExportError::Curation(_) => "curation_error",
+            },
             ServiceError::LockPoisoned => "internal_error",
         }
     }
@@ -305,6 +316,23 @@ impl FontService {
             return Some(user.path.clone());
         }
         user_fonts_dir()
+    }
+
+    pub(crate) fn effective_library_roots(&self) -> Result<Vec<PathBuf>, ServiceError> {
+        let mut roots = Vec::new();
+        let cfg = self.config_snapshot()?;
+        for lib in cfg.libraries {
+            roots.push(lib.path);
+        }
+        roots.push(self.data_root.library_dir());
+        if let Some(ref custom) = self.custom_sources {
+            for src in custom {
+                if src.source == Source::Library {
+                    roots.push(src.path.clone());
+                }
+            }
+        }
+        Ok(roots)
     }
 
     /// Return current database counts and resolved storage paths.
@@ -662,6 +690,35 @@ impl FontService {
     /// Read the effective **LicenseAssessment** (verdict, provenance, and evidence) for a **Family**.
     pub fn get_family_license(&self, family: &str) -> Result<LicenseAssessment, ServiceError> {
         crate::query_service::get_family_license(&self.db, family)
+    }
+
+    /// Inspect a single **Family**'s full metadata, union character/CJK counts, duplicate-name
+    /// conflicts, license evidence, curation, and faces (slim by default; `full: true` expands all fields).
+    pub fn get_family_detail(
+        &self,
+        family: &str,
+        full: bool,
+    ) -> Result<FamilyDetail, ServiceError> {
+        crate::detail_service::get_family_detail(self, family, full)
+    }
+
+    /// Return a paginated slice of Unicode codepoints supported across a **Family**'s union `cmap`.
+    pub fn list_family_glyphs(
+        &self,
+        family: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<GlyphPage, ServiceError> {
+        crate::detail_service::list_family_glyphs(self, family, offset, limit)
+    }
+
+    /// Export all font files of a **Family** to a destination directory or `.zip` archive.
+    pub fn export_family(
+        &self,
+        family: &str,
+        destination: &Path,
+    ) -> Result<ExportFamilyResult, ServiceError> {
+        crate::detail_service::export_family(self, family, destination)
     }
 
     /// Activate one or more target Families or font file paths in place.

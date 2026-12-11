@@ -39,10 +39,12 @@ pub fn render_font_list(count: usize, cx: &mut Context<AppShell>) -> AnyElement 
                         max_lines: 1,
                     });
                     let selected = this.is_family_selected(&family.family);
+                    let in_compare = this.is_in_compare(&family.family);
                     Some(render_list_row(
                         &family,
                         ix,
                         selected,
+                        in_compare,
                         slot_height,
                         lookup,
                         cx,
@@ -60,6 +62,7 @@ fn render_list_row(
     family: &FamilySummary,
     idx: usize,
     selected: bool,
+    in_compare: bool,
     slot_height: f32,
     lookup: crate::preview_cache::PreviewLookup,
     cx: &mut Context<AppShell>,
@@ -68,6 +71,8 @@ fn render_list_row(
     let hover = t.hover.color();
     let family_name = family.family.clone();
     let drag_family = family.family.clone();
+    let cmp_family = family.family.clone();
+    let info_family = family.family.clone();
 
     let mut title_row = h_flex()
         .gap(px(SPACE_SM))
@@ -89,6 +94,62 @@ fn render_list_row(
         );
     }
 
+    let right_controls = h_flex()
+        .gap(px(SPACE_XS))
+        .items_center()
+        .flex_shrink_0()
+        .child(render_family_badges(family, idx, cx))
+        .child(
+            div()
+                .id(("row-cmp", idx))
+                .px(px(SPACE_SM))
+                .py(px(2.))
+                .rounded(px(theme::RADIUS_CONTROL))
+                .bg(if in_compare {
+                    t.selection.color()
+                } else {
+                    t.tile_bg.color()
+                })
+                .border_1()
+                .border_color(if in_compare {
+                    t.accent.color()
+                } else {
+                    t.border.color()
+                })
+                .type_meta()
+                .text_color(if in_compare {
+                    t.accent_text.color()
+                } else {
+                    t.muted.color()
+                })
+                .cursor_pointer()
+                .when(!in_compare, |el| el.hover(move |s| s.bg(hover)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_compare_family(cmp_family.clone(), cx);
+                }))
+                .child(if in_compare { "已对比" } else { "对比" }),
+        )
+        .child(
+            div()
+                .id(("row-info", idx))
+                .px(px(SPACE_SM))
+                .py(px(2.))
+                .rounded(px(theme::RADIUS_CONTROL))
+                .bg(t.tile_bg.color())
+                .border_1()
+                .border_color(t.border.color())
+                .type_meta()
+                .text_color(t.muted.color())
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_detail_panel(info_family.clone(), window, cx);
+                }))
+                .child("详情"),
+        );
+
     div().px(px(SPACE_XL)).py(px(SPACE_XS)).child(
         v_flex()
             .id(("family-row", idx))
@@ -109,8 +170,8 @@ fn render_list_row(
             })
             .cursor_pointer()
             .when(!selected, |el| el.hover(move |s| s.bg(hover)))
-            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                this.handle_family_click(family_name.clone(), ev.modifiers(), cx);
+            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                this.handle_family_click(family_name.clone(), ev.modifiers(), window, cx);
             }))
             .on_drag(
                 DraggedFamily {
@@ -128,7 +189,7 @@ fn render_list_row(
                     .items_center()
                     .justify_between()
                     .child(title_row)
-                    .child(render_family_badges(family, idx, cx)),
+                    .child(right_controls),
             )
             .child(render_preview_slot(lookup, slot_height, cx)),
     )

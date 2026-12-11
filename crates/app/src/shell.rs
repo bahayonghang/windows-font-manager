@@ -12,7 +12,9 @@ use std::sync::Arc;
 use font_core::activator::ActivationMode;
 use font_core::curation::{CollectionRecord, TagRecord, normalize_family_key};
 use font_core::db::FamilyScope;
-use font_core::model::{AppearanceConfig, FamilySummary, FontFormat, StatusSummary, TagColorKey};
+use font_core::model::{
+    AppearanceConfig, FamilySummary, FontFormat, LicenseVerdict, StatusSummary, TagColorKey,
+};
 use font_core::query::{LicenseCoverage, LicenseFilter, ScopeCounts, SortOrder};
 use font_core::raster::{DEFAULT_CJK_PREVIEW_TEXT, DEFAULT_LATIN_PREVIEW_TEXT};
 use font_core::snapshot::{SnapshotApplyMode, SnapshotSummary};
@@ -24,21 +26,27 @@ use gpui_kit::*;
 use wfm::{FontService, MAX_LIMIT, PageParams, ServiceError};
 
 use crate::material;
-use crate::preview_cache::{
-    DEFAULT_CACHE_BYTES, PreviewCache, PreviewRequest, ink_channels_from_tint,
-};
+use crate::preview_cache::{DEFAULT_CACHE_BYTES, PreviewCache};
 use crate::theme::{self, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, TypeScale, UiTheme};
 use crate::views::collections::{
     CurationModalKind, render_collections_section, render_curation_modal, render_tags_section,
 };
+use crate::views::compare::{
+    CompareState, CompareToggleOutcome, MAX_COMPARE_FAMILIES, render_compare_view,
+};
+use crate::views::detail_panel::{
+    DEFAULT_DETAIL_WIDTH, DetailPanelState, open_detail_for_family, refresh_open_detail,
+    render_detail_panel, resized_detail_width,
+};
 use crate::views::filter_popover::{FilterState, render_filter_popover, render_sort_popover};
 use crate::views::snapshots::render_snapshots_section;
+use crate::views::specimen_wall::{SpecimenWallState, render_specimen_wall};
 use crate::views::toolbar::{MAX_PREVIEW_SIZE, MIN_PREVIEW_SIZE, render_toolbar};
 use crate::views::trash::{
     TrashAndLibraryState, handle_external_paths_drop, move_families_to_trash, render_import_button,
     render_library_switcher, render_trash_confirm_dialog, render_trash_view,
 };
-use crate::views::{ViewMode, font_grid, font_list, render_preview_slot};
+use crate::views::{ViewMode, font_grid, font_list};
 
 /// Sidebar destinations. Mirrors the browse scopes in `GLOSSARY.md`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -250,6 +258,9 @@ pub struct AppShell {
     last_notice: Option<String>,
     last_error: Option<String>,
     pub(crate) trash_state: TrashAndLibraryState,
+    pub(crate) detail_state: DetailPanelState,
+    pub(crate) specimen_state: SpecimenWallState,
+    pub(crate) compare_state: CompareState,
     _appearance: Subscription,
     _activation: Subscription,
     _search_sub: Subscription,
@@ -445,6 +456,9 @@ impl AppShell {
         }
 
         let trash_state = TrashAndLibraryState::new(service.as_deref(), cx);
+        let detail_state = DetailPanelState::new(window, cx);
+        let specimen_state = SpecimenWallState::default();
+        let compare_state = CompareState::default();
 
         let mut shell = Self {
             nav: Nav::Library,
@@ -484,6 +498,9 @@ impl AppShell {
             last_notice: None,
             last_error,
             trash_state,
+            detail_state,
+            specimen_state,
+            compare_state,
             _appearance: appearance,
             _activation: activation,
             _search_sub: search_sub,
@@ -498,6 +515,14 @@ impl AppShell {
 
     pub fn families(&self) -> &[FamilySummary] {
         &self.families
+    }
+
+    pub fn all_tags(&self) -> &[TagRecord] {
+        &self.tags
+    }
+
+    pub fn raw_preview_text(&self) -> &str {
+        &self.preview_text
     }
 
     pub fn preview_size(&self) -> f32 {
@@ -516,6 +541,7 @@ impl AppShell {
         &mut self,
         family: String,
         modifiers: Modifiers,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if modifiers.shift {
@@ -540,17 +566,213 @@ impl AppShell {
                 self.selected_families.insert(family.clone());
                 self.selected_family = Some(family);
             }
+            cx.notify();
         } else if modifiers.control {
             if !self.selected_families.remove(&family) {
                 self.selected_families.insert(family.clone());
                 self.selected_family = Some(family);
             }
+            cx.notify();
         } else {
             self.selected_families.clear();
             self.selected_families.insert(family.clone());
-            self.selected_family = Some(family);
+            self.selected_family = Some(family.clone());
+            open_detail_for_family(self, &family, window, cx);
+        }
+    }
+
+    pub fn open_detail_panel(
+        &mut self,
+        family: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_families.clear();
+        self.selected_families.insert(family.clone());
+        self.selected_family = Some(family.clone());
+        open_detail_for_family(self, &family, window, cx);
+    }
+
+    pub fn close_detail_panel(&mut self, cx: &mut Context<Self>) {
+        if self.detail_state.open_family.is_some() || self.detail_state.detail.is_some() {
+            self.detail_state.open_family = None;
+            self.detail_state.detail = None;
+            self.detail_state.resize_drag = None;
+            cx.notify();
+        }
+    }
+
+    pub fn begin_detail_resize(&mut self, start_x: f32, cx: &mut Context<Self>) {
+        self.detail_state.resize_drag = Some((start_x, self.detail_state.width));
+        cx.notify();
+    }
+
+    pub fn reset_detail_width(&mut self, cx: &mut Context<Self>) {
+        self.detail_state.resize_drag = None;
+        self.detail_state.width = DEFAULT_DETAIL_WIDTH;
+        cx.notify();
+    }
+
+    pub fn set_family_license_override(
+        &mut self,
+        family: String,
+        verdict: Option<LicenseVerdict>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ref svc) = self.service else {
+            return;
+        };
+        let reason = verdict.map(|_| "用户手动设置".to_owned());
+        match svc.set_license_override(&family, verdict, reason) {
+            Ok(assessment) => {
+                self.last_notice = Some(if verdict.is_some() {
+                    format!(
+                        "已手动更新「{family}」授权为：{}",
+                        assessment.verdict.as_str()
+                    )
+                } else {
+                    format!("已恢复「{family}」自动授权判定")
+                });
+                self.last_error = None;
+                self.reload_cached();
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
         }
         cx.notify();
+    }
+
+    pub fn toggle_family_tag(
+        &mut self,
+        family: String,
+        tag_name: String,
+        currently_attached: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ref svc) = self.service else {
+            return;
+        };
+        let res = if currently_attached {
+            svc.detach_tag(&family, &tag_name)
+        } else {
+            svc.attach_tag(&family, &tag_name)
+        };
+        match res {
+            Ok(_) => {
+                self.last_error = None;
+                self.reload_cached();
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn cycle_specimen_face(
+        &mut self,
+        family: String,
+        face_count: usize,
+        step: isize,
+        cx: &mut Context<Self>,
+    ) {
+        self.specimen_state.cycle_face(&family, face_count, step);
+        self.preview_cache.bump_generation();
+        cx.notify();
+    }
+
+    pub fn adjust_specimen_card_size(
+        &mut self,
+        family: String,
+        delta_px: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.specimen_state
+            .adjust_font_size(&family, self.preview_size, delta_px);
+        self.preview_cache.bump_generation();
+        cx.notify();
+    }
+
+    pub fn reset_specimen_card_size(&mut self, family: String, cx: &mut Context<Self>) {
+        self.specimen_state.reset_font_size(&family);
+        self.preview_cache.bump_generation();
+        cx.notify();
+    }
+
+    pub fn is_in_compare(&self, family: &str) -> bool {
+        self.compare_state.contains(family)
+    }
+
+    pub fn toggle_compare_family(&mut self, family: String, cx: &mut Context<Self>) {
+        match self.compare_state.toggle_family(family.clone()) {
+            CompareToggleOutcome::Added => {
+                self.last_notice = Some(format!(
+                    "已将「{family}」加入对比（{}/{}）",
+                    self.compare_state.count(),
+                    MAX_COMPARE_FAMILIES
+                ));
+                self.last_error = None;
+            }
+            CompareToggleOutcome::Removed => {
+                self.last_notice = Some(format!("已将「{family}」移出对比"));
+                self.last_error = None;
+            }
+            CompareToggleOutcome::LimitReached => {
+                self.last_notice = Some(format!(
+                    "最多同时对比 {MAX_COMPARE_FAMILIES} 个字族，请先移除一个后再添加"
+                ));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn add_compare_family(&mut self, family: String, cx: &mut Context<Self>) {
+        match self.compare_state.add_family(family.clone()) {
+            CompareToggleOutcome::Added => {
+                self.last_notice = Some(format!(
+                    "已将「{family}」加入对比（{}/{}）",
+                    self.compare_state.count(),
+                    MAX_COMPARE_FAMILIES
+                ));
+                self.last_error = None;
+            }
+            CompareToggleOutcome::LimitReached => {
+                self.last_notice = Some(format!("最多同时对比 {MAX_COMPARE_FAMILIES} 个字族"));
+            }
+            CompareToggleOutcome::Removed => {}
+        }
+        cx.notify();
+    }
+
+    pub fn remove_compare_family(&mut self, family: String, cx: &mut Context<Self>) {
+        if self.compare_state.remove_family(&family) {
+            self.last_notice = Some(format!("已将「{family}」移出对比"));
+            cx.notify();
+        }
+    }
+
+    pub fn clear_compare_families(&mut self, cx: &mut Context<Self>) {
+        self.compare_state.clear();
+        self.last_notice = Some("已清空对比列表".into());
+        cx.notify();
+    }
+
+    pub fn toggle_compare_view(&mut self, cx: &mut Context<Self>) {
+        self.compare_state.active = !self.compare_state.active;
+        if self.compare_state.active && self.nav == Nav::Trash {
+            self.nav = Nav::Library;
+        }
+        self.preview_cache.bump_generation();
+        cx.notify();
+    }
+
+    pub fn exit_compare_view(&mut self, cx: &mut Context<Self>) {
+        if self.compare_state.active {
+            self.compare_state.active = false;
+            self.preview_cache.bump_generation();
+            cx.notify();
+        }
     }
 
     pub fn toggle_family_activation(
@@ -962,8 +1184,9 @@ impl AppShell {
     }
 
     pub fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
-        if self.view_mode != mode {
+        if self.view_mode != mode || self.compare_state.active {
             self.view_mode = mode;
+            self.compare_state.active = false;
             self.preview_cache.bump_generation();
             cx.notify();
         }
@@ -1149,6 +1372,9 @@ impl AppShell {
                 self.last_error = Some(err.to_string());
             }
         }
+        self.specimen_state.invalidate_face_cache();
+        self.compare_state.invalidate_cache();
+        refresh_open_detail(self);
     }
 
     pub fn start_background_scan(&mut self, cx: &mut Context<Self>) {
@@ -1221,8 +1447,10 @@ impl AppShell {
                 if this.nav != nav
                     || this.active_collection_filter.is_some()
                     || this.active_tag_filter.is_some()
+                    || this.compare_state.active
                 {
                     this.nav = nav;
+                    this.compare_state.active = false;
                     this.active_collection_filter = None;
                     this.active_tag_filter = None;
                     this.reload_cached();
@@ -1345,91 +1573,11 @@ impl AppShell {
             )
     }
 
-    fn render_specimen_view(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let Some(family) = self
-            .selected_family
-            .as_deref()
-            .and_then(|sel| self.families.iter().find(|f| f.family == sel))
-            .or_else(|| self.families.first())
-            .cloned()
-        else {
-            return self.empty_state(cx).into_any_element();
-        };
-
-        let t = cx.global::<UiTheme>().tokens;
-        let dpi = window.scale_factor();
-        let ink_channels = ink_channels_from_tint(t.ink);
-        let text = self.effective_preview_text(&family);
-        let tnum = FontFeatures(Arc::new(vec![("tnum".into(), 1)]));
-
-        let sizes = [14.0f32, 20.0, self.preview_size, 44.0, 64.0];
-        let mut waterfall = v_flex()
-            .id("specimen-waterfall")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px(px(SPACE_XL))
-            .py(px(SPACE_LG))
-            .gap(px(SPACE_LG))
-            .child(
-                h_flex()
-                    .items_baseline()
-                    .gap(px(SPACE_MD))
-                    .child(
-                        div()
-                            .type_display()
-                            .text_color(t.ink.color())
-                            .child(family.family.clone()),
-                    )
-                    .when_some(family.localized_family.clone(), |el, loc| {
-                        el.child(div().type_title().text_color(t.muted.color()).child(loc))
-                    }),
-            );
-
-        for size_px in sizes {
-            let clamped = size_px.clamp(MIN_PREVIEW_SIZE, MAX_PREVIEW_SIZE);
-            let slot_height = (clamped * 1.45 + 10.0).clamp(32.0, 148.0);
-            let lookup = self.preview_cache.request_or_get(PreviewRequest {
-                face_id: family.sample_face_id.clone(),
-                text: text.clone(),
-                size_px: clamped,
-                dpi_scale: dpi,
-                ink_channels,
-                max_width_px: 880,
-                max_lines: 2,
-            });
-
-            waterfall = waterfall.child(
-                h_flex()
-                    .gap(px(SPACE_LG))
-                    .items_center()
-                    .px(px(SPACE_LG))
-                    .py(px(SPACE_SM))
-                    .rounded(px(theme::RADIUS_CARD))
-                    .bg(t.card_bg.color())
-                    .border_1()
-                    .border_color(t.border.color())
-                    .child(
-                        div()
-                            .w(px(46.))
-                            .flex_shrink_0()
-                            .type_meta()
-                            .font_features(tnum.clone())
-                            .text_color(t.muted.color())
-                            .child(format!("{} px", clamped.round() as u32)),
-                    )
-                    .child(div().flex_1().min_w_0().child(render_preview_slot(
-                        lookup,
-                        slot_height,
-                        cx,
-                    ))),
-            );
-        }
-
-        waterfall.into_any_element()
-    }
-
     fn content_area(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.compare_state.active {
+            let inner = render_compare_view(self, window, cx);
+            return self.wrap_zoom_host(inner, cx);
+        }
         if self.nav == Nav::Trash {
             return render_trash_view(self, cx);
         }
@@ -1440,14 +1588,19 @@ impl AppShell {
         let inner = match self.view_mode {
             ViewMode::Grid => font_grid::render_font_grid(count, cx),
             ViewMode::List => font_list::render_font_list(count, cx),
-            ViewMode::Specimen => self.render_specimen_view(window, cx),
+            ViewMode::Specimen => render_specimen_wall(count, cx),
         };
+        self.wrap_zoom_host(inner, cx)
+    }
 
+    fn wrap_zoom_host(&self, inner: AnyElement, cx: &mut Context<Self>) -> AnyElement {
         // Ctrl + ScrollWheel adjusts live preview size smoothly within 8..=96 px.
         div()
             .id("content-zoom-host")
             .flex_1()
+            .min_w_0()
             .min_h_0()
+            .h_full()
             .flex()
             .flex_col()
             .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
@@ -1613,11 +1766,14 @@ impl Render for AppShell {
             self.filter_popover_anchor.is_some(),
             self.filter_state.sort,
             self.sort_popover_anchor.is_some(),
+            self.compare_state.count(),
+            self.compare_state.active,
             &self.filter_trigger_focus,
             &self.sort_trigger_focus,
             cx,
         );
         let content = self.content_area(window, cx);
+        let detail_panel = render_detail_panel(self, window, cx);
         let filter_popover = self.filter_popover_anchor.map(|anchor| {
             render_filter_popover(
                 anchor,
@@ -1648,6 +1804,52 @@ impl Render for AppShell {
         v_flex()
             .id("app-shell-root")
             .size_full()
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key.as_str() == "escape" {
+                    if this.modal_kind.is_some() {
+                        this.close_curation_modal(cx);
+                    } else if this.filter_popover_anchor.is_some()
+                        || this.sort_popover_anchor.is_some()
+                    {
+                        this.close_popovers(cx);
+                    } else if this.detail_state.is_open() {
+                        this.close_detail_panel(cx);
+                    } else if this.compare_state.active {
+                        this.exit_compare_view(cx);
+                    }
+                }
+            }))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if let Some((start_x, start_width)) = this.detail_state.resize_drag {
+                    if !event.dragging() {
+                        this.detail_state.resize_drag = None;
+                        cx.notify();
+                    } else {
+                        let next =
+                            resized_detail_width(start_x, start_width, f32::from(event.position.x));
+                        if (next - this.detail_state.width).abs() >= 0.5 {
+                            this.detail_state.width = next;
+                            cx.notify();
+                        }
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if this.detail_state.resize_drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if this.detail_state.resize_drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 handle_external_paths_drop(this, paths, cx);
             }))
@@ -1691,7 +1893,15 @@ impl Render for AppShell {
                                 )
                             })
                             .child(div().h(px(1.)).bg(t.divider.color()))
-                            .child(content),
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .items_start()
+                                    .child(content)
+                                    .when_some(detail_panel, |el, panel| el.child(panel)),
+                            ),
                     ),
             )
             .when_some(confirm_dialog, |el, dlg| el.child(dlg))

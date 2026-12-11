@@ -2,6 +2,7 @@
 
 pub mod activation;
 pub mod curation_service;
+pub mod detail_service;
 pub mod import_service;
 pub mod ipc;
 pub mod policy;

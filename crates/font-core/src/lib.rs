@@ -7,6 +7,7 @@ pub mod activator;
 pub mod audit;
 pub mod curation;
 pub mod db;
+pub mod export;
 pub mod importer;
 pub mod license;
 pub mod model;
@@ -21,6 +22,11 @@ pub mod test_fixtures;
 pub mod trash;
 
 pub use audit::{AuditEntry, AuditFilter, NewAuditEntry};
+pub use export::{
+    DuplicateConflict, DuplicateConflictKind, ExportError, ExportFamilyResult, FaceDetail,
+    FamilyCurationDetail, FamilyDetail, GlyphEntry, GlyphPage, SLIM_OPENTYPE_FEATURE_LIMIT,
+    count_cjk_ideographs, count_codepoints, enumerate_codepoints, export_family,
+};
 pub use importer::{DuplicateEntry, ImportError, ImportReport, ImportedFile, SkippedEntry};
 pub use license::LicenseAssessment;
 pub use model::{

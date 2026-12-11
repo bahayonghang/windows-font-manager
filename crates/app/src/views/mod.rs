@@ -2,10 +2,13 @@
 //! and shared preview/badge building blocks.
 
 pub mod collections;
+pub mod compare;
+pub mod detail_panel;
 pub mod filter_popover;
 pub mod font_grid;
 pub mod font_list;
 pub mod snapshots;
+pub mod specimen_wall;
 pub mod toolbar;
 pub mod trash;
 
@@ -34,7 +37,7 @@ impl ViewMode {
         match self {
             ViewMode::Grid => "卡片",
             ViewMode::List => "列表",
-            ViewMode::Specimen => "样张",
+            ViewMode::Specimen => "样张墙",
         }
     }
 

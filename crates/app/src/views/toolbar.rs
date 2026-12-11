@@ -31,6 +31,8 @@ pub fn render_toolbar(
     filter_open: bool,
     sort_order: SortOrder,
     sort_open: bool,
+    compare_count: usize,
+    compare_active: bool,
     filter_focus: &FocusHandle,
     sort_focus: &FocusHandle,
     cx: &mut Context<AppShell>,
@@ -82,8 +84,59 @@ pub fn render_toolbar(
             cx,
         ))
         .child(render_sort_button(sort_order, sort_open, sort_focus, cx))
+        .child(render_compare_button(compare_count, compare_active, cx))
         .child(render_rescan_button(scanning, cx))
         .child(render_view_switch(view_mode, cx))
+}
+
+fn render_compare_button(
+    compare_count: usize,
+    compare_active: bool,
+    cx: &mut Context<AppShell>,
+) -> impl IntoElement {
+    let t = cx.global::<UiTheme>().tokens;
+    let hover = t.hover.color();
+    let tnum = theme::tnum_features();
+    let highlighted = compare_active || compare_count > 0;
+    let label = if compare_count > 0 {
+        format!("对比 ({compare_count})")
+    } else {
+        "对比".to_owned()
+    };
+
+    div()
+        .id("btn-compare")
+        .h(px(30.))
+        .px(px(SPACE_MD))
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .rounded(px(theme::RADIUS_CONTROL))
+        .bg(if highlighted {
+            t.selection.color()
+        } else {
+            t.tile_bg.color()
+        })
+        .border_1()
+        .border_color(if highlighted {
+            t.accent.color()
+        } else {
+            t.border.color()
+        })
+        .shadow_none()
+        .type_body()
+        .font_features(tnum)
+        .text_color(if highlighted {
+            t.accent_text.color()
+        } else {
+            t.ink.color()
+        })
+        .cursor_pointer()
+        .when(!highlighted, |el| el.hover(move |s| s.bg(hover)))
+        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.toggle_compare_view(cx);
+        }))
+        .child(label)
 }
 
 fn render_filter_button(
