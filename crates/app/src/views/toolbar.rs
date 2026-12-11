@@ -43,6 +43,7 @@ pub fn render_toolbar(
     let tnum = FontFeatures(Arc::new(vec![("tnum".into(), 1)]));
 
     h_flex()
+        .flex_wrap()
         .px(px(SPACE_XL))
         .py(px(SPACE_MD))
         .gap(px(SPACE_SM))

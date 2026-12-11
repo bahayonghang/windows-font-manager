@@ -3378,6 +3378,11 @@ impl Render for AppShell {
                     .shadow_none()
                     .type_meta()
                     .cursor_pointer()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
                     .when(settings_open, |el| {
                         el.bg(t.selection.color())
                             .border_color(t.accent.color())
@@ -3413,6 +3418,11 @@ impl Render for AppShell {
                     .shadow_none()
                     .type_meta()
                     .cursor_pointer()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
                     .when(palette_open, |el| {
                         el.bg(t.selection.color())
                             .border_color(t.accent.color())
@@ -3446,6 +3456,11 @@ impl Render for AppShell {
                     .shadow_none()
                     .type_meta()
                     .cursor_pointer()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
                     .when(shortcuts_open, |el| {
                         el.bg(t.selection.color())
                             .border_color(t.accent.color())
