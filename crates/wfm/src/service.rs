@@ -10,6 +10,7 @@ use font_core::activator::{
     ActivationMode, ActivationResult, ActivatorError, DeactivationResult, FontActivator,
     RepairRegistryReport, system_fonts_dir, user_fonts_dir,
 };
+use font_core::audit::{AuditEntry, AuditFilter, NewAuditEntry};
 use font_core::curation::{
     CollectionRecord, CurationError, CurationList, FamilyCuration, TagRecord,
 };
@@ -17,8 +18,8 @@ use font_core::db::{DbError, FaceFilter, FamilyFilter, StateDb};
 use font_core::importer::ImportError;
 use font_core::license::LicenseAssessment;
 use font_core::model::{
-    Config, FaceSlim, FamilySummary, LibraryConfig, LicenseVerdict, ScanReport, Source,
-    StatusSummary, TagColorKey,
+    AgentPolicyConfig, Config, FaceSlim, FamilySummary, LibraryConfig, LicenseVerdict, Page,
+    ScanReport, Source, StatusSummary, TagColorKey,
 };
 use font_core::paths::{DataRoot, PathError, normalize_path_key};
 use font_core::query::{QueryParseError, ScopeCounts};
@@ -38,6 +39,11 @@ use crate::import_service::{
     ImportFontsResult, LibraryListResult, RemoveLibraryResult, SwitchLibraryResult,
     normalize_config_active_library, resolve_scan_sources,
 };
+use crate::ipc::{
+    FileLockGuard, IpcAction, IpcClient, IpcRequest, IpcServer, IpcServerHandle,
+    unpack_ipc_response,
+};
+use crate::policy::{CallerContext, PermissionError, PermissionTier, check_permission};
 use crate::query_service::QueryPage;
 use crate::specimen::{RenderSpecimenRequest, RenderSpecimenResult, execute_render_specimen};
 
@@ -82,13 +88,23 @@ pub enum ServiceError {
     Curation(#[from] CurationError),
     #[error("{0}")]
     Snapshot(#[from] SnapshotError),
+    #[error("{0}")]
+    Permission(#[from] PermissionError),
+    #[error(
+        "session activation requires an active Windows Font Manager GUI host; launch the desktop app or use persistent activation (without --session)"
+    )]
+    SessionRequiresGuiHost,
+    #[error("IPC error: {0}")]
+    Ipc(String),
+    #[error("{message}")]
+    Remote { code: String, message: String },
     #[error("internal state lock poisoned")]
     LockPoisoned,
 }
 
 impl ServiceError {
     /// Stable machine-readable error code for JSON/CLI/MCP consumers.
-    pub fn code(&self) -> &'static str {
+    pub fn code(&self) -> &str {
         match self {
             ServiceError::InvalidLimit { .. } => "invalid_limit",
             ServiceError::InvalidTarget(_) => "invalid_target",
@@ -124,6 +140,10 @@ impl ServiceError {
                 SnapshotError::Io { .. } => "io_error",
                 SnapshotError::Db(_) | SnapshotError::Sqlite(_) => "db_error",
             },
+            ServiceError::Permission(err) => err.code(),
+            ServiceError::SessionRequiresGuiHost => "session_requires_gui_host",
+            ServiceError::Ipc(_) => "ipc_error",
+            ServiceError::Remote { code, .. } => code.as_str(),
             ServiceError::LockPoisoned => "internal_error",
         }
     }
@@ -196,6 +216,7 @@ impl FontService {
         normalize_config_active_library(&mut config, &data_root);
         let db = StateDb::open(&data_root.db_path())?;
         db.ensure_trash_schema()?;
+        db.ensure_audit_schema()?;
         Ok(Self {
             data_root,
             config: Mutex::new(config),
@@ -342,6 +363,265 @@ impl FontService {
         crate::query_service::scope_counts(&self.db)
     }
 
+    /// Read the effective [`AgentPolicyConfig`], preferring freshly persisted `config.json`
+    /// so runtime policy edits are picked up immediately without restarting the host.
+    pub fn effective_agent_policy(&self) -> Result<AgentPolicyConfig, ServiceError> {
+        if let Ok(cfg) = self.data_root.load_config() {
+            return Ok(cfg.agent_policy);
+        }
+        Ok(self.config_snapshot()?.agent_policy)
+    }
+
+    /// Update and persist [`AgentPolicyConfig`] in both memory and `config.json`.
+    pub fn set_agent_policy(&self, policy: AgentPolicyConfig) -> Result<(), ServiceError> {
+        self.update_config(|cfg, data_root| {
+            cfg.agent_policy = policy;
+            data_root.save_config(cfg)?;
+            Ok(())
+        })
+    }
+
+    /// Query the immutable append-only `audit_log` with pagination (default 50, max 200).
+    pub fn list_audit_log(
+        &self,
+        filter: &AuditFilter,
+        page: PageParams,
+    ) -> Result<Page<AuditEntry>, ServiceError> {
+        let (limit, offset) = page.resolve()?;
+        let db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+        let (items, total) = db.list_audit_log(filter, limit, offset)?;
+        Ok(Page::new(items, total, limit, offset, false))
+    }
+
+    /// Start the Named Pipe single-writer IPC server for this `FontService`'s `DataRoot`.
+    ///
+    /// Every successful mutating request received over the pipe invokes `on_change` immediately
+    /// so a hosted GUI can refresh without stale `active` state. Dropping the returned
+    /// [`IpcServerHandle`] performs a clean, non-hanging shutdown.
+    pub fn start_ipc_server(
+        self: &Arc<Self>,
+        on_change: impl Fn() + Send + Sync + 'static,
+    ) -> Result<IpcServerHandle, ServiceError> {
+        IpcServer::start(Arc::clone(self), Arc::new(on_change), None)
+    }
+
+    /// Start the Named Pipe IPC server with both a mutation `on_change` callback and a
+    /// single-instance `on_wake` callback (triggered by [`IpcAction::WakeWindow`]).
+    pub fn start_ipc_server_with_wake(
+        self: &Arc<Self>,
+        on_change: impl Fn() + Send + Sync + 'static,
+        on_wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<IpcServerHandle, ServiceError> {
+        IpcServer::start(
+            Arc::clone(self),
+            Arc::new(on_change),
+            Some(Arc::new(on_wake)),
+        )
+    }
+
+    /// Forward `action` to an active Named Pipe host for `self.data_root()` if one is running;
+    /// otherwise acquire `<data_root>/.wfm.lock` and execute directly on `self`.
+    ///
+    /// Headless **Session activation** (`ActivationMode::Session`) is rejected with
+    /// [`ServiceError::SessionRequiresGuiHost`] when no host is listening.
+    pub fn execute_or_forward(
+        &self,
+        caller: &CallerContext,
+        action: IpcAction,
+    ) -> Result<serde_json::Value, ServiceError> {
+        let req = IpcRequest::new(caller.clone(), action.clone());
+        if let Some(resp) = IpcClient::send(&self.data_root, &req)? {
+            return unpack_ipc_response(resp);
+        }
+
+        let _lock = FileLockGuard::acquire(&self.data_root)?;
+        if action.is_session_activation() {
+            return Err(self.reject_headless_session_activation(caller, &action));
+        }
+        self.execute_ipc_action(caller, action)
+    }
+
+    pub(crate) fn reject_headless_session_activation(
+        &self,
+        caller: &CallerContext,
+        action: &IpcAction,
+    ) -> ServiceError {
+        let summary = match action {
+            IpcAction::ActivateFonts { targets, .. } => summarize_strings(targets),
+            _ => "session".into(),
+        };
+        let err = ServiceError::SessionRequiresGuiHost;
+        self.record_audit(caller, "activate_fonts", &summary, None, Err(&err));
+        err
+    }
+
+    /// Dispatch a typed [`IpcAction`] through permission checks, audit logging, and core logic.
+    pub fn execute_ipc_action(
+        &self,
+        caller: &CallerContext,
+        action: IpcAction,
+    ) -> Result<serde_json::Value, ServiceError> {
+        let val = match action {
+            IpcAction::Ping => serde_json::json!({ "pong": true, "pid": std::process::id() }),
+            IpcAction::WakeWindow => serde_json::json!({ "woken": true }),
+            IpcAction::Scan => {
+                serde_json::to_value(self.scan()?).map_err(|e| ServiceError::Ipc(e.to_string()))?
+            }
+            IpcAction::SetLicenseOverride {
+                family,
+                verdict,
+                reason,
+            } => serde_json::to_value(
+                self.set_license_override_for_caller(caller, &family, verdict, reason)?,
+            )
+            .map_err(|e| ServiceError::Ipc(e.to_string()))?,
+            IpcAction::ActivateFonts { targets, mode } => {
+                serde_json::to_value(self.activate_fonts_for_caller(caller, &targets, mode)?)
+                    .map_err(|e| ServiceError::Ipc(e.to_string()))?
+            }
+            IpcAction::DeactivateFonts { targets } => {
+                serde_json::to_value(self.deactivate_fonts_for_caller(caller, &targets)?)
+                    .map_err(|e| ServiceError::Ipc(e.to_string()))?
+            }
+            IpcAction::RepairRegistry { dry_run } => {
+                serde_json::to_value(self.repair_registry_for_caller(caller, dry_run)?)
+                    .map_err(|e| ServiceError::Ipc(e.to_string()))?
+            }
+            IpcAction::ImportFonts { paths } => {
+                serde_json::to_value(self.import_fonts_for_caller(caller, &paths)?)
+                    .map_err(|e| ServiceError::Ipc(e.to_string()))?
+            }
+            IpcAction::AddLibrary { name, path } => {
+                serde_json::to_value(self.add_library_for_caller(caller, &name, path)?)
+                    .map_err(|e| ServiceError::Ipc(e.to_string()))?
+            }
+            IpcAction::SetActiveLibrary { id } => {
+                serde_json::to_value(self.set_active_library_for_caller(caller, &id)?)
+                    .map_err(|e| ServiceError::Ipc(e.to_string()))?
+            }
+            IpcAction::RemoveLibrary { id } => {
+                serde_json::to_value(self.remove_library_for_caller(caller, &id)?)
+                    .map_err(|e| ServiceError::Ipc(e.to_string()))?
+            }
+            IpcAction::MoveToTrash { targets } => {
+                serde_json::to_value(self.move_to_trash_for_caller(caller, &targets)?)
+                    .map_err(|e| ServiceError::Ipc(e.to_string()))?
+            }
+            IpcAction::RestoreFromTrash { ids } => {
+                serde_json::to_value(self.restore_from_trash_for_caller(caller, &ids)?)
+                    .map_err(|e| ServiceError::Ipc(e.to_string()))?
+            }
+            IpcAction::DeleteFromTrashPermanently { ids } => {
+                serde_json::to_value(self.delete_from_trash_permanently_for_caller(caller, &ids)?)
+                    .map_err(|e| ServiceError::Ipc(e.to_string()))?
+            }
+            IpcAction::EmptyTrash => serde_json::to_value(self.empty_trash_for_caller(caller)?)
+                .map_err(|e| ServiceError::Ipc(e.to_string()))?,
+            IpcAction::SetCuration { request } => {
+                serde_json::to_value(self.set_curation_for_caller(caller, &request)?)
+                    .map_err(|e| ServiceError::Ipc(e.to_string()))?
+            }
+            IpcAction::CreateCollection { name, description } => serde_json::to_value(
+                self.create_collection_for_caller(caller, &name, description.as_deref())?,
+            )
+            .map_err(|e| ServiceError::Ipc(e.to_string()))?,
+            IpcAction::RenameCollection { name, new_name } => {
+                serde_json::to_value(self.rename_collection_for_caller(caller, &name, &new_name)?)
+                    .map_err(|e| ServiceError::Ipc(e.to_string()))?
+            }
+            IpcAction::DeleteCollection { name } => {
+                self.delete_collection_for_caller(caller, &name)?;
+                serde_json::json!({ "deleted": name })
+            }
+            IpcAction::SwitchCollection { name } => {
+                serde_json::to_value(self.switch_collection_for_caller(caller, &name)?)
+                    .map_err(|e| ServiceError::Ipc(e.to_string()))?
+            }
+            IpcAction::MergeCollection { name } => {
+                serde_json::to_value(self.merge_collection_for_caller(caller, &name)?)
+                    .map_err(|e| ServiceError::Ipc(e.to_string()))?
+            }
+            IpcAction::TakeSnapshot {
+                name,
+                families,
+                description,
+            } => serde_json::to_value(self.take_snapshot_for_caller(
+                caller,
+                &name,
+                families.as_deref(),
+                description.as_deref(),
+            )?)
+            .map_err(|e| ServiceError::Ipc(e.to_string()))?,
+            IpcAction::ApplySnapshot { name, mode } => {
+                serde_json::to_value(self.apply_snapshot_for_caller(caller, &name, mode)?)
+                    .map_err(|e| ServiceError::Ipc(e.to_string()))?
+            }
+            IpcAction::DeleteSnapshot { name } => {
+                serde_json::to_value(self.delete_snapshot_for_caller(caller, &name)?)
+                    .map_err(|e| ServiceError::Ipc(e.to_string()))?
+            }
+            IpcAction::ImportSnapshotJson { path } => {
+                serde_json::to_value(self.import_snapshot_json_for_caller(caller, &path)?)
+                    .map_err(|e| ServiceError::Ipc(e.to_string()))?
+            }
+        };
+        Ok(val)
+    }
+
+    fn record_audit(
+        &self,
+        caller: &CallerContext,
+        action: &str,
+        target_summary: &str,
+        safety_snapshot: Option<String>,
+        outcome: Result<(), &ServiceError>,
+    ) {
+        let (success, error_code, error_message) = match outcome {
+            Ok(()) => (true, None, None),
+            Err(err) => (false, Some(err.code().to_owned()), Some(err.to_string())),
+        };
+        let entry = NewAuditEntry {
+            channel: caller.channel.as_str().to_owned(),
+            client_name: caller.client_name.clone(),
+            action: action.to_owned(),
+            target_summary: target_summary.to_owned(),
+            safety_snapshot,
+            success,
+            error_code,
+            error_message,
+        };
+        if let Ok(db) = self.db.lock() {
+            let _ = db.append_audit_entry(&entry);
+        }
+    }
+
+    fn run_audited<T>(
+        &self,
+        caller: &CallerContext,
+        tier: PermissionTier,
+        action: &str,
+        target_summary: String,
+        op: impl FnOnce() -> Result<(T, Option<String>), ServiceError>,
+    ) -> Result<T, ServiceError> {
+        let policy = self.effective_agent_policy()?;
+        if let Err(perm_err) = check_permission(&policy, caller, tier, action) {
+            let err = ServiceError::Permission(perm_err);
+            self.record_audit(caller, action, &target_summary, None, Err(&err));
+            return Err(err);
+        }
+
+        match op() {
+            Ok((val, safety_snapshot)) => {
+                self.record_audit(caller, action, &target_summary, safety_snapshot, Ok(()));
+                Ok(val)
+            }
+            Err(err) => {
+                self.record_audit(caller, action, &target_summary, None, Err(&err));
+                Err(err)
+            }
+        }
+    }
+
     /// Set (`Some`) or clear (`None`) a per-family manual **License verdict** override.
     ///
     /// Manual overrides always beat automatic verdicts and survive re-scans; passing `None`
@@ -352,7 +632,31 @@ impl FontService {
         verdict: Option<LicenseVerdict>,
         reason: Option<String>,
     ) -> Result<LicenseAssessment, ServiceError> {
-        crate::query_service::set_license_override(&self.db, family, verdict, reason)
+        self.set_license_override_for_caller(&CallerContext::gui(), family, verdict, reason)
+    }
+
+    pub fn set_license_override_for_caller(
+        &self,
+        caller: &CallerContext,
+        family: &str,
+        verdict: Option<LicenseVerdict>,
+        reason: Option<String>,
+    ) -> Result<LicenseAssessment, ServiceError> {
+        let summary = match verdict {
+            Some(v) => format!("{family} -> {}", v.as_str()),
+            None => format!("{family} -> clear"),
+        };
+        self.run_audited(
+            caller,
+            PermissionTier::L1Reversible,
+            "set_license_override",
+            summary,
+            || {
+                let res =
+                    crate::query_service::set_license_override(&self.db, family, verdict, reason)?;
+                Ok((res, None))
+            },
+        )
     }
 
     /// Read the effective **LicenseAssessment** (verdict, provenance, and evidence) for a **Family**.
@@ -369,7 +673,31 @@ impl FontService {
         targets: &[String],
         mode: ActivationMode,
     ) -> Result<ActivationResult, ServiceError> {
-        crate::activation::activate_fonts(&self.db, self.activator.as_ref(), targets, mode)
+        self.activate_fonts_for_caller(&CallerContext::gui(), targets, mode)
+    }
+
+    pub fn activate_fonts_for_caller(
+        &self,
+        caller: &CallerContext,
+        targets: &[String],
+        mode: ActivationMode,
+    ) -> Result<ActivationResult, ServiceError> {
+        let summary = format!("{} [{}]", summarize_strings(targets), mode.as_str());
+        self.run_audited(
+            caller,
+            PermissionTier::L1Reversible,
+            "activate_fonts",
+            summary,
+            || {
+                let res = crate::activation::activate_fonts(
+                    &self.db,
+                    self.activator.as_ref(),
+                    targets,
+                    mode,
+                )?;
+                Ok((res, None))
+            },
+        )
     }
 
     /// Deactivate one or more target Families or font file paths without deleting files.
@@ -383,23 +711,53 @@ impl FontService {
         Ok(result)
     }
 
+    pub fn deactivate_fonts_for_caller(
+        &self,
+        caller: &CallerContext,
+        targets: &[String],
+    ) -> Result<DeactivationResult, ServiceError> {
+        let (result, _safety) = self.deactivate_fonts_with_safety_for_caller(caller, targets)?;
+        Ok(result)
+    }
+
     /// Deactivate target Families or font file paths and return any automatic **Safety snapshot**
     /// name captured prior to a bulk (`>= 5` faces) deactivation.
     pub fn deactivate_fonts_with_safety(
         &self,
         targets: &[String],
     ) -> Result<(DeactivationResult, Option<String>), ServiceError> {
-        let safety = if self.config_snapshot()?.agent_policy.auto_safety_snapshot {
-            crate::curation_service::maybe_capture_bulk_deactivate_safety_snapshot(
-                &self.db,
-                self.activator.as_ref(),
-                targets,
-            )?
-        } else {
-            None
-        };
-        let res = crate::activation::deactivate_fonts(&self.db, self.activator.as_ref(), targets)?;
-        Ok((res, safety))
+        self.deactivate_fonts_with_safety_for_caller(&CallerContext::gui(), targets)
+    }
+
+    pub fn deactivate_fonts_with_safety_for_caller(
+        &self,
+        caller: &CallerContext,
+        targets: &[String],
+    ) -> Result<(DeactivationResult, Option<String>), ServiceError> {
+        let summary = summarize_strings(targets);
+        self.run_audited(
+            caller,
+            PermissionTier::L1Reversible,
+            "deactivate_fonts",
+            summary,
+            || {
+                let safety = if self.effective_agent_policy()?.auto_safety_snapshot {
+                    crate::curation_service::maybe_capture_bulk_deactivate_safety_snapshot(
+                        &self.db,
+                        self.activator.as_ref(),
+                        targets,
+                    )?
+                } else {
+                    None
+                };
+                let res = crate::activation::deactivate_fonts(
+                    &self.db,
+                    self.activator.as_ref(),
+                    targets,
+                )?;
+                Ok(((res, safety.clone()), safety))
+            },
+        )
     }
 
     /// Re-load active non-system HKCU fonts into GDI on startup and reconcile SQLite state.
@@ -409,11 +767,36 @@ impl FontService {
 
     /// Inspect (or when `dry_run == false`, back up and repair) HKCU font registry anomalies.
     pub fn repair_registry(&self, dry_run: bool) -> Result<RepairRegistryReport, ServiceError> {
-        crate::activation::repair_registry(
-            &self.db,
-            self.activator.as_ref(),
-            &self.data_root.backups_dir(),
-            dry_run,
+        self.repair_registry_for_caller(&CallerContext::gui(), dry_run)
+    }
+
+    pub fn repair_registry_for_caller(
+        &self,
+        caller: &CallerContext,
+        dry_run: bool,
+    ) -> Result<RepairRegistryReport, ServiceError> {
+        if dry_run {
+            return crate::activation::repair_registry(
+                &self.db,
+                self.activator.as_ref(),
+                &self.data_root.backups_dir(),
+                true,
+            );
+        }
+        self.run_audited(
+            caller,
+            PermissionTier::L2Dangerous,
+            "repair_registry",
+            "hkcu_fonts".into(),
+            || {
+                let report = crate::activation::repair_registry(
+                    &self.db,
+                    self.activator.as_ref(),
+                    &self.data_root.backups_dir(),
+                    false,
+                )?;
+                Ok((report, None))
+            },
         )
     }
 
@@ -436,7 +819,22 @@ impl FontService {
     /// Validates magic bytes, rejects zip-slip payloads, reports duplicates without overwriting,
     /// NEVER auto-activates imported fonts, and rescans when files were imported.
     pub fn import_fonts(&self, paths: &[PathBuf]) -> Result<ImportFontsResult, ServiceError> {
-        crate::import_service::import_fonts(self, paths)
+        self.import_fonts_for_caller(&CallerContext::gui(), paths)
+    }
+
+    pub fn import_fonts_for_caller(
+        &self,
+        caller: &CallerContext,
+        paths: &[PathBuf],
+    ) -> Result<ImportFontsResult, ServiceError> {
+        let summary = summarize_paths(paths);
+        self.run_audited(
+            caller,
+            PermissionTier::L1Reversible,
+            "import_fonts",
+            summary,
+            || Ok((crate::import_service::import_fonts(self, paths)?, None)),
+        )
     }
 
     /// List all configured local **Libraries** and the active selection.
@@ -446,18 +844,61 @@ impl FontService {
 
     /// Add a new local **Library** folder to `config.json`.
     pub fn add_library(&self, name: &str, path: PathBuf) -> Result<LibraryConfig, ServiceError> {
-        crate::import_service::add_library(self, name, path)
+        self.add_library_for_caller(&CallerContext::gui(), name, path)
+    }
+
+    pub fn add_library_for_caller(
+        &self,
+        caller: &CallerContext,
+        name: &str,
+        path: PathBuf,
+    ) -> Result<LibraryConfig, ServiceError> {
+        self.run_audited(
+            caller,
+            PermissionTier::L1Reversible,
+            "add_library",
+            name.to_owned(),
+            || Ok((crate::import_service::add_library(self, name, path)?, None)),
+        )
     }
 
     /// Switch the active **Library** by ID and immediately rescan while keeping `System` and
     /// `User` fonts visible.
     pub fn set_active_library(&self, id: &str) -> Result<SwitchLibraryResult, ServiceError> {
-        crate::import_service::set_active_library(self, id)
+        self.set_active_library_for_caller(&CallerContext::gui(), id)
+    }
+
+    pub fn set_active_library_for_caller(
+        &self,
+        caller: &CallerContext,
+        id: &str,
+    ) -> Result<SwitchLibraryResult, ServiceError> {
+        self.run_audited(
+            caller,
+            PermissionTier::L1Reversible,
+            "set_active_library",
+            id.to_owned(),
+            || Ok((crate::import_service::set_active_library(self, id)?, None)),
+        )
     }
 
     /// Detach a **Library** from `config.json` without deleting any files on disk.
     pub fn remove_library(&self, id: &str) -> Result<RemoveLibraryResult, ServiceError> {
-        crate::import_service::remove_library(self, id)
+        self.remove_library_for_caller(&CallerContext::gui(), id)
+    }
+
+    pub fn remove_library_for_caller(
+        &self,
+        caller: &CallerContext,
+        id: &str,
+    ) -> Result<RemoveLibraryResult, ServiceError> {
+        self.run_audited(
+            caller,
+            PermissionTier::L1Reversible,
+            "remove_library",
+            id.to_owned(),
+            || Ok((crate::import_service::remove_library(self, id)?, None)),
+        )
     }
 
     /// List all items currently in `<data_root>/Trash/`.
@@ -469,7 +910,22 @@ impl FontService {
     ///
     /// Strictly refuses `Source::System` and deactivates active faces BEFORE moving files.
     pub fn move_to_trash(&self, targets: &[String]) -> Result<MoveToTrashResult, ServiceError> {
-        crate::import_service::move_to_trash(self, targets)
+        self.move_to_trash_for_caller(&CallerContext::gui(), targets)
+    }
+
+    pub fn move_to_trash_for_caller(
+        &self,
+        caller: &CallerContext,
+        targets: &[String],
+    ) -> Result<MoveToTrashResult, ServiceError> {
+        let summary = summarize_strings(targets);
+        self.run_audited(
+            caller,
+            PermissionTier::L1Reversible,
+            "trash_fonts",
+            summary,
+            || Ok((crate::import_service::move_to_trash(self, targets)?, None)),
+        )
     }
 
     /// Restore one or more **Trash** items by ID (using collision-safe rename when needed)
@@ -478,7 +934,22 @@ impl FontService {
         &self,
         ids: &[String],
     ) -> Result<RestoreFromTrashResult, ServiceError> {
-        crate::import_service::restore_from_trash(self, ids)
+        self.restore_from_trash_for_caller(&CallerContext::gui(), ids)
+    }
+
+    pub fn restore_from_trash_for_caller(
+        &self,
+        caller: &CallerContext,
+        ids: &[String],
+    ) -> Result<RestoreFromTrashResult, ServiceError> {
+        let summary = summarize_strings(ids);
+        self.run_audited(
+            caller,
+            PermissionTier::L1Reversible,
+            "restore_from_trash",
+            summary,
+            || Ok((crate::import_service::restore_from_trash(self, ids)?, None)),
+        )
     }
 
     /// Permanently delete selected items from `<data_root>/Trash/` and `trash_items`.
@@ -486,12 +957,45 @@ impl FontService {
         &self,
         ids: &[String],
     ) -> Result<PurgeTrashResult, ServiceError> {
-        crate::import_service::delete_from_trash_permanently(self, ids)
+        self.delete_from_trash_permanently_for_caller(&CallerContext::gui(), ids)
+    }
+
+    pub fn delete_from_trash_permanently_for_caller(
+        &self,
+        caller: &CallerContext,
+        ids: &[String],
+    ) -> Result<PurgeTrashResult, ServiceError> {
+        let summary = summarize_strings(ids);
+        self.run_audited(
+            caller,
+            PermissionTier::L2Dangerous,
+            "delete_from_trash_permanently",
+            summary,
+            || {
+                Ok((
+                    crate::import_service::delete_from_trash_permanently(self, ids)?,
+                    None,
+                ))
+            },
+        )
     }
 
     /// Permanently delete all files from `<data_root>/Trash/` and clear `trash_items`.
     pub fn empty_trash(&self) -> Result<PurgeTrashResult, ServiceError> {
-        crate::import_service::empty_trash(self)
+        self.empty_trash_for_caller(&CallerContext::gui())
+    }
+
+    pub fn empty_trash_for_caller(
+        &self,
+        caller: &CallerContext,
+    ) -> Result<PurgeTrashResult, ServiceError> {
+        self.run_audited(
+            caller,
+            PermissionTier::L2Dangerous,
+            "empty_trash",
+            "all_trash".into(),
+            || Ok((crate::import_service::empty_trash(self)?, None)),
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -508,7 +1012,30 @@ impl FontService {
         &self,
         req: &CurationSetRequest,
     ) -> Result<CurationSetResult, ServiceError> {
-        crate::curation_service::apply_curation_set(&self.db, req)
+        self.set_curation_for_caller(&CallerContext::gui(), req)
+    }
+
+    pub fn set_curation_for_caller(
+        &self,
+        caller: &CallerContext,
+        req: &CurationSetRequest,
+    ) -> Result<CurationSetResult, ServiceError> {
+        let summary = req
+            .family
+            .clone()
+            .unwrap_or_else(|| "curation_metadata".into());
+        self.run_audited(
+            caller,
+            PermissionTier::L1Reversible,
+            "manage_curation",
+            summary,
+            || {
+                Ok((
+                    crate::curation_service::apply_curation_set(&self.db, req)?,
+                    None,
+                ))
+            },
+        )
     }
 
     pub fn get_family_curation(&self, family: &str) -> Result<FamilyCuration, ServiceError> {
@@ -521,23 +1048,55 @@ impl FontService {
         family: &str,
         favorite: bool,
     ) -> Result<FamilyCuration, ServiceError> {
-        let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        Ok(db.set_favorite(family, favorite)?)
+        self.run_audited(
+            &CallerContext::gui(),
+            PermissionTier::L1Reversible,
+            "manage_curation",
+            format!("{family} (favorite={favorite})"),
+            || {
+                let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+                Ok((db.set_favorite(family, favorite)?, None))
+            },
+        )
     }
 
     pub fn toggle_favorite(&self, family: &str) -> Result<FamilyCuration, ServiceError> {
-        let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        Ok(db.toggle_favorite(family)?)
+        self.run_audited(
+            &CallerContext::gui(),
+            PermissionTier::L1Reversible,
+            "manage_curation",
+            format!("{family} (toggle_favorite)"),
+            || {
+                let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+                Ok((db.toggle_favorite(family)?, None))
+            },
+        )
     }
 
     pub fn set_rating(&self, family: &str, rating: u8) -> Result<FamilyCuration, ServiceError> {
-        let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        Ok(db.set_rating(family, rating)?)
+        self.run_audited(
+            &CallerContext::gui(),
+            PermissionTier::L1Reversible,
+            "manage_curation",
+            format!("{family} (rating={rating})"),
+            || {
+                let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+                Ok((db.set_rating(family, rating)?, None))
+            },
+        )
     }
 
     pub fn set_note(&self, family: &str, note: &str) -> Result<FamilyCuration, ServiceError> {
-        let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        Ok(db.set_note(family, note)?)
+        self.run_audited(
+            &CallerContext::gui(),
+            PermissionTier::L1Reversible,
+            "manage_curation",
+            format!("{family} (note)"),
+            || {
+                let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+                Ok((db.set_note(family, note)?, None))
+            },
+        )
     }
 
     pub fn create_tag(
@@ -545,8 +1104,16 @@ impl FontService {
         name: &str,
         color_key: TagColorKey,
     ) -> Result<TagRecord, ServiceError> {
-        let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        Ok(db.create_tag(name, color_key)?)
+        self.run_audited(
+            &CallerContext::gui(),
+            PermissionTier::L1Reversible,
+            "manage_curation",
+            format!("tag:{name}"),
+            || {
+                let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+                Ok((db.create_tag(name, color_key)?, None))
+            },
+        )
     }
 
     pub fn update_tag(
@@ -555,23 +1122,56 @@ impl FontService {
         new_name: Option<&str>,
         color_key: Option<TagColorKey>,
     ) -> Result<TagRecord, ServiceError> {
-        let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        Ok(db.update_tag(name, new_name, color_key)?)
+        self.run_audited(
+            &CallerContext::gui(),
+            PermissionTier::L1Reversible,
+            "manage_curation",
+            format!("tag:{name}"),
+            || {
+                let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+                Ok((db.update_tag(name, new_name, color_key)?, None))
+            },
+        )
     }
 
     pub fn delete_tag(&self, name: &str) -> Result<(), ServiceError> {
-        let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        Ok(db.delete_tag(name)?)
+        self.run_audited(
+            &CallerContext::gui(),
+            PermissionTier::L1Reversible,
+            "manage_curation",
+            format!("tag:{name}"),
+            || {
+                let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+                db.delete_tag(name)?;
+                Ok(((), None))
+            },
+        )
     }
 
     pub fn attach_tag(&self, family: &str, tag_name: &str) -> Result<FamilyCuration, ServiceError> {
-        let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        Ok(db.attach_tag(family, tag_name)?)
+        self.run_audited(
+            &CallerContext::gui(),
+            PermissionTier::L1Reversible,
+            "manage_curation",
+            format!("{family} +tag:{tag_name}"),
+            || {
+                let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+                Ok((db.attach_tag(family, tag_name)?, None))
+            },
+        )
     }
 
     pub fn detach_tag(&self, family: &str, tag_name: &str) -> Result<FamilyCuration, ServiceError> {
-        let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        Ok(db.detach_tag(family, tag_name)?)
+        self.run_audited(
+            &CallerContext::gui(),
+            PermissionTier::L1Reversible,
+            "manage_curation",
+            format!("{family} -tag:{tag_name}"),
+            || {
+                let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+                Ok((db.detach_tag(family, tag_name)?, None))
+            },
+        )
     }
 
     pub fn list_tags(&self) -> Result<Vec<TagRecord>, ServiceError> {
@@ -584,8 +1184,25 @@ impl FontService {
         name: &str,
         description: Option<&str>,
     ) -> Result<CollectionRecord, ServiceError> {
-        let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        Ok(db.create_collection(name, description)?)
+        self.create_collection_for_caller(&CallerContext::gui(), name, description)
+    }
+
+    pub fn create_collection_for_caller(
+        &self,
+        caller: &CallerContext,
+        name: &str,
+        description: Option<&str>,
+    ) -> Result<CollectionRecord, ServiceError> {
+        self.run_audited(
+            caller,
+            PermissionTier::L1Reversible,
+            "create_collection",
+            name.to_owned(),
+            || {
+                let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+                Ok((db.create_collection(name, description)?, None))
+            },
+        )
     }
 
     pub fn rename_collection(
@@ -593,13 +1210,47 @@ impl FontService {
         name: &str,
         new_name: &str,
     ) -> Result<CollectionRecord, ServiceError> {
-        let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        Ok(db.rename_collection(name, new_name)?)
+        self.rename_collection_for_caller(&CallerContext::gui(), name, new_name)
+    }
+
+    pub fn rename_collection_for_caller(
+        &self,
+        caller: &CallerContext,
+        name: &str,
+        new_name: &str,
+    ) -> Result<CollectionRecord, ServiceError> {
+        self.run_audited(
+            caller,
+            PermissionTier::L1Reversible,
+            "rename_collection",
+            format!("{name} -> {new_name}"),
+            || {
+                let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+                Ok((db.rename_collection(name, new_name)?, None))
+            },
+        )
     }
 
     pub fn delete_collection(&self, name: &str) -> Result<(), ServiceError> {
-        let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        Ok(db.delete_collection(name)?)
+        self.delete_collection_for_caller(&CallerContext::gui(), name)
+    }
+
+    pub fn delete_collection_for_caller(
+        &self,
+        caller: &CallerContext,
+        name: &str,
+    ) -> Result<(), ServiceError> {
+        self.run_audited(
+            caller,
+            PermissionTier::L1Reversible,
+            "delete_collection",
+            name.to_owned(),
+            || {
+                let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+                db.delete_collection(name)?;
+                Ok(((), None))
+            },
+        )
     }
 
     pub fn add_to_collection(
@@ -607,8 +1258,16 @@ impl FontService {
         collection_name: &str,
         family: &str,
     ) -> Result<CollectionRecord, ServiceError> {
-        let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        Ok(db.add_to_collection(collection_name, family)?)
+        self.run_audited(
+            &CallerContext::gui(),
+            PermissionTier::L1Reversible,
+            "manage_curation",
+            format!("{collection_name} +{family}"),
+            || {
+                let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+                Ok((db.add_to_collection(collection_name, family)?, None))
+            },
+        )
     }
 
     pub fn remove_from_collection(
@@ -616,8 +1275,16 @@ impl FontService {
         collection_name: &str,
         family: &str,
     ) -> Result<CollectionRecord, ServiceError> {
-        let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        Ok(db.remove_from_collection(collection_name, family)?)
+        self.run_audited(
+            &CallerContext::gui(),
+            PermissionTier::L1Reversible,
+            "manage_curation",
+            format!("{collection_name} -{family}"),
+            || {
+                let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+                Ok((db.remove_from_collection(collection_name, family)?, None))
+            },
+        )
     }
 
     pub fn list_collections(&self) -> Result<Vec<CollectionRecord>, ServiceError> {
@@ -628,23 +1295,61 @@ impl FontService {
     /// Switch to a **Collection** (activate its library faces, deactivate other active library faces,
     /// capturing an automatic Safety snapshot first whenever any active library face will be deactivated).
     pub fn switch_collection(&self, name: &str) -> Result<CollectionApplyResult, ServiceError> {
-        crate::curation_service::apply_collection(
-            &self.db,
-            self.activator.as_ref(),
-            name,
-            SnapshotApplyMode::Switch,
-            self.config_snapshot()?.agent_policy.auto_safety_snapshot,
+        self.switch_collection_for_caller(&CallerContext::gui(), name)
+    }
+
+    pub fn switch_collection_for_caller(
+        &self,
+        caller: &CallerContext,
+        name: &str,
+    ) -> Result<CollectionApplyResult, ServiceError> {
+        self.run_audited(
+            caller,
+            PermissionTier::L1Reversible,
+            "switch_collection",
+            name.to_owned(),
+            || {
+                let auto_safety = self.effective_agent_policy()?.auto_safety_snapshot;
+                let res = crate::curation_service::apply_collection(
+                    &self.db,
+                    self.activator.as_ref(),
+                    name,
+                    SnapshotApplyMode::Switch,
+                    auto_safety,
+                )?;
+                let safety = res.safety_snapshot.clone();
+                Ok((res, safety))
+            },
         )
     }
 
     /// Merge a **Collection** (activate its library faces without deactivating other active faces).
     pub fn merge_collection(&self, name: &str) -> Result<CollectionApplyResult, ServiceError> {
-        crate::curation_service::apply_collection(
-            &self.db,
-            self.activator.as_ref(),
-            name,
-            SnapshotApplyMode::Merge,
-            self.config_snapshot()?.agent_policy.auto_safety_snapshot,
+        self.merge_collection_for_caller(&CallerContext::gui(), name)
+    }
+
+    pub fn merge_collection_for_caller(
+        &self,
+        caller: &CallerContext,
+        name: &str,
+    ) -> Result<CollectionApplyResult, ServiceError> {
+        self.run_audited(
+            caller,
+            PermissionTier::L1Reversible,
+            "merge_collection",
+            name.to_owned(),
+            || {
+                let auto_safety = self.effective_agent_policy()?.auto_safety_snapshot;
+                let res = crate::curation_service::apply_collection(
+                    &self.db,
+                    self.activator.as_ref(),
+                    name,
+                    SnapshotApplyMode::Merge,
+                    auto_safety,
+                )?;
+                let safety = res.safety_snapshot.clone();
+                Ok((res, safety))
+            },
         )
     }
 
@@ -659,12 +1364,31 @@ impl FontService {
         families: Option<&[String]>,
         description: Option<&str>,
     ) -> Result<TakeSnapshotResult, ServiceError> {
-        crate::curation_service::take_snapshot(
-            &self.db,
-            self.activator.as_ref(),
-            name,
-            families,
-            description,
+        self.take_snapshot_for_caller(&CallerContext::gui(), name, families, description)
+    }
+
+    pub fn take_snapshot_for_caller(
+        &self,
+        caller: &CallerContext,
+        name: &str,
+        families: Option<&[String]>,
+        description: Option<&str>,
+    ) -> Result<TakeSnapshotResult, ServiceError> {
+        self.run_audited(
+            caller,
+            PermissionTier::L1Reversible,
+            "take_snapshot",
+            name.to_owned(),
+            || {
+                let res = crate::curation_service::take_snapshot(
+                    &self.db,
+                    self.activator.as_ref(),
+                    name,
+                    families,
+                    description,
+                )?;
+                Ok((res, None))
+            },
         )
     }
 
@@ -674,12 +1398,32 @@ impl FontService {
         name: &str,
         mode: SnapshotApplyMode,
     ) -> Result<ApplySnapshotResult, ServiceError> {
-        crate::curation_service::apply_snapshot(
-            &self.db,
-            self.activator.as_ref(),
-            name,
-            mode,
-            self.config_snapshot()?.agent_policy.auto_safety_snapshot,
+        self.apply_snapshot_for_caller(&CallerContext::gui(), name, mode)
+    }
+
+    pub fn apply_snapshot_for_caller(
+        &self,
+        caller: &CallerContext,
+        name: &str,
+        mode: SnapshotApplyMode,
+    ) -> Result<ApplySnapshotResult, ServiceError> {
+        self.run_audited(
+            caller,
+            PermissionTier::L1Reversible,
+            "apply_snapshot",
+            format!("{name} [{}]", mode.as_str()),
+            || {
+                let auto_safety = self.effective_agent_policy()?.auto_safety_snapshot;
+                let res = crate::curation_service::apply_snapshot(
+                    &self.db,
+                    self.activator.as_ref(),
+                    name,
+                    mode,
+                    auto_safety,
+                )?;
+                let safety = res.safety_snapshot.clone();
+                Ok((res, safety))
+            },
         )
     }
 
@@ -690,7 +1434,26 @@ impl FontService {
 
     /// Delete a **Snapshot** by name.
     pub fn delete_snapshot(&self, name: &str) -> Result<SnapshotSummary, ServiceError> {
-        crate::curation_service::delete_snapshot(&self.db, name)
+        self.delete_snapshot_for_caller(&CallerContext::gui(), name)
+    }
+
+    pub fn delete_snapshot_for_caller(
+        &self,
+        caller: &CallerContext,
+        name: &str,
+    ) -> Result<SnapshotSummary, ServiceError> {
+        self.run_audited(
+            caller,
+            PermissionTier::L1Reversible,
+            "delete_snapshot",
+            name.to_owned(),
+            || {
+                Ok((
+                    crate::curation_service::delete_snapshot(&self.db, name)?,
+                    None,
+                ))
+            },
+        )
     }
 
     /// Export a **Snapshot** to a JSON file.
@@ -704,6 +1467,56 @@ impl FontService {
 
     /// Import a **Snapshot** from a JSON file.
     pub fn import_snapshot_json(&self, path: &Path) -> Result<TakeSnapshotResult, ServiceError> {
-        crate::curation_service::import_snapshot_json(&self.db, path)
+        self.import_snapshot_json_for_caller(&CallerContext::gui(), path)
+    }
+
+    pub fn import_snapshot_json_for_caller(
+        &self,
+        caller: &CallerContext,
+        path: &Path,
+    ) -> Result<TakeSnapshotResult, ServiceError> {
+        let label = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("snapshot.json")
+            .to_owned();
+        self.run_audited(
+            caller,
+            PermissionTier::L1Reversible,
+            "import_snapshot",
+            label,
+            || {
+                Ok((
+                    crate::curation_service::import_snapshot_json(&self.db, path)?,
+                    None,
+                ))
+            },
+        )
+    }
+}
+
+fn summarize_strings(items: &[String]) -> String {
+    match items.len() {
+        0 => "(empty)".into(),
+        1..=3 => items.join(", "),
+        n => format!("{n} targets ({}, ...)", items[0]),
+    }
+}
+
+fn summarize_paths(paths: &[PathBuf]) -> String {
+    let names: Vec<String> = paths
+        .iter()
+        .take(3)
+        .map(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("path")
+                .to_owned()
+        })
+        .collect();
+    match paths.len() {
+        0 => "(empty)".into(),
+        1..=3 => names.join(", "),
+        n => format!("{n} paths ({}, ...)", names[0]),
     }
 }

@@ -8,15 +8,26 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use font_core::activator::ActivationMode;
-use font_core::curation::parse_tag_color_key;
-use font_core::model::TagColorKey;
+use font_core::activator::{
+    ActivationMode, ActivationResult, DeactivationResult, RepairRegistryReport,
+};
+use font_core::audit::AuditFilter;
+use font_core::curation::{CollectionRecord, parse_tag_color_key};
+use font_core::license::LicenseAssessment;
+use font_core::model::{LibraryConfig, ScanReport, TagColorKey};
 use font_core::paths::DataRoot;
 use font_core::query::parse_license_verdict_strict;
-use font_core::snapshot::SnapshotApplyMode;
+use font_core::snapshot::{
+    ApplySnapshotResult, CollectionApplyResult, SnapshotApplyMode, SnapshotSummary,
+    TakeSnapshotResult,
+};
+use font_core::trash::{MoveToTrashResult, PurgeTrashResult, RestoreFromTrashResult};
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use wfm::{
-    CurationSetRequest, FontService, PageParams, QueryArgs, RenderSpecimenRequest, ServiceError,
+    CallerContext, CurationSetRequest, CurationSetResult, FontService, ImportFontsResult,
+    IpcAction, PageParams, QueryArgs, RemoveLibraryResult, RenderSpecimenRequest, ServiceError,
+    SwitchLibraryResult, execute_or_forward_at,
 };
 use win_fonts::WinFontsActivator;
 
@@ -30,6 +41,10 @@ struct Cli {
     /// Override data root directory (takes precedence over WFM_DATA_DIR).
     #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
+
+    /// Optional client identifier recorded in audit_log and matched against agent_policy.clients.
+    #[arg(long = "client-name", global = true)]
+    client_name: Option<String>,
 
     #[command(subcommand)]
     command: Command,
@@ -172,6 +187,12 @@ enum Command {
         /// Apply the repair plan after writing a timestamped JSON backup (defaults to dry-run).
         #[arg(long)]
         apply: bool,
+        /// Strict confirmation flag required for L2 `--apply` operations (sets JSON `confirm: true`).
+        #[arg(long)]
+        confirm: bool,
+        /// Raw JSON confirmation literal (only strict JSON boolean `true` is accepted).
+        #[arg(long)]
+        confirm_raw: Option<String>,
         /// Output structured JSON.
         #[arg(long)]
         json: bool,
@@ -244,12 +265,45 @@ enum Command {
         /// List items currently in Trash.
         #[arg(long, conflicts_with_all = ["move_targets", "restore", "delete"])]
         list: bool,
+        /// Strict confirmation flag required for L2 `--delete` operations (sets JSON `confirm: true`).
+        #[arg(long)]
+        confirm: bool,
+        /// Raw JSON confirmation literal (only strict JSON boolean `true` is accepted).
+        #[arg(long)]
+        confirm_raw: Option<String>,
         /// Output structured JSON.
         #[arg(long)]
         json: bool,
     },
     /// Permanently delete all files from the application's independent Trash.
     EmptyTrash {
+        /// Strict confirmation flag required for L2 `empty-trash` (sets JSON `confirm: true`).
+        #[arg(long)]
+        confirm: bool,
+        /// Raw JSON confirmation literal (only strict JSON boolean `true` is accepted).
+        #[arg(long)]
+        confirm_raw: Option<String>,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Query the immutable append-only audit log (paginated, newest first).
+    AuditLog {
+        /// Page size (default 50, max 200).
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Zero-based pagination offset.
+        #[arg(long)]
+        offset: Option<usize>,
+        /// Filter by action name (e.g. `activate_fonts`, `empty_trash`).
+        #[arg(long)]
+        action: Option<String>,
+        /// Filter by client name (e.g. `mcp:claude`).
+        #[arg(long)]
+        client: Option<String>,
+        /// Filter by channel (`gui`, `cli`, `stdio_mcp`, `http_api`, `named_pipe`).
+        #[arg(long)]
+        channel: Option<String>,
         /// Output structured JSON.
         #[arg(long)]
         json: bool,
@@ -504,15 +558,48 @@ struct ErrorDetail<'a> {
     message: String,
 }
 
-fn open_service(data_dir: Option<PathBuf>) -> Result<FontService, ServiceError> {
+fn resolve_data_root(data_dir: Option<PathBuf>) -> Result<DataRoot, ServiceError> {
     match data_dir {
-        Some(dir) => FontService::open_with_activator(
-            DataRoot::new(dir, true),
-            None,
-            Arc::new(WinFontsActivator::new()),
-        ),
-        None => FontService::open_default(),
+        Some(dir) => Ok(DataRoot::new(dir, true)),
+        None => {
+            let exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+            Ok(DataRoot::resolve(exe_dir.as_deref())?)
+        }
     }
+}
+
+fn open_readonly_service(data_root: &DataRoot) -> Result<FontService, ServiceError> {
+    FontService::open_with_activator(data_root.clone(), None, Arc::new(WinFontsActivator::new()))
+}
+
+fn build_cli_caller(
+    client_name: Option<String>,
+    confirm: bool,
+    confirm_raw: Option<String>,
+) -> CallerContext {
+    let mut caller = CallerContext::cli();
+    if let Some(name) = client_name {
+        caller = caller.with_client_name(name);
+    }
+    if let Some(raw) = confirm_raw {
+        let val = serde_json::from_str::<serde_json::Value>(&raw)
+            .unwrap_or(serde_json::Value::String(raw));
+        caller = caller.with_confirm_raw(val);
+    } else if confirm {
+        caller = caller.with_confirm(true);
+    }
+    caller
+}
+
+fn dispatch_typed<T: DeserializeOwned>(
+    data_root: &DataRoot,
+    caller: &CallerContext,
+    action: IpcAction,
+) -> Result<T, ServiceError> {
+    let val = execute_or_forward_at(data_root, caller, action)?;
+    serde_json::from_value(val).map_err(|e| ServiceError::Ipc(format!("decode IPC result: {e}")))
 }
 
 fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
@@ -528,7 +615,8 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
         | Command::RenderSpecimen { json, .. }
         | Command::Import { json, .. }
         | Command::Trash { json, .. }
-        | Command::EmptyTrash { json }
+        | Command::EmptyTrash { json, .. }
+        | Command::AuditLog { json, .. }
         | Command::Library { json, .. } => *json,
         Command::Curation { action } => match action {
             CurationCommand::List { json, .. } => *json,
@@ -552,10 +640,12 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
         },
     };
 
-    let service = open_service(cli.data_dir).map_err(|e| (want_json, e))?;
+    let data_root = resolve_data_root(cli.data_dir).map_err(|e| (want_json, e))?;
+    let client_name = cli.client_name;
 
     match cli.command {
         Command::Status { json } => {
+            let service = open_readonly_service(&data_root).map_err(|e| (json, e))?;
             let status = service.status().map_err(|e| (json, e))?;
             if json {
                 print_json(&status);
@@ -576,7 +666,9 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
             }
         }
         Command::Scan { json } => {
-            let report = service.scan().map_err(|e| (json, e))?;
+            let caller = build_cli_caller(client_name, false, None);
+            let report: ScanReport =
+                dispatch_typed(&data_root, &caller, IpcAction::Scan).map_err(|e| (json, e))?;
             if json {
                 print_json(&report);
             } else {
@@ -599,6 +691,7 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
             offset,
             query,
         } => {
+            let service = open_readonly_service(&data_root).map_err(|e| (json, e))?;
             let filter = QueryArgs::from(query)
                 .into_family_filter()
                 .map_err(|e| (json, e))?;
@@ -643,6 +736,7 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
             family,
             query,
         } => {
+            let service = open_readonly_service(&data_root).map_err(|e| (json, e))?;
             let filter = QueryArgs::from(query)
                 .into_face_filter(family)
                 .map_err(|e| (json, e))?;
@@ -697,9 +791,17 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
                         .map_err(|e| (json, ServiceError::from(e)))?,
                 )
             };
-            let assessment = service
-                .set_license_override(&family, parsed_verdict, reason)
-                .map_err(|e| (json, e))?;
+            let caller = build_cli_caller(client_name, false, None);
+            let assessment: LicenseAssessment = dispatch_typed(
+                &data_root,
+                &caller,
+                IpcAction::SetLicenseOverride {
+                    family: family.clone(),
+                    verdict: parsed_verdict,
+                    reason,
+                },
+            )
+            .map_err(|e| (json, e))?;
             if json {
                 print_json(&assessment);
             } else {
@@ -722,9 +824,13 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
             } else {
                 ActivationMode::Persistent
             };
-            let result = service
-                .activate_fonts(&targets, mode)
-                .map_err(|e| (json, e))?;
+            let caller = build_cli_caller(client_name, false, None);
+            let result: ActivationResult = dispatch_typed(
+                &data_root,
+                &caller,
+                IpcAction::ActivateFonts { targets, mode },
+            )
+            .map_err(|e| (json, e))?;
             if json {
                 print_json(&result);
             } else {
@@ -739,7 +845,10 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
             }
         }
         Command::Deactivate { targets, json } => {
-            let result = service.deactivate_fonts(&targets).map_err(|e| (json, e))?;
+            let caller = build_cli_caller(client_name, false, None);
+            let result: DeactivationResult =
+                dispatch_typed(&data_root, &caller, IpcAction::DeactivateFonts { targets })
+                    .map_err(|e| (json, e))?;
             if json {
                 print_json(&result);
             } else {
@@ -754,9 +863,25 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
                 );
             }
         }
-        Command::RepairRegistry { apply, json } => {
+        Command::RepairRegistry {
+            apply,
+            confirm,
+            confirm_raw,
+            json,
+        } => {
             let dry_run = !apply;
-            let report = service.repair_registry(dry_run).map_err(|e| (json, e))?;
+            let report: RepairRegistryReport = if dry_run {
+                let service = open_readonly_service(&data_root).map_err(|e| (json, e))?;
+                service.repair_registry(true).map_err(|e| (json, e))?
+            } else {
+                let caller = build_cli_caller(client_name, confirm, confirm_raw);
+                dispatch_typed(
+                    &data_root,
+                    &caller,
+                    IpcAction::RepairRegistry { dry_run: false },
+                )
+                .map_err(|e| (json, e))?
+            };
             if json {
                 print_json(&report);
             } else {
@@ -794,6 +919,7 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
             output,
             include_base64,
         } => {
+            let service = open_readonly_service(&data_root).map_err(|e| (json, e))?;
             let req = RenderSpecimenRequest {
                 family,
                 face_path,
@@ -822,7 +948,10 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
             }
         }
         Command::Import { paths, json } => {
-            let res = service.import_fonts(&paths).map_err(|e| (json, e))?;
+            let caller = build_cli_caller(client_name, false, None);
+            let res: ImportFontsResult =
+                dispatch_typed(&data_root, &caller, IpcAction::ImportFonts { paths })
+                    .map_err(|e| (json, e))?;
             if json {
                 print_json(&res);
             } else {
@@ -842,10 +971,15 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
             restore,
             delete,
             list,
+            confirm,
+            confirm_raw,
             json,
         } => {
             if let Some(targets) = move_targets {
-                let res = service.move_to_trash(&targets).map_err(|e| (json, e))?;
+                let caller = build_cli_caller(client_name, false, None);
+                let res: MoveToTrashResult =
+                    dispatch_typed(&data_root, &caller, IpcAction::MoveToTrash { targets })
+                        .map_err(|e| (json, e))?;
                 if json {
                     print_json(&res);
                 } else {
@@ -858,7 +992,10 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
                     );
                 }
             } else if let Some(ids) = restore {
-                let res = service.restore_from_trash(&ids).map_err(|e| (json, e))?;
+                let caller = build_cli_caller(client_name, false, None);
+                let res: RestoreFromTrashResult =
+                    dispatch_typed(&data_root, &caller, IpcAction::RestoreFromTrash { ids })
+                        .map_err(|e| (json, e))?;
                 if json {
                     print_json(&res);
                 } else {
@@ -869,9 +1006,13 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
                     );
                 }
             } else if let Some(ids) = delete {
-                let res = service
-                    .delete_from_trash_permanently(&ids)
-                    .map_err(|e| (json, e))?;
+                let caller = build_cli_caller(client_name, confirm, confirm_raw);
+                let res: PurgeTrashResult = dispatch_typed(
+                    &data_root,
+                    &caller,
+                    IpcAction::DeleteFromTrashPermanently { ids },
+                )
+                .map_err(|e| (json, e))?;
                 if json {
                     print_json(&res);
                 } else {
@@ -881,6 +1022,7 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
                     );
                 }
             } else if list {
+                let service = open_readonly_service(&data_root).map_err(|e| (json, e))?;
                 let items = service.list_trash().map_err(|e| (json, e))?;
                 if json {
                     print_json(&items);
@@ -908,8 +1050,14 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
                 ));
             }
         }
-        Command::EmptyTrash { json } => {
-            let res = service.empty_trash().map_err(|e| (json, e))?;
+        Command::EmptyTrash {
+            confirm,
+            confirm_raw,
+            json,
+        } => {
+            let caller = build_cli_caller(client_name, confirm, confirm_raw);
+            let res: PurgeTrashResult = dispatch_typed(&data_root, &caller, IpcAction::EmptyTrash)
+                .map_err(|e| (json, e))?;
             if json {
                 print_json(&res);
             } else {
@@ -919,8 +1067,60 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
                 );
             }
         }
+        Command::AuditLog {
+            limit,
+            offset,
+            action,
+            client,
+            channel,
+            json,
+        } => {
+            let service = open_readonly_service(&data_root).map_err(|e| (json, e))?;
+            let filter = AuditFilter {
+                action,
+                client_name: client,
+                channel,
+                success: None,
+            };
+            let page = service
+                .list_audit_log(&filter, PageParams::new(limit, offset))
+                .map_err(|e| (json, e))?;
+            if json {
+                print_json(&page);
+            } else {
+                for entry in &page.items {
+                    let outcome = if entry.success {
+                        "OK".to_owned()
+                    } else {
+                        format!("ERR({})", entry.error_code.as_deref().unwrap_or("unknown"))
+                    };
+                    let actor = entry
+                        .client_name
+                        .as_deref()
+                        .unwrap_or(entry.channel.as_str());
+                    println!(
+                        "#{} [{}] {} | {} | {} -> {} | {}",
+                        entry.id,
+                        entry.timestamp,
+                        entry.channel,
+                        actor,
+                        entry.action,
+                        entry.target_summary,
+                        outcome
+                    );
+                }
+                println!(
+                    "Showing {}/{} audit entries (offset {}, has_more={})",
+                    page.items.len(),
+                    page.total,
+                    page.offset,
+                    page.has_more
+                );
+            }
+        }
         Command::Library { json, action } => match action {
             LibraryAction::List => {
+                let service = open_readonly_service(&data_root).map_err(|e| (json, e))?;
                 let res = service.list_libraries().map_err(|e| (json, e))?;
                 if json {
                     print_json(&res);
@@ -937,7 +1137,10 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
                 }
             }
             LibraryAction::Add { name, path } => {
-                let lib = service.add_library(&name, path).map_err(|e| (json, e))?;
+                let caller = build_cli_caller(client_name, false, None);
+                let lib: LibraryConfig =
+                    dispatch_typed(&data_root, &caller, IpcAction::AddLibrary { name, path })
+                        .map_err(|e| (json, e))?;
                 if json {
                     print_json(&lib);
                 } else {
@@ -950,7 +1153,10 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
                 }
             }
             LibraryAction::Switch { id } => {
-                let res = service.set_active_library(&id).map_err(|e| (json, e))?;
+                let caller = build_cli_caller(client_name, false, None);
+                let res: SwitchLibraryResult =
+                    dispatch_typed(&data_root, &caller, IpcAction::SetActiveLibrary { id })
+                        .map_err(|e| (json, e))?;
                 if json {
                     print_json(&res);
                 } else {
@@ -961,7 +1167,10 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
                 }
             }
             LibraryAction::Remove { id } => {
-                let res = service.remove_library(&id).map_err(|e| (json, e))?;
+                let caller = build_cli_caller(client_name, false, None);
+                let res: RemoveLibraryResult =
+                    dispatch_typed(&data_root, &caller, IpcAction::RemoveLibrary { id })
+                        .map_err(|e| (json, e))?;
                 if json {
                     print_json(&res);
                 } else {
@@ -974,6 +1183,7 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
         },
         Command::Curation { action } => match action {
             CurationCommand::List { full, json } => {
+                let service = open_readonly_service(&data_root).map_err(|e| (json, e))?;
                 let res = service.list_curation(full).map_err(|e| (json, e))?;
                 if json {
                     print_json(&res);
@@ -1025,7 +1235,10 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
                     add_collections,
                     remove_collections,
                 };
-                let res = service.set_curation(&req).map_err(|e| (json, e))?;
+                let caller = build_cli_caller(client_name, false, None);
+                let res: CurationSetResult =
+                    dispatch_typed(&data_root, &caller, IpcAction::SetCuration { request: req })
+                        .map_err(|e| (json, e))?;
                 if json {
                     print_json(&res);
                 } else if let Some(ref fam) = res.family {
@@ -1048,7 +1261,10 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
         },
         Command::Collection { action } => match action {
             CollectionCommand::Switch { name, json } => {
-                let res = service.switch_collection(&name).map_err(|e| (json, e))?;
+                let caller = build_cli_caller(client_name, false, None);
+                let res: CollectionApplyResult =
+                    dispatch_typed(&data_root, &caller, IpcAction::SwitchCollection { name })
+                        .map_err(|e| (json, e))?;
                 if json {
                     print_json(&res);
                 } else {
@@ -1062,7 +1278,10 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
                 }
             }
             CollectionCommand::Merge { name, json } => {
-                let res = service.merge_collection(&name).map_err(|e| (json, e))?;
+                let caller = build_cli_caller(client_name, false, None);
+                let res: CollectionApplyResult =
+                    dispatch_typed(&data_root, &caller, IpcAction::MergeCollection { name })
+                        .map_err(|e| (json, e))?;
                 if json {
                     print_json(&res);
                 } else {
@@ -1075,6 +1294,7 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
                 }
             }
             CollectionCommand::List { json } => {
+                let service = open_readonly_service(&data_root).map_err(|e| (json, e))?;
                 let cols = service.list_collections().map_err(|e| (json, e))?;
                 if json {
                     print_json(&cols);
@@ -1089,9 +1309,13 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
                 description,
                 json,
             } => {
-                let col = service
-                    .create_collection(&name, description.as_deref())
-                    .map_err(|e| (json, e))?;
+                let caller = build_cli_caller(client_name, false, None);
+                let col: CollectionRecord = dispatch_typed(
+                    &data_root,
+                    &caller,
+                    IpcAction::CreateCollection { name, description },
+                )
+                .map_err(|e| (json, e))?;
                 if json {
                     print_json(&col);
                 } else {
@@ -1103,9 +1327,13 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
                 new_name,
                 json,
             } => {
-                let col = service
-                    .rename_collection(&name, &new_name)
-                    .map_err(|e| (json, e))?;
+                let caller = build_cli_caller(client_name, false, None);
+                let col: CollectionRecord = dispatch_typed(
+                    &data_root,
+                    &caller,
+                    IpcAction::RenameCollection { name, new_name },
+                )
+                .map_err(|e| (json, e))?;
                 if json {
                     print_json(&col);
                 } else {
@@ -1113,9 +1341,15 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
                 }
             }
             CollectionCommand::Delete { name, json } => {
-                service.delete_collection(&name).map_err(|e| (json, e))?;
+                let caller = build_cli_caller(client_name, false, None);
+                let val = execute_or_forward_at(
+                    &data_root,
+                    &caller,
+                    IpcAction::DeleteCollection { name: name.clone() },
+                )
+                .map_err(|e| (json, e))?;
                 if json {
-                    print_json(&serde_json::json!({ "deleted": name }));
+                    print_json(&val);
                 } else {
                     println!("Deleted collection '{name}'");
                 }
@@ -1123,6 +1357,7 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
         },
         Command::Snapshot { action } => match action {
             SnapshotCommand::List { full, json } => {
+                let service = open_readonly_service(&data_root).map_err(|e| (json, e))?;
                 let list = service.list_snapshots(full).map_err(|e| (json, e))?;
                 if json {
                     print_json(&list);
@@ -1142,9 +1377,17 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
                 description,
                 json,
             } => {
-                let res = service
-                    .take_snapshot(&name, families.as_deref(), description.as_deref())
-                    .map_err(|e| (json, e))?;
+                let caller = build_cli_caller(client_name, false, None);
+                let res: TakeSnapshotResult = dispatch_typed(
+                    &data_root,
+                    &caller,
+                    IpcAction::TakeSnapshot {
+                        name,
+                        families,
+                        description,
+                    },
+                )
+                .map_err(|e| (json, e))?;
                 if json {
                     print_json(&res);
                 } else {
@@ -1155,9 +1398,16 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
                 }
             }
             SnapshotCommand::Apply { name, mode, json } => {
-                let res = service
-                    .apply_snapshot(&name, mode.into())
-                    .map_err(|e| (json, e))?;
+                let caller = build_cli_caller(client_name, false, None);
+                let res: ApplySnapshotResult = dispatch_typed(
+                    &data_root,
+                    &caller,
+                    IpcAction::ApplySnapshot {
+                        name,
+                        mode: mode.into(),
+                    },
+                )
+                .map_err(|e| (json, e))?;
                 if json {
                     print_json(&res);
                 } else {
@@ -1173,7 +1423,10 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
                 }
             }
             SnapshotCommand::Delete { name, json } => {
-                let deleted = service.delete_snapshot(&name).map_err(|e| (json, e))?;
+                let caller = build_cli_caller(client_name, false, None);
+                let deleted: SnapshotSummary =
+                    dispatch_typed(&data_root, &caller, IpcAction::DeleteSnapshot { name })
+                        .map_err(|e| (json, e))?;
                 if json {
                     print_json(&deleted);
                 } else {
@@ -1184,6 +1437,7 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
                 }
             }
             SnapshotCommand::Export { name, path, json } => {
+                let service = open_readonly_service(&data_root).map_err(|e| (json, e))?;
                 let exported = service
                     .export_snapshot_json(&name, &path)
                     .map_err(|e| (json, e))?;
@@ -1202,7 +1456,10 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
                 }
             }
             SnapshotCommand::Import { path, json } => {
-                let imported = service.import_snapshot_json(&path).map_err(|e| (json, e))?;
+                let caller = build_cli_caller(client_name, false, None);
+                let imported: TakeSnapshotResult =
+                    dispatch_typed(&data_root, &caller, IpcAction::ImportSnapshotJson { path })
+                        .map_err(|e| (json, e))?;
                 if json {
                     print_json(&imported);
                 } else {

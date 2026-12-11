@@ -4,6 +4,7 @@
 //! `LicenseVerdict`, etc.) and stays strictly free of UI and Win32 (`ADR-0003` / `ADR-0005`).
 
 pub mod activator;
+pub mod audit;
 pub mod curation;
 pub mod db;
 pub mod importer;
@@ -19,12 +20,13 @@ pub mod snapshot;
 pub mod test_fixtures;
 pub mod trash;
 
+pub use audit::{AuditEntry, AuditFilter, NewAuditEntry};
 pub use importer::{DuplicateEntry, ImportError, ImportReport, ImportedFile, SkippedEntry};
 pub use license::LicenseAssessment;
 pub use model::{
-    AgentPolicyConfig, AppearanceConfig, Config, Face, FaceId, FaceSlim, FamilySummary, FontFormat,
-    HttpApiConfig, LibraryConfig, LicenseSource, LicenseVerdict, Page, ScanError, ScanReport,
-    Source, StatusSummary, SystemConfig, TagColorKey,
+    AgentPolicyConfig, AppearanceConfig, ClientPermission, Config, Face, FaceId, FaceSlim,
+    FamilySummary, FontFormat, HttpApiConfig, LibraryConfig, LicenseSource, LicenseVerdict, Page,
+    ScanError, ScanReport, Source, StatusSummary, SystemConfig, TagColorKey,
 };
 pub use paths::DataRoot;
 pub use query::{

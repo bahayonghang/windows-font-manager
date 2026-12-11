@@ -3,6 +3,7 @@
 //! All names follow `GLOSSARY.md` (Face, Family, Source, Library, Activate,
 //! Session activation, Collection, Snapshot, Trash, License verdict).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -422,11 +423,25 @@ impl Default for AppearanceConfig {
     }
 }
 
+/// Per-client permission overrides for named Agent callers (e.g. `"mcp:claude"`, `"mcp:cursor"`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClientPermission {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_l1: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_l2: Option<bool>,
+}
+
 /// Permission tier defaults for **Agent clients** (`ADR-0004`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AgentPolicyConfig {
     pub allow_reversible_mutations: bool,
     pub allow_destructive_mutations: bool,
+    pub allow_l1_http: bool,
+    pub allow_l2: bool,
+    pub clients: BTreeMap<String, ClientPermission>,
     pub auto_safety_snapshot: bool,
 }
 
@@ -435,6 +450,9 @@ impl Default for AgentPolicyConfig {
         Self {
             allow_reversible_mutations: true,
             allow_destructive_mutations: false,
+            allow_l1_http: false,
+            allow_l2: false,
+            clients: BTreeMap::new(),
             auto_safety_snapshot: true,
         }
     }

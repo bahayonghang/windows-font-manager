@@ -527,13 +527,21 @@ fn cli_end_to_end_import_library_trash_and_empty_trash_json() {
     assert_eq!(restore_json["restored"].as_array().unwrap().len(), 1);
     assert_eq!(restore_json["restored"][0]["renamed"], false);
 
-    // 5. wfm empty-trash --json
+    // 5. wfm empty-trash --confirm --json (L2 requires explicit allow_l2 + strict --confirm)
+    let mut cfg = root.load_config().unwrap();
+    cfg.agent_policy.allow_l2 = true;
+    root.save_config(&cfg).unwrap();
+
     let empty_out = Command::new(bin)
         .env("WFM_DATA_DIR", &data_dir)
-        .args(["empty-trash", "--json"])
+        .args(["empty-trash", "--confirm", "--json"])
         .output()
         .unwrap();
-    assert!(empty_out.status.success());
+    assert!(
+        empty_out.status.success(),
+        "empty-trash stderr: {}",
+        String::from_utf8_lossy(&empty_out.stderr)
+    );
     let empty_json: Value = serde_json::from_slice(&empty_out.stdout).unwrap();
     assert_eq!(empty_json["removed_count"], 1);
 
