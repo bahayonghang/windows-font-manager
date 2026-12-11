@@ -6,7 +6,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 
-use font_core::model::LibraryConfig;
+use font_core::model::{LanguagePref, LibraryConfig};
 use font_core::trash::TrashItem;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -206,16 +206,20 @@ pub fn trigger_import_file_picker(shell: &mut AppShell, cx: &mut Context<AppShel
     if shell.trash_state.importing {
         return;
     }
+    let lang = shell.language();
+    let title = crate::i18n::pick(
+        lang,
+        "选择要导入的字体文件或压缩包",
+        "Select font files or ZIP archives to import",
+    );
+    let filter_name = crate::i18n::pick(lang, "字体文件与压缩包", "Fonts and ZIP archives");
     cx.spawn(async move |this, cx| {
         let picked = cx
             .background_executor()
             .spawn(async move {
                 rfd::FileDialog::new()
-                    .set_title("选择要导入的字体文件或压缩包")
-                    .add_filter(
-                        "字体文件与压缩包",
-                        &["ttf", "otf", "ttc", "otc", "woff", "zip"],
-                    )
+                    .set_title(title)
+                    .add_filter(filter_name, &["ttf", "otf", "ttc", "otc", "woff", "zip"])
                     .pick_files()
             })
             .await;
@@ -241,8 +245,11 @@ pub fn start_import_paths(shell: &mut AppShell, paths: Vec<PathBuf>, cx: &mut Co
         return;
     }
 
+    let lang = shell.language();
     shell.trash_state.importing = true;
-    shell.set_notice(Some("正在导入字体文件…".into()));
+    shell.set_notice(Some(
+        crate::i18n::pick(lang, "正在导入字体文件…", "Importing font files…").to_owned(),
+    ));
     shell.set_error(None);
     cx.notify();
 
@@ -256,7 +263,10 @@ pub fn start_import_paths(shell: &mut AppShell, paths: Vec<PathBuf>, cx: &mut Co
             shell.trash_state.importing = false;
             match res {
                 Ok(outcome) => {
-                    shell.set_notice(Some(summarize_import_result(&outcome)));
+                    shell.set_notice(Some(summarize_import_result_for_lang(
+                        &outcome,
+                        shell.language(),
+                    )));
                     shell.set_error(None);
                     shell.reload_cached();
                     shell.bump_preview_generation();
@@ -276,17 +286,16 @@ pub fn trigger_add_library_picker(shell: &mut AppShell, cx: &mut Context<AppShel
     let Some(svc) = shell.service_arc() else {
         return;
     };
+    let lang = shell.language();
+    let title = crate::i18n::pick(lang, "选择新的字体库目录", "Select a new Library folder");
+    let default_name = crate::i18n::pick(lang, "自定义字体库", "Custom Library");
     shell.trash_state.library_picker_open = false;
     cx.notify();
 
     cx.spawn(async move |this, cx| {
         let picked = cx
             .background_executor()
-            .spawn(async move {
-                rfd::FileDialog::new()
-                    .set_title("选择新的字体库目录")
-                    .pick_folder()
-            })
+            .spawn(async move { rfd::FileDialog::new().set_title(title).pick_folder() })
             .await;
 
         let Some(folder) = picked else {
@@ -298,7 +307,7 @@ pub fn trigger_add_library_picker(shell: &mut AppShell, cx: &mut Context<AppShel
             .and_then(|s| s.to_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("自定义字体库")
+            .unwrap_or(default_name)
             .to_owned();
 
         let res = cx
@@ -312,10 +321,18 @@ pub fn trigger_add_library_picker(shell: &mut AppShell, cx: &mut Context<AppShel
         let _ = this.update(cx, |shell, cx| {
             match res {
                 Ok(switched) => {
-                    shell.set_notice(Some(format!(
-                        "已添加并切换至字体库「{}」",
-                        switched.active_library.name
-                    )));
+                    let msg = match shell.language() {
+                        LanguagePref::ZhCn => {
+                            format!("已添加并切换至字体库「{}」", switched.active_library.name)
+                        }
+                        LanguagePref::En => {
+                            format!(
+                                "Added and switched to Library \"{}\"",
+                                switched.active_library.name
+                            )
+                        }
+                    };
+                    shell.set_notice(Some(msg));
                     shell.set_error(None);
                     shell.reload_cached();
                     shell.bump_preview_generation();
@@ -335,8 +352,16 @@ pub fn switch_active_library(shell: &mut AppShell, id: String, cx: &mut Context<
     let Some(svc) = shell.service_arc() else {
         return;
     };
+    let lang = shell.language();
     shell.trash_state.library_picker_open = false;
-    shell.set_notice(Some("正在切换字体库并重新扫描…".into()));
+    shell.set_notice(Some(
+        crate::i18n::pick(
+            lang,
+            "正在切换字体库并重新扫描…",
+            "Switching Library and rescanning…",
+        )
+        .to_owned(),
+    ));
     cx.notify();
 
     cx.spawn(async move |this, cx| {
@@ -348,10 +373,15 @@ pub fn switch_active_library(shell: &mut AppShell, id: String, cx: &mut Context<
         let _ = this.update(cx, |shell, cx| {
             match res {
                 Ok(switched) => {
-                    shell.set_notice(Some(format!(
-                        "已切换字体库：{}",
-                        switched.active_library.name
-                    )));
+                    let msg = match shell.language() {
+                        LanguagePref::ZhCn => {
+                            format!("已切换字体库：{}", switched.active_library.name)
+                        }
+                        LanguagePref::En => {
+                            format!("Switched Library to: {}", switched.active_library.name)
+                        }
+                    };
+                    shell.set_notice(Some(msg));
                     shell.set_error(None);
                     shell.reload_cached();
                     shell.bump_preview_generation();
@@ -371,13 +401,22 @@ pub fn detach_library(shell: &mut AppShell, id: String, cx: &mut Context<AppShel
     let Some(svc) = shell.service_arc() else {
         return;
     };
+    let lang = shell.language();
     shell.trash_state.library_picker_open = false;
     match svc.remove_library(&id) {
         Ok(res) => {
-            shell.set_notice(Some(format!(
-                "已移除字体库「{}」（磁盘文件未删除）",
-                res.removed.name
-            )));
+            let msg = match lang {
+                LanguagePref::ZhCn => {
+                    format!("已移除字体库「{}」（磁盘文件未删除）", res.removed.name)
+                }
+                LanguagePref::En => {
+                    format!(
+                        "Detached Library \"{}\" (disk files untouched)",
+                        res.removed.name
+                    )
+                }
+            };
+            shell.set_notice(Some(msg));
             shell.set_error(None);
             shell.reload_cached();
             shell.bump_preview_generation();
@@ -401,15 +440,31 @@ pub fn move_families_to_trash(
     if targets.is_empty() {
         return;
     }
+    let lang = shell.language();
     match svc.move_to_trash(&targets) {
         Ok(res) => {
-            let mut msg = format!("已将 {} 个字体文件移入回收站", res.moved.len());
-            if !res.skipped_system.is_empty() {
-                msg.push_str(&format!(
-                    "，跳过 {} 个系统字体（只读保护）",
-                    res.skipped_system.len()
-                ));
-            }
+            let msg = match lang {
+                LanguagePref::ZhCn => {
+                    let mut m = format!("已将 {} 个字体文件移入回收站", res.moved.len());
+                    if !res.skipped_system.is_empty() {
+                        m.push_str(&format!(
+                            "，跳过 {} 个系统字体（只读保护）",
+                            res.skipped_system.len()
+                        ));
+                    }
+                    m
+                }
+                LanguagePref::En => {
+                    let mut m = format!("Moved {} font file(s) to Trash", res.moved.len());
+                    if !res.skipped_system.is_empty() {
+                        m.push_str(&format!(
+                            ", skipped {} System font(s) (read-only)",
+                            res.skipped_system.len()
+                        ));
+                    }
+                    m
+                }
+            };
             shell.set_notice(Some(msg));
             shell.set_error(None);
             shell.reload_cached();
@@ -427,20 +482,32 @@ pub fn restore_trash_item(shell: &mut AppShell, id: String, cx: &mut Context<App
     let Some(svc) = shell.service_arc() else {
         return;
     };
+    let lang = shell.language();
     match svc.restore_from_trash(&[id]) {
         Ok(res) => {
             if let Some(item) = res.restored.first() {
                 let msg = if item.renamed {
-                    format!(
-                        "已恢复「{}」并重命名为 {}",
-                        item.family_name,
-                        item.restored_path
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("新文件")
-                    )
+                    let fallback = crate::i18n::pick(lang, "新文件", "renamed file");
+                    let name = item
+                        .restored_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(fallback);
+                    match lang {
+                        LanguagePref::ZhCn => {
+                            format!("已恢复「{}」并重命名为 {name}", item.family_name)
+                        }
+                        LanguagePref::En => {
+                            format!("Restored \"{}\" as {name}", item.family_name)
+                        }
+                    }
                 } else {
-                    format!("已恢复「{}」至原目录", item.family_name)
+                    match lang {
+                        LanguagePref::ZhCn => format!("已恢复「{}」至原目录", item.family_name),
+                        LanguagePref::En => {
+                            format!("Restored \"{}\" to its original folder", item.family_name)
+                        }
+                    }
                 };
                 shell.set_notice(Some(msg));
             }
@@ -468,6 +535,7 @@ fn execute_confirmed_trash_action(
     let Some(svc) = shell.service_arc() else {
         return;
     };
+    let lang = shell.language();
     let result = match action {
         TrashConfirmAction::PermanentDelete { id, .. } => svc.delete_from_trash_permanently(&[id]),
         TrashConfirmAction::EmptyAll { .. } => svc.empty_trash(),
@@ -475,11 +543,19 @@ fn execute_confirmed_trash_action(
     };
     match result {
         Ok(res) => {
-            shell.set_notice(Some(format!(
-                "已永久删除 {} 个文件，释放 {}",
-                res.removed_count,
-                format_bytes(res.freed_bytes)
-            )));
+            let freed = format_bytes(res.freed_bytes);
+            let msg = match lang {
+                LanguagePref::ZhCn => {
+                    format!("已永久删除 {} 个文件，释放 {freed}", res.removed_count)
+                }
+                LanguagePref::En => {
+                    format!(
+                        "Permanently deleted {} file(s), freed {freed}",
+                        res.removed_count
+                    )
+                }
+            };
+            shell.set_notice(Some(msg));
             shell.set_error(None);
             shell.reload_cached();
         }
@@ -1023,12 +1099,28 @@ pub fn format_trashed_date(rfc3339: &str) -> String {
     }
 }
 
+#[cfg(test)]
 pub fn summarize_import_result(res: &ImportFontsResult) -> String {
+    summarize_import_result_for_lang(res, LanguagePref::ZhCn)
+}
+
+pub fn summarize_import_result_for_lang(res: &ImportFontsResult, lang: LanguagePref) -> String {
     let imported = res.report.imported.len();
     let duplicates = res.report.duplicates.len();
     let skipped = res.report.skipped.len();
     let errors = res.report.errors.len();
-    format!("已导入 {imported} 个字体文件（重复 {duplicates}，跳过 {skipped}，错误 {errors}）")
+    match lang {
+        LanguagePref::ZhCn => {
+            format!(
+                "已导入 {imported} 个字体文件（重复 {duplicates}，跳过 {skipped}，错误 {errors}）"
+            )
+        }
+        LanguagePref::En => {
+            format!(
+                "Imported {imported} font file(s) ({duplicates} duplicates, {skipped} skipped, {errors} errors)"
+            )
+        }
+    }
 }
 
 #[cfg(test)]

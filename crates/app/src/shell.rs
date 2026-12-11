@@ -19,6 +19,11 @@ use font_core::model::{
 };
 use font_core::query::{LicenseCoverage, LicenseFilter, ScopeCounts, SortOrder};
 use font_core::raster::{DEFAULT_CJK_PREVIEW_TEXT, DEFAULT_LATIN_PREVIEW_TEXT};
+
+/// Stock mixed Latin+CJK string stored by default `AppearanceConfig`; treated as
+/// empty in the GUI so script-aware per-family defaults avoid `.notdef` tofu boxes.
+pub(crate) const STOCK_MIXED_PREVIEW_TEXT: &str =
+    "Sphinx of black quartz, judge my vow. 永和九年，岁在癸丑。";
 use font_core::snapshot::{SnapshotApplyMode, SnapshotSummary};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
@@ -385,7 +390,12 @@ impl AppShell {
 
         crate::i18n::apply_gpui_locale(initial_language);
 
-        let initial_preview_text = initial_appearance.preview_text;
+        let initial_preview_text =
+            if initial_appearance.preview_text.trim() == STOCK_MIXED_PREVIEW_TEXT {
+                String::new()
+            } else {
+                initial_appearance.preview_text
+            };
         let initial_preview_size =
             (initial_appearance.preview_size as f32).clamp(MIN_PREVIEW_SIZE, MAX_PREVIEW_SIZE);
 
@@ -1257,7 +1267,8 @@ impl AppShell {
     fn scroll_to_family_index(&self, idx: usize) {
         match self.view_mode {
             ViewMode::Grid => {
-                let row = idx / font_grid::CARDS_PER_ROW;
+                let cols = font_grid::grid_columns(self.detail_state.detail.is_some());
+                let row = idx / cols;
                 self.grid_scroll_handle
                     .scroll_to_item(row, ScrollStrategy::Nearest);
             }
@@ -1439,7 +1450,7 @@ impl AppShell {
             .as_deref()
             .and_then(|sel| self.families.iter().position(|f| f.family == sel));
         let cols = match self.view_mode {
-            ViewMode::Grid => font_grid::CARDS_PER_ROW,
+            ViewMode::Grid => font_grid::grid_columns(self.detail_state.detail.is_some()),
             ViewMode::List => 1,
             ViewMode::Specimen => SPECIMEN_WALL_COLS,
         };
@@ -1714,16 +1725,29 @@ impl AppShell {
         let Some(ref svc) = self.service else {
             return;
         };
-        let reason = verdict.map(|_| "用户手动设置".to_owned());
+        let lang = self.language;
+        let reason =
+            verdict.map(|_| crate::i18n::pick(lang, "用户手动设置", "Manual override").to_owned());
         match svc.set_license_override(&family, verdict, reason) {
             Ok(assessment) => {
                 self.last_notice = Some(if verdict.is_some() {
-                    format!(
-                        "已手动更新「{family}」授权为：{}",
-                        assessment.verdict.as_str()
-                    )
+                    match lang {
+                        LanguagePref::ZhCn => format!(
+                            "已手动更新「{family}」授权为：{}",
+                            assessment.verdict.as_str()
+                        ),
+                        LanguagePref::En => format!(
+                            "Updated \"{family}\" license verdict to: {}",
+                            assessment.verdict.as_str()
+                        ),
+                    }
                 } else {
-                    format!("已恢复「{family}」自动授权判定")
+                    match lang {
+                        LanguagePref::ZhCn => format!("已恢复「{family}」自动授权判定"),
+                        LanguagePref::En => {
+                            format!("Restored automatic license verdict for \"{family}\"")
+                        }
+                    }
                 });
                 self.last_error = None;
                 self.reload_cached();
@@ -1797,40 +1821,63 @@ impl AppShell {
     }
 
     pub fn toggle_compare_family(&mut self, family: String, cx: &mut Context<Self>) {
+        let lang = self.language;
         match self.compare_state.toggle_family(family.clone()) {
             CompareToggleOutcome::Added => {
-                self.last_notice = Some(format!(
-                    "已将「{family}」加入对比（{}/{}）",
-                    self.compare_state.count(),
-                    MAX_COMPARE_FAMILIES
-                ));
+                let count = self.compare_state.count();
+                self.last_notice = Some(match lang {
+                    LanguagePref::ZhCn => {
+                        format!("已将「{family}」加入对比（{count}/{MAX_COMPARE_FAMILIES}）")
+                    }
+                    LanguagePref::En => {
+                        format!("Added \"{family}\" to Compare ({count}/{MAX_COMPARE_FAMILIES})")
+                    }
+                });
                 self.last_error = None;
             }
             CompareToggleOutcome::Removed => {
-                self.last_notice = Some(format!("已将「{family}」移出对比"));
+                self.last_notice = Some(match lang {
+                    LanguagePref::ZhCn => format!("已将「{family}」移出对比"),
+                    LanguagePref::En => format!("Removed \"{family}\" from Compare"),
+                });
                 self.last_error = None;
             }
             CompareToggleOutcome::LimitReached => {
-                self.last_notice = Some(format!(
-                    "最多同时对比 {MAX_COMPARE_FAMILIES} 个字族，请先移除一个后再添加"
-                ));
+                self.last_notice = Some(match lang {
+                    LanguagePref::ZhCn => {
+                        format!("最多同时对比 {MAX_COMPARE_FAMILIES} 个字族，请先移除一个后再添加")
+                    }
+                    LanguagePref::En => format!(
+                        "Compare supports up to {MAX_COMPARE_FAMILIES} families — remove one first"
+                    ),
+                });
             }
         }
         cx.notify();
     }
 
     pub fn add_compare_family(&mut self, family: String, cx: &mut Context<Self>) {
+        let lang = self.language;
         match self.compare_state.add_family(family.clone()) {
             CompareToggleOutcome::Added => {
-                self.last_notice = Some(format!(
-                    "已将「{family}」加入对比（{}/{}）",
-                    self.compare_state.count(),
-                    MAX_COMPARE_FAMILIES
-                ));
+                let count = self.compare_state.count();
+                self.last_notice = Some(match lang {
+                    LanguagePref::ZhCn => {
+                        format!("已将「{family}」加入对比（{count}/{MAX_COMPARE_FAMILIES}）")
+                    }
+                    LanguagePref::En => {
+                        format!("Added \"{family}\" to Compare ({count}/{MAX_COMPARE_FAMILIES})")
+                    }
+                });
                 self.last_error = None;
             }
             CompareToggleOutcome::LimitReached => {
-                self.last_notice = Some(format!("最多同时对比 {MAX_COMPARE_FAMILIES} 个字族"));
+                self.last_notice = Some(match lang {
+                    LanguagePref::ZhCn => format!("最多同时对比 {MAX_COMPARE_FAMILIES} 个字族"),
+                    LanguagePref::En => {
+                        format!("Compare supports up to {MAX_COMPARE_FAMILIES} families")
+                    }
+                });
             }
             CompareToggleOutcome::Removed => {}
         }
@@ -1839,14 +1886,19 @@ impl AppShell {
 
     pub fn remove_compare_family(&mut self, family: String, cx: &mut Context<Self>) {
         if self.compare_state.remove_family(&family) {
-            self.last_notice = Some(format!("已将「{family}」移出对比"));
+            self.last_notice = Some(match self.language {
+                LanguagePref::ZhCn => format!("已将「{family}」移出对比"),
+                LanguagePref::En => format!("Removed \"{family}\" from Compare"),
+            });
             cx.notify();
         }
     }
 
     pub fn clear_compare_families(&mut self, cx: &mut Context<Self>) {
         self.compare_state.clear();
-        self.last_notice = Some("已清空对比列表".into());
+        self.last_notice = Some(
+            crate::i18n::pick(self.language, "已清空对比列表", "Cleared Compare list").to_owned(),
+        );
         cx.notify();
     }
 
@@ -1877,14 +1929,20 @@ impl AppShell {
         let Some(ref svc) = self.service else {
             return;
         };
+        let lang = self.language;
         let targets = [family];
         let res = if currently_active {
             svc.deactivate_fonts(&targets).map(|r| {
                 if !r.skipped_system.is_empty() {
-                    Some(format!(
-                        "已跳过 {} 个系统字体（只读保护）",
-                        r.skipped_system.len()
-                    ))
+                    Some(match lang {
+                        LanguagePref::ZhCn => {
+                            format!("已跳过 {} 个系统字体（只读保护）", r.skipped_system.len())
+                        }
+                        LanguagePref::En => format!(
+                            "Skipped {} System font(s) (read-only)",
+                            r.skipped_system.len()
+                        ),
+                    })
                 } else {
                     None
                 }
@@ -1892,12 +1950,24 @@ impl AppShell {
         } else {
             svc.activate_fonts(&targets, mode).map(|r| {
                 if !r.skipped_system.is_empty() {
-                    Some(format!(
-                        "已跳过 {} 个系统字体（只读保护）",
-                        r.skipped_system.len()
-                    ))
+                    Some(match lang {
+                        LanguagePref::ZhCn => {
+                            format!("已跳过 {} 个系统字体（只读保护）", r.skipped_system.len())
+                        }
+                        LanguagePref::En => format!(
+                            "Skipped {} System font(s) (read-only)",
+                            r.skipped_system.len()
+                        ),
+                    })
                 } else if matches!(mode, ActivationMode::Session) && r.changed {
-                    Some("已启用会话激活（退出应用自动卸载）".to_string())
+                    Some(
+                        crate::i18n::pick(
+                            lang,
+                            "已启用会话激活（退出应用自动卸载）",
+                            "Session activation enabled (unloads on exit)",
+                        )
+                        .to_owned(),
+                    )
                 } else {
                     None
                 }
@@ -1935,23 +2005,36 @@ impl AppShell {
         if targets.is_empty() {
             return;
         }
+        let lang = self.language;
         let res = if activate {
-            svc.activate_fonts(&targets, mode).map(|r| {
-                format!(
+            svc.activate_fonts(&targets, mode).map(|r| match lang {
+                LanguagePref::ZhCn => format!(
                     "批量激活完成：{} 项生效，{} 项已激活，{} 项系统跳过",
                     r.activated.len(),
                     r.already_active.len(),
                     r.skipped_system.len()
-                )
+                ),
+                LanguagePref::En => format!(
+                    "Batch activate: {} activated, {} already active, {} System skipped",
+                    r.activated.len(),
+                    r.already_active.len(),
+                    r.skipped_system.len()
+                ),
             })
         } else {
-            svc.deactivate_fonts(&targets).map(|r| {
-                format!(
+            svc.deactivate_fonts(&targets).map(|r| match lang {
+                LanguagePref::ZhCn => format!(
                     "批量停用完成：{} 项停用，{} 项已停用，{} 项系统跳过",
                     r.deactivated.len(),
                     r.already_inactive.len(),
                     r.skipped_system.len()
-                )
+                ),
+                LanguagePref::En => format!(
+                    "Batch deactivate: {} deactivated, {} already inactive, {} System skipped",
+                    r.deactivated.len(),
+                    r.already_inactive.len(),
+                    r.skipped_system.len()
+                ),
             })
         };
         match res {
@@ -1980,12 +2063,14 @@ impl AppShell {
         let Some(ref svc) = self.service else {
             return;
         };
+        let lang = self.language;
         match svc.toggle_favorite(&family) {
             Ok(updated) => {
-                self.last_notice = Some(if updated.favorite {
-                    format!("已收藏字族「{}」", updated.family)
-                } else {
-                    format!("已取消收藏「{}」", updated.family)
+                self.last_notice = Some(match (lang, updated.favorite) {
+                    (LanguagePref::ZhCn, true) => format!("已收藏字族「{}」", updated.family),
+                    (LanguagePref::ZhCn, false) => format!("已取消收藏「{}」", updated.family),
+                    (LanguagePref::En, true) => format!("Favorited \"{}\"", updated.family),
+                    (LanguagePref::En, false) => format!("Unfavorited \"{}\"", updated.family),
                 });
                 self.last_error = None;
                 self.reload_cached();
@@ -2021,7 +2106,10 @@ impl AppShell {
         };
         match svc.set_note(&family, &note) {
             Ok(_) => {
-                self.last_notice = Some("已更新字族备注".into());
+                self.last_notice = Some(
+                    crate::i18n::pick(self.language, "已更新字族备注", "Updated family note")
+                        .to_owned(),
+                );
                 self.last_error = None;
                 self.reload_cached();
             }
@@ -2059,9 +2147,11 @@ impl AppShell {
         let Some(kind) = self.modal_kind else {
             return;
         };
+        let lang = self.language;
         let name = self.modal_input.read(cx).value().trim().to_owned();
         if name.is_empty() {
-            self.last_error = Some("名称不能为空".into());
+            self.last_error =
+                Some(crate::i18n::pick(lang, "名称不能为空", "Name cannot be empty").to_owned());
             cx.notify();
             return;
         }
@@ -2069,25 +2159,68 @@ impl AppShell {
             return;
         };
         let res = match kind {
-            CurationModalKind::CreateCollection => svc
-                .create_collection(&name, None)
-                .map(|c| format!("已创建分组「{}」", c.name)),
-            CurationModalKind::CreateTag => svc
-                .create_tag(&name, self.modal_tag_color)
-                .map(|t| format!("已创建标签「{}」", t.name)),
-            CurationModalKind::TakeSnapshot => svc.take_snapshot(&name, None, None).map(|r| {
-                if r.overwritten {
-                    format!(
-                        "已覆盖快照「{}」（{} 个字重）",
-                        r.snapshot.name, r.snapshot.face_count
-                    )
-                } else {
-                    format!(
-                        "已保存快照「{}」（{} 个字重）",
-                        r.snapshot.name, r.snapshot.face_count
-                    )
-                }
-            }),
+            CurationModalKind::CreateCollection => {
+                svc.create_collection(&name, None).map(|c| match lang {
+                    LanguagePref::ZhCn => format!("已创建分组「{}」", c.name),
+                    LanguagePref::En => format!("Created Collection \"{}\"", c.name),
+                })
+            }
+            CurationModalKind::CreateTag => {
+                svc.create_tag(&name, self.modal_tag_color)
+                    .map(|t| match lang {
+                        LanguagePref::ZhCn => format!("已创建标签「{}」", t.name),
+                        LanguagePref::En => format!("Created Tag \"{}\"", t.name),
+                    })
+            }
+            CurationModalKind::TakeSnapshot => {
+                svc.take_snapshot(&name, None, None)
+                    .map(|r| match (lang, r.overwritten) {
+                        (LanguagePref::ZhCn, true) => format!(
+                            "已覆盖快照「{}」（{} 个字重）",
+                            r.snapshot.name, r.snapshot.face_count
+                        ),
+                        (LanguagePref::ZhCn, false) => format!(
+                            "已保存快照「{}」（{} 个字重）",
+                            r.snapshot.name, r.snapshot.face_count
+                        ),
+                        (LanguagePref::En, true) => format!(
+                            "Overwrote Snapshot \"{}\" ({} face(s))",
+                            r.snapshot.name, r.snapshot.face_count
+                        ),
+                        (LanguagePref::En, false) => format!(
+                            "Saved Snapshot \"{}\" ({} face(s))",
+                            r.snapshot.name, r.snapshot.face_count
+                        ),
+                    })
+            }
+            CurationModalKind::TakePartialSnapshot => {
+                let selected: Vec<String> = self
+                    .families
+                    .iter()
+                    .filter(|f| self.selected_families.contains(&f.family))
+                    .map(|f| f.family.clone())
+                    .collect();
+                svc.take_snapshot(&name, Some(&selected), None).map(|r| {
+                    match (lang, r.overwritten) {
+                        (LanguagePref::ZhCn, true) => format!(
+                            "已覆盖部分快照「{}」（{} 个字重）",
+                            r.snapshot.name, r.snapshot.face_count
+                        ),
+                        (LanguagePref::ZhCn, false) => format!(
+                            "已保存部分快照「{}」（{} 个字重）",
+                            r.snapshot.name, r.snapshot.face_count
+                        ),
+                        (LanguagePref::En, true) => format!(
+                            "Overwrote partial Snapshot \"{}\" ({} face(s))",
+                            r.snapshot.name, r.snapshot.face_count
+                        ),
+                        (LanguagePref::En, false) => format!(
+                            "Saved partial Snapshot \"{}\" ({} face(s))",
+                            r.snapshot.name, r.snapshot.face_count
+                        ),
+                    }
+                })
+            }
         };
         match res {
             Ok(msg) => {
@@ -2112,9 +2245,15 @@ impl AppShell {
         let Some(ref svc) = self.service else {
             return;
         };
+        let lang = self.language;
         match svc.add_to_collection(&collection_name, &family) {
             Ok(col) => {
-                self.last_notice = Some(format!("已将「{family}」加入分组「{}」", col.name));
+                self.last_notice = Some(match lang {
+                    LanguagePref::ZhCn => format!("已将「{family}」加入分组「{}」", col.name),
+                    LanguagePref::En => {
+                        format!("Added \"{family}\" to Collection \"{}\"", col.name)
+                    }
+                });
                 self.last_error = None;
                 self.reload_cached();
             }
@@ -2166,29 +2305,54 @@ impl AppShell {
         let Some(ref svc) = self.service else {
             return;
         };
+        let lang = self.language;
         let res = match mode {
             SnapshotApplyMode::Switch => svc.switch_collection(&collection_name),
             SnapshotApplyMode::Merge => svc.merge_collection(&collection_name),
         };
         match res {
             Ok(r) => {
-                let safety_suffix = r
-                    .safety_snapshot
-                    .as_deref()
-                    .map(|s| format!("（已自动保存安全快照：{s}）"))
-                    .unwrap_or_default();
-                self.last_notice = Some(format!(
-                    "分组「{}」已{}：激活 {}、停用 {}{}",
-                    r.collection,
-                    if mode == SnapshotApplyMode::Switch {
-                        "切换"
-                    } else {
-                        "合并"
-                    },
-                    r.activated.len(),
-                    r.deactivated.len(),
-                    safety_suffix
-                ));
+                let msg = match lang {
+                    LanguagePref::ZhCn => {
+                        let safety_suffix = r
+                            .safety_snapshot
+                            .as_deref()
+                            .map(|s| format!("（已自动保存安全快照：{s}）"))
+                            .unwrap_or_default();
+                        format!(
+                            "分组「{}」已{}：激活 {}、停用 {}{}",
+                            r.collection,
+                            if mode == SnapshotApplyMode::Switch {
+                                "切换"
+                            } else {
+                                "合并"
+                            },
+                            r.activated.len(),
+                            r.deactivated.len(),
+                            safety_suffix
+                        )
+                    }
+                    LanguagePref::En => {
+                        let safety_suffix = r
+                            .safety_snapshot
+                            .as_deref()
+                            .map(|s| format!(" (Safety snapshot: {s})"))
+                            .unwrap_or_default();
+                        format!(
+                            "Collection \"{}\" {}: {} activated, {} deactivated{}",
+                            r.collection,
+                            if mode == SnapshotApplyMode::Switch {
+                                "switched"
+                            } else {
+                                "merged"
+                            },
+                            r.activated.len(),
+                            r.deactivated.len(),
+                            safety_suffix
+                        )
+                    }
+                };
+                self.last_notice = Some(msg);
                 self.last_error = None;
                 self.reload_cached();
             }
@@ -2212,7 +2376,10 @@ impl AppShell {
                 {
                     self.active_collection_filter = None;
                 }
-                self.last_notice = Some(format!("已删除分组「{collection_name}」"));
+                self.last_notice = Some(match self.language {
+                    LanguagePref::ZhCn => format!("已删除分组「{collection_name}」"),
+                    LanguagePref::En => format!("Deleted Collection \"{collection_name}\""),
+                });
                 self.last_error = None;
                 self.reload_cached();
             }
@@ -2232,26 +2399,52 @@ impl AppShell {
         let Some(ref svc) = self.service else {
             return;
         };
+        let lang = self.language;
         match svc.apply_snapshot(&snapshot_name, mode) {
             Ok(r) => {
-                let safety_suffix = r
-                    .safety_snapshot
-                    .as_deref()
-                    .map(|s| format!("（已自动保存安全快照：{s}）"))
-                    .unwrap_or_default();
-                self.last_notice = Some(format!(
-                    "快照「{}」已{}：激活 {}、停用 {}、缺失 {}{}",
-                    r.snapshot,
-                    if mode == SnapshotApplyMode::Switch {
-                        "切换"
-                    } else {
-                        "合并"
-                    },
-                    r.activated.len(),
-                    r.deactivated.len(),
-                    r.missing_files.len(),
-                    safety_suffix
-                ));
+                let msg = match lang {
+                    LanguagePref::ZhCn => {
+                        let safety_suffix = r
+                            .safety_snapshot
+                            .as_deref()
+                            .map(|s| format!("（已自动保存安全快照：{s}）"))
+                            .unwrap_or_default();
+                        format!(
+                            "快照「{}」已{}：激活 {}、停用 {}、缺失 {}{}",
+                            r.snapshot,
+                            if mode == SnapshotApplyMode::Switch {
+                                "切换"
+                            } else {
+                                "合并"
+                            },
+                            r.activated.len(),
+                            r.deactivated.len(),
+                            r.missing_files.len(),
+                            safety_suffix
+                        )
+                    }
+                    LanguagePref::En => {
+                        let safety_suffix = r
+                            .safety_snapshot
+                            .as_deref()
+                            .map(|s| format!(" (Safety snapshot: {s})"))
+                            .unwrap_or_default();
+                        format!(
+                            "Snapshot \"{}\" {}: {} activated, {} deactivated, {} missing{}",
+                            r.snapshot,
+                            if mode == SnapshotApplyMode::Switch {
+                                "switched"
+                            } else {
+                                "merged"
+                            },
+                            r.activated.len(),
+                            r.deactivated.len(),
+                            r.missing_files.len(),
+                            safety_suffix
+                        )
+                    }
+                };
+                self.last_notice = Some(msg);
                 self.last_error = None;
                 self.reload_cached();
             }
@@ -2268,7 +2461,10 @@ impl AppShell {
         };
         match svc.delete_snapshot(&snapshot_name) {
             Ok(deleted) => {
-                self.last_notice = Some(format!("已删除快照「{}」", deleted.name));
+                self.last_notice = Some(match self.language {
+                    LanguagePref::ZhCn => format!("已删除快照「{}」", deleted.name),
+                    LanguagePref::En => format!("Deleted Snapshot \"{}\"", deleted.name),
+                });
                 self.last_error = None;
                 self.reload_cached();
             }
@@ -2277,6 +2473,120 @@ impl AppShell {
             }
         }
         cx.notify();
+    }
+
+    pub fn trigger_import_snapshot_json(&mut self, cx: &mut Context<Self>) {
+        let Some(svc) = self.service.clone() else {
+            return;
+        };
+        let lang = self.language;
+        let title = crate::i18n::pick(lang, "导入快照 JSON 文件", "Import Snapshot JSON");
+        let filter_label = crate::i18n::pick(lang, "JSON 快照文件", "JSON Snapshot");
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .set_title(title)
+                        .add_filter(filter_label, &["json"])
+                        .pick_file()
+                })
+                .await;
+            let Some(path) = picked else {
+                return;
+            };
+            let res = cx
+                .background_executor()
+                .spawn(async move { svc.import_snapshot_json(&path) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                match res {
+                    Ok(imported) => {
+                        let msg = match shell.language() {
+                            LanguagePref::ZhCn => format!(
+                                "已导入快照「{}」（{} 个字重）",
+                                imported.snapshot.name, imported.snapshot.face_count
+                            ),
+                            LanguagePref::En => format!(
+                                "Imported Snapshot \"{}\" ({} face(s))",
+                                imported.snapshot.name, imported.snapshot.face_count
+                            ),
+                        };
+                        shell.last_notice = Some(msg);
+                        shell.last_error = None;
+                        shell.reload_cached();
+                    }
+                    Err(err) => {
+                        shell.last_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn trigger_export_snapshot_json(&mut self, snapshot_name: String, cx: &mut Context<Self>) {
+        let Some(svc) = self.service.clone() else {
+            return;
+        };
+        let lang = self.language;
+        let title = crate::i18n::pick(lang, "导出快照为 JSON 文件", "Export Snapshot as JSON");
+        let filter_label = crate::i18n::pick(lang, "JSON 快照文件", "JSON Snapshot");
+        let default_file = format!(
+            "{}.json",
+            snapshot_name
+                .chars()
+                .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                })
+                .collect::<String>()
+        );
+        cx.spawn(async move |this, cx| {
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    rfd::FileDialog::new()
+                        .set_title(title)
+                        .set_file_name(&default_file)
+                        .add_filter(filter_label, &["json"])
+                        .save_file()
+                })
+                .await;
+            let Some(path) = picked else {
+                return;
+            };
+            let name_for_task = snapshot_name.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { svc.export_snapshot_json(&name_for_task, &path) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                match res {
+                    Ok(exported) => {
+                        let msg = match shell.language() {
+                            LanguagePref::ZhCn => format!(
+                                "已导出快照「{}」（{} 个字重）",
+                                exported.name, exported.face_count
+                            ),
+                            LanguagePref::En => format!(
+                                "Exported Snapshot \"{}\" ({} face(s))",
+                                exported.name, exported.face_count
+                            ),
+                        };
+                        shell.last_notice = Some(msg);
+                        shell.last_error = None;
+                    }
+                    Err(err) => {
+                        shell.last_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
@@ -2395,7 +2705,7 @@ impl AppShell {
     /// Resolve effective Preview text: user input if non-empty, otherwise script-aware default.
     pub fn effective_preview_text(&self, family: &FamilySummary) -> String {
         let trimmed = self.preview_text.trim();
-        if !trimmed.is_empty() {
+        if !trimmed.is_empty() && trimmed != STOCK_MIXED_PREVIEW_TEXT {
             return trimmed.to_owned();
         }
         if family.localized_family.is_some() {
@@ -2455,7 +2765,14 @@ impl AppShell {
         let mut http_cfg = svc.config().http_api;
         if !http_cfg.enabled {
             if was_running {
-                self.last_notice = Some("已停止本地 127.0.0.1 HTTP API 服务".into());
+                self.last_notice = Some(
+                    crate::i18n::pick(
+                        self.language,
+                        "已停止本地 127.0.0.1 HTTP API 服务",
+                        "Stopped local 127.0.0.1 HTTP API server",
+                    )
+                    .to_owned(),
+                );
                 self.last_error = None;
             }
             cx.notify();
@@ -2490,9 +2807,16 @@ impl AppShell {
             Ok(handle) => {
                 let bound_port = handle.port();
                 self.http_server = Some(handle);
-                self.last_notice = Some(format!(
-                    "本地 HTTP API 与 Streamable MCP 已监听 127.0.0.1:{bound_port}"
-                ));
+                self.last_notice = Some(match self.language {
+                    LanguagePref::ZhCn => {
+                        format!("本地 HTTP API 与 Streamable MCP 已监听 127.0.0.1:{bound_port}")
+                    }
+                    LanguagePref::En => {
+                        format!(
+                            "Local HTTP API & Streamable MCP listening on 127.0.0.1:{bound_port}"
+                        )
+                    }
+                });
                 self.last_error = None;
 
                 cx.spawn(async move |this, cx| {
@@ -2528,7 +2852,10 @@ impl AppShell {
             Err(err) => {
                 http_cfg.enabled = false;
                 let _ = svc.update_http_api_config(http_cfg);
-                self.last_error = Some(format!("启动本地 HTTP API 失败：{err}"));
+                self.last_error = Some(match self.language {
+                    LanguagePref::ZhCn => format!("启动本地 HTTP API 失败：{err}"),
+                    LanguagePref::En => format!("Failed to start local HTTP API: {err}"),
+                });
             }
         }
         self.refresh_tray_snapshot(cx);
@@ -2708,7 +3035,12 @@ impl AppShell {
                         lang,
                         cx,
                     ))
-                    .child(render_snapshots_section(&self.snapshots, lang, cx)),
+                    .child(render_snapshots_section(
+                        &self.snapshots,
+                        !self.selected_families.is_empty(),
+                        lang,
+                        cx,
+                    )),
             )
             .child(self.nav_item(Nav::Trash, cx))
             .child(
@@ -2783,7 +3115,10 @@ impl AppShell {
         }
         let count = self.families.len();
         let inner = match self.view_mode {
-            ViewMode::Grid => font_grid::render_font_grid(count, &self.grid_scroll_handle, cx),
+            ViewMode::Grid => {
+                let cols = font_grid::grid_columns(self.detail_state.detail.is_some());
+                font_grid::render_font_grid(count, cols, &self.grid_scroll_handle, cx)
+            }
             ViewMode::List => font_list::render_font_list(count, &self.list_scroll_handle, cx),
             ViewMode::Specimen => render_specimen_wall(count, &self.specimen_scroll_handle, cx),
         };

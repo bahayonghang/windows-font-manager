@@ -11,10 +11,11 @@ use crate::shell::AppShell;
 use crate::theme::{RADIUS_CONTROL, SPACE_MD, SPACE_SM, SPACE_XS, TypeScale, UiTheme};
 use crate::views::collections::CurationModalKind;
 
-/// Render the sidebar **Snapshots** section with Take Snapshot button and per-item
-/// Switch / Merge / Delete actions.
+/// Render the sidebar **Snapshots** section with Take / Partial Snapshot, Import JSON,
+/// and per-item Switch / Merge / Export JSON / Delete actions.
 pub fn render_snapshots_section(
     snapshots: &[SnapshotSummary],
+    has_selection: bool,
     lang: LanguagePref,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
@@ -22,15 +23,41 @@ pub fn render_snapshots_section(
     let hover = t.hover.color();
     let safety_tint = t.tag_tint(TagColorKey::Amber);
 
-    let header = h_flex()
-        .px(px(SPACE_MD))
-        .items_center()
-        .justify_between()
-        .child(
+    let mut header_actions = h_flex().items_center().gap(px(2.));
+    if has_selection {
+        header_actions = header_actions.child(
             div()
+                .id("btn-take-partial-snapshot")
+                .accessibility_id("btn-take-partial-snapshot")
+                .px(px(4.))
+                .py(px(2.))
+                .rounded(px(RADIUS_CONTROL))
                 .type_meta()
                 .text_color(t.muted.color())
-                .child(tr(lang, StrKey::SidebarSnapshots)),
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.open_curation_modal(CurationModalKind::TakePartialSnapshot, window, cx);
+                }))
+                .child(tr(lang, StrKey::SidebarSnapPartial)),
+        );
+    }
+    header_actions = header_actions
+        .child(
+            div()
+                .id("btn-import-snapshot-json")
+                .accessibility_id("btn-import-snapshot-json")
+                .px(px(4.))
+                .py(px(2.))
+                .rounded(px(RADIUS_CONTROL))
+                .type_meta()
+                .text_color(t.muted.color())
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.trigger_import_snapshot_json(cx);
+                }))
+                .child(tr(lang, StrKey::SidebarSnapImport)),
         )
         .child(
             div()
@@ -49,6 +76,18 @@ pub fn render_snapshots_section(
                 .child(tr(lang, StrKey::SidebarSnapButton)),
         );
 
+    let header = h_flex()
+        .px(px(SPACE_MD))
+        .items_center()
+        .justify_between()
+        .child(
+            div()
+                .type_meta()
+                .text_color(t.muted.color())
+                .child(tr(lang, StrKey::SidebarSnapshots)),
+        )
+        .child(header_actions);
+
     let mut section = v_flex().gap(px(SPACE_XS)).child(header);
 
     if snapshots.is_empty() {
@@ -65,6 +104,7 @@ pub fn render_snapshots_section(
     for (idx, snap) in snapshots.iter().enumerate() {
         let snap_switch = snap.name.clone();
         let snap_merge = snap.name.clone();
+        let snap_export = snap.name.clone();
         let snap_del = snap.name.clone();
 
         let mut title_row = h_flex().items_center().justify_between().gap(px(4.)).child(
@@ -160,6 +200,22 @@ pub fn render_snapshots_section(
                                 );
                             }))
                             .child(tr(lang, StrKey::ActionMerge)),
+                    )
+                    .child(
+                        div()
+                            .id(("snap-export", idx))
+                            .px(px(SPACE_XS))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .type_meta()
+                            .text_color(t.muted.color())
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.trigger_export_snapshot_json(snap_export.clone(), cx);
+                            }))
+                            .child(tr(lang, StrKey::ActionExportShort)),
                     )
                     .child(div().flex_1())
                     .child(

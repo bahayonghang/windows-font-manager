@@ -17,20 +17,34 @@ use crate::theme::{self, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, TypeS
 use crate::views::collections::{DraggedFamily, DraggedFamilyBadge};
 use crate::views::{render_family_badges, render_preview_slot};
 
-/// Fixed cards per virtualized grid row (keeps density <= 3–4 cards per row).
+/// Default cards per virtualized grid row when the right Detail Panel is closed.
 pub const CARDS_PER_ROW: usize = 3;
 
-/// Render the virtualized 3-column Grid view over all filtered families.
+/// Compact cards per row when the right Detail Panel is open so cards stay roomy.
+pub const CARDS_PER_ROW_WITH_DETAIL: usize = 2;
+
+/// Resolve Grid column count for the current Detail Panel open state.
+pub const fn grid_columns(detail_open: bool) -> usize {
+    if detail_open {
+        CARDS_PER_ROW_WITH_DETAIL
+    } else {
+        CARDS_PER_ROW
+    }
+}
+
+/// Render the virtualized 2- or 3-column Grid view over all filtered families.
 pub fn render_font_grid(
     total_families: usize,
+    cols: usize,
     scroll_handle: &UniformListScrollHandle,
     cx: &mut Context<AppShell>,
 ) -> AnyElement {
-    let row_count = total_families.div_ceil(CARDS_PER_ROW);
+    let cols = cols.max(1);
+    let row_count = total_families.div_ceil(cols);
     uniform_list(
         "family-grid",
         row_count,
-        cx.processor(|this, range: Range<usize>, window, cx| {
+        cx.processor(move |this, range: Range<usize>, window, cx| {
             let dpi = window.scale_factor();
             let preview_size = this.preview_size();
             let slot_height = (preview_size * 1.55 + 16.0).clamp(56.0, 168.0);
@@ -40,14 +54,14 @@ pub fn render_font_grid(
 
             range
                 .map(|row_ix| {
-                    let start = row_ix * CARDS_PER_ROW;
+                    let start = row_ix * cols;
                     let mut row = h_flex()
                         .w_full()
                         .px(px(SPACE_XL))
                         .py(px(SPACE_XS))
                         .gap(px(SPACE_MD));
 
-                    for col in 0..CARDS_PER_ROW {
+                    for col in 0..cols {
                         let ix = start + col;
                         if let Some(family) = this.families().get(ix).cloned() {
                             let text = this.effective_preview_text(&family);
@@ -73,7 +87,7 @@ pub fn render_font_grid(
                                 cx,
                             ));
                         } else {
-                            // Keep trailing partial row aligned cleanly to the 3-column grid.
+                            // Keep trailing partial row aligned cleanly to the column grid.
                             row = row.child(div().flex_1().min_w_0());
                         }
                     }

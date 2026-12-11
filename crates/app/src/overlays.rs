@@ -1093,14 +1093,28 @@ impl ConfirmDialog {
             id: id.into(),
             title: title.into(),
             body: body.into(),
-            confirm_label: "确认".into(),
-            cancel_label: "取消".into(),
+            confirm_label: crate::i18n::tr(
+                font_core::model::LanguagePref::ZhCn,
+                crate::i18n::StrKey::ActionConfirm,
+            )
+            .into(),
+            cancel_label: crate::i18n::tr(
+                font_core::model::LanguagePref::ZhCn,
+                crate::i18n::StrKey::CommonCancel,
+            )
+            .into(),
             danger: false,
             focus_handle,
             return_focus: None,
             on_confirm: None,
             on_cancel: None,
         }
+    }
+
+    pub fn language(mut self, lang: font_core::model::LanguagePref) -> Self {
+        self.confirm_label = crate::i18n::tr(lang, crate::i18n::StrKey::ActionConfirm).into();
+        self.cancel_label = crate::i18n::tr(lang, crate::i18n::StrKey::CommonCancel).into();
+        self
     }
 
     pub fn confirm_label(mut self, label: impl Into<SharedString>) -> Self {

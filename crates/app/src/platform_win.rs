@@ -752,7 +752,7 @@ mod platform {
         }
     }
 
-    fn activate_popup_row(hwnd: HWND, state: &PopupMenuState, row: usize) {
+    fn send_popup_row_event(state: &PopupMenuState, row: usize) {
         let ev = match row {
             0 => Some(TrayEvent::ShowWindow),
             2 => Some(TrayEvent::ToggleHttpApi),
@@ -762,7 +762,6 @@ mod platform {
         if let Some(ev) = ev {
             let _ = state.shared.sender.send(ev);
         }
-        let _ = unsafe { DestroyWindow(hwnd) };
     }
 
     unsafe extern "system" fn tray_host_wnd_proc(
@@ -853,21 +852,27 @@ mod platform {
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
+                let mut should_destroy = false;
                 if !ptr.is_null() {
-                    let state = unsafe { &*ptr };
                     let y = ((lparam.0 >> 16) & 65535) as i16 as i32;
                     if let Some(row) = row_at_y(y) {
-                        activate_popup_row(hwnd, state, row);
+                        let state = unsafe { &*ptr };
+                        send_popup_row_event(state, row);
+                        should_destroy = true;
                     }
+                }
+                if should_destroy {
+                    let _ = unsafe { DestroyWindow(hwnd) };
                 }
                 LRESULT(0)
             }
             WM_KEYDOWN => {
+                let mut should_destroy = false;
                 if !ptr.is_null() {
-                    let state = unsafe { &mut *ptr };
                     let vk = (wparam.0 & 65535) as u16;
+                    let state = unsafe { &mut *ptr };
                     if vk == VK_ESCAPE_CODE {
-                        let _ = unsafe { DestroyWindow(hwnd) };
+                        should_destroy = true;
                     } else if vk == VK_DOWN_CODE {
                         state.hovered_row = Some(match state.hovered_row {
                             Some(0) => 2,
@@ -885,8 +890,12 @@ mod platform {
                     } else if vk == VK_RETURN_CODE
                         && let Some(row) = state.hovered_row
                     {
-                        activate_popup_row(hwnd, state, row);
+                        send_popup_row_event(state, row);
+                        should_destroy = true;
                     }
+                }
+                if should_destroy {
+                    let _ = unsafe { DestroyWindow(hwnd) };
                 }
                 LRESULT(0)
             }

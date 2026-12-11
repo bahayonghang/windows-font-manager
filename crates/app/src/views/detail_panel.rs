@@ -196,6 +196,14 @@ pub fn trigger_export_family_dialog(
     shell.detail_state.exporting = true;
     cx.notify();
 
+    let lang = shell.language();
+    let zip_title = crate::i18n::pick(lang, "导出字族为 ZIP 压缩包", "Export Family as ZIP");
+    let zip_filter = crate::i18n::pick(lang, "ZIP 压缩包", "ZIP archive");
+    let dir_title = crate::i18n::pick(
+        lang,
+        "选择导出字族的目标文件夹",
+        "Select destination folder for Family export",
+    );
     let default_zip_name = format!("{}.zip", sanitize_export_stem(&family));
     cx.spawn(async move |this, cx| {
         let picked = cx
@@ -203,14 +211,12 @@ pub fn trigger_export_family_dialog(
             .spawn(async move {
                 if as_zip {
                     rfd::FileDialog::new()
-                        .set_title("导出字族为 ZIP 压缩包")
+                        .set_title(zip_title)
                         .set_file_name(&default_zip_name)
-                        .add_filter("ZIP 压缩包", &["zip"])
+                        .add_filter(zip_filter, &["zip"])
                         .save_file()
                 } else {
-                    rfd::FileDialog::new()
-                        .set_title("选择导出字族的目标文件夹")
-                        .pick_folder()
+                    rfd::FileDialog::new().set_title(dir_title).pick_folder()
                 }
             })
             .await;
@@ -233,16 +239,33 @@ pub fn trigger_export_family_dialog(
             shell.detail_state.exporting = false;
             match export_res {
                 Ok(res) => {
-                    let kind = if res.is_zip { "ZIP" } else { "目录" };
-                    let lic_note = if res.exported_license_files.is_empty() {
-                        String::new()
-                    } else {
-                        format!("，附带 {} 份协议文件", res.exported_license_files.len())
+                    let msg = match shell.language() {
+                        LanguagePref::ZhCn => {
+                            let kind = if res.is_zip { "ZIP" } else { "目录" };
+                            let lic_note = if res.exported_license_files.is_empty() {
+                                String::new()
+                            } else {
+                                format!("，附带 {} 份协议文件", res.exported_license_files.len())
+                            };
+                            format!(
+                                "已导出字族「{family}」到 {kind}（{} 个字体文件{lic_note}）",
+                                res.exported_font_files.len()
+                            )
+                        }
+                        LanguagePref::En => {
+                            let kind = if res.is_zip { "ZIP" } else { "folder" };
+                            let lic_note = if res.exported_license_files.is_empty() {
+                                String::new()
+                            } else {
+                                format!(", {} license file(s)", res.exported_license_files.len())
+                            };
+                            format!(
+                                "Exported \"{family}\" to {kind} ({} font file(s){lic_note})",
+                                res.exported_font_files.len()
+                            )
+                        }
                     };
-                    shell.set_notice(Some(format!(
-                        "已导出字族「{family}」到 {kind}（{} 个字体文件{lic_note}）",
-                        res.exported_font_files.len()
-                    )));
+                    shell.set_notice(Some(msg));
                     shell.set_error(None);
                 }
                 Err(err) => {
@@ -419,7 +442,7 @@ pub fn render_detail_panel(
 
 fn resolve_detail_preview_text(shell: &AppShell, detail: &FamilyDetail) -> String {
     let custom = shell.raw_preview_text().trim();
-    if !custom.is_empty() {
+    if !custom.is_empty() && custom != crate::shell::STOCK_MIXED_PREVIEW_TEXT {
         return custom.to_owned();
     }
     if detail.localized_family.is_some() || detail.cjk_chars > 0 {

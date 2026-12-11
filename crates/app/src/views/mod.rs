@@ -238,16 +238,27 @@ pub fn render_preview_slot(
     let t = cx.global::<UiTheme>().tokens;
     match lookup {
         PreviewLookup::Ready(cached) => {
+            // Fit bitmap height proportionally so ObjectFit::Contain never horizontally
+            // centers a downscaled specimen away from the left edge.
+            let height_scale = if cached.logical_height > slot_height && cached.logical_height > 0.0
+            {
+                slot_height / cached.logical_height
+            } else {
+                1.0
+            };
+            let draw_w = (cached.logical_width * height_scale).max(1.0);
+            let draw_h = (cached.logical_height * height_scale).max(1.0);
             let mut slot = h_flex()
                 .w_full()
                 .h(px(slot_height))
                 .gap(px(SPACE_SM))
                 .overflow_hidden()
+                .justify_start()
                 .items_center()
                 .child(
                     img(ImageSource::Render(cached.image))
-                        .w(px(cached.logical_width))
-                        .h(px(cached.logical_height))
+                        .w(px(draw_w))
+                        .h(px(draw_h))
                         .max_w_full()
                         .max_h(px(slot_height))
                         .object_fit(ObjectFit::Contain),

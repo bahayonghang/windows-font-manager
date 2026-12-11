@@ -33,6 +33,7 @@ pub enum CurationModalKind {
     CreateCollection,
     CreateTag,
     TakeSnapshot,
+    TakePartialSnapshot,
 }
 
 impl CurationModalKind {
@@ -41,6 +42,7 @@ impl CurationModalKind {
             CurationModalKind::CreateCollection => StrKey::ModalCreateCollectionTitle,
             CurationModalKind::CreateTag => StrKey::ModalCreateTagTitle,
             CurationModalKind::TakeSnapshot => StrKey::ModalTakeSnapshotTitle,
+            CurationModalKind::TakePartialSnapshot => StrKey::ModalTakePartialSnapshotTitle,
         };
         tr(lang, key)
     }
@@ -50,6 +52,7 @@ impl CurationModalKind {
             CurationModalKind::CreateCollection => StrKey::ModalCreateCollectionConfirm,
             CurationModalKind::CreateTag => StrKey::ModalCreateTagConfirm,
             CurationModalKind::TakeSnapshot => StrKey::ModalTakeSnapshotConfirm,
+            CurationModalKind::TakePartialSnapshot => StrKey::ModalTakePartialSnapshotConfirm,
         };
         tr(lang, key)
     }
@@ -58,7 +61,9 @@ impl CurationModalKind {
         let key = match self {
             CurationModalKind::CreateCollection => StrKey::ModalCreateCollectionPlaceholder,
             CurationModalKind::CreateTag => StrKey::ModalCreateTagPlaceholder,
-            CurationModalKind::TakeSnapshot => StrKey::ModalTakeSnapshotPlaceholder,
+            CurationModalKind::TakeSnapshot | CurationModalKind::TakePartialSnapshot => {
+                StrKey::ModalTakeSnapshotPlaceholder
+            }
         };
         tr(lang, key)
     }

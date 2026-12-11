@@ -505,7 +505,11 @@ pub fn open_folder_in_explorer(shell: &mut AppShell, path: &Path, cx: &mut Conte
     #[cfg(windows)]
     {
         if let Err(err) = std::process::Command::new("explorer.exe").arg(path).spawn() {
-            shell.set_error(Some(format!("无法打开资源管理器：{err}")));
+            let msg = match shell.language() {
+                LanguagePref::ZhCn => format!("无法打开资源管理器：{err}"),
+                LanguagePref::En => format!("Failed to open File Explorer: {err}"),
+            };
+            shell.set_error(Some(msg));
             cx.notify();
         }
     }
@@ -523,7 +527,14 @@ pub fn run_registry_repair_dry_run(shell: &mut AppShell, cx: &mut Context<AppShe
         .settings_state
         .expanded
         .insert(EXPANDER_REGISTRY_REPAIR);
-    shell.set_notice(Some("正在预检 HKCU 字体注册表…".into()));
+    shell.set_notice(Some(
+        crate::i18n::pick(
+            shell.language(),
+            "正在预检 HKCU 字体注册表…",
+            "Inspecting HKCU font registry…",
+        )
+        .to_owned(),
+    ));
     cx.notify();
 
     cx.spawn(async move |this, cx| {
@@ -534,13 +545,21 @@ pub fn run_registry_repair_dry_run(shell: &mut AppShell, cx: &mut Context<AppShe
         let _ = this.update(cx, |shell, cx| {
             match res {
                 Ok(report) => {
-                    let msg = if report.actions.is_empty() {
-                        "预检完成：未发现 HKCU 字体注册表异常".to_owned()
-                    } else {
-                        format!(
+                    let msg = match (shell.language(), report.actions.is_empty()) {
+                        (LanguagePref::ZhCn, true) => {
+                            "预检完成：未发现 HKCU 字体注册表异常".to_owned()
+                        }
+                        (LanguagePref::ZhCn, false) => format!(
                             "预检完成：发现 {} 项异常，可点击“备份并执行修复”处理",
                             report.actions.len()
-                        )
+                        ),
+                        (LanguagePref::En, true) => {
+                            "Dry run complete: no HKCU font registry issues found".to_owned()
+                        }
+                        (LanguagePref::En, false) => format!(
+                            "Dry run complete: found {} issue(s); click Backup & Repair to fix",
+                            report.actions.len()
+                        ),
                     };
                     shell.settings_state.repair_report = Some(report);
                     shell.set_notice(Some(msg));
@@ -561,7 +580,14 @@ pub fn execute_registry_repair_apply(shell: &mut AppShell, cx: &mut Context<AppS
         return;
     };
     shell.settings_state.repair_confirm_open = false;
-    shell.set_notice(Some("正在备份并修复 HKCU 字体注册表…".into()));
+    shell.set_notice(Some(
+        crate::i18n::pick(
+            shell.language(),
+            "正在备份并修复 HKCU 字体注册表…",
+            "Backing up and repairing HKCU font registry…",
+        )
+        .to_owned(),
+    ));
     cx.notify();
 
     cx.spawn(async move |this, cx| {
@@ -572,15 +598,31 @@ pub fn execute_registry_repair_apply(shell: &mut AppShell, cx: &mut Context<AppS
         let _ = this.update(cx, |shell, cx| {
             match res {
                 Ok(report) => {
-                    let backup_msg = report
-                        .backup_path
-                        .as_deref()
-                        .map(|p| format!("，备份已保存至 {}", p.display()))
-                        .unwrap_or_default();
-                    shell.set_notice(Some(format!(
-                        "注册表修复完成：共应用 {} 项变更{}",
-                        report.applied_count, backup_msg
-                    )));
+                    let msg = match shell.language() {
+                        LanguagePref::ZhCn => {
+                            let backup_msg = report
+                                .backup_path
+                                .as_deref()
+                                .map(|p| format!("，备份已保存至 {}", p.display()))
+                                .unwrap_or_default();
+                            format!(
+                                "注册表修复完成：共应用 {} 项变更{}",
+                                report.applied_count, backup_msg
+                            )
+                        }
+                        LanguagePref::En => {
+                            let backup_msg = report
+                                .backup_path
+                                .as_deref()
+                                .map(|p| format!("; backup saved to {}", p.display()))
+                                .unwrap_or_default();
+                            format!(
+                                "Registry repair complete: applied {} change(s){}",
+                                report.applied_count, backup_msg
+                            )
+                        }
+                    };
+                    shell.set_notice(Some(msg));
                     shell.settings_state.repair_report = Some(report);
                     shell.set_error(None);
                     shell.reload_cached();
@@ -635,7 +677,11 @@ pub fn apply_http_port_delta(
         .update(cx, |s, cx| s.set_value(next_port.to_string(), window, cx));
     match svc.update_http_api_config(cfg) {
         Ok(_) => {
-            shell.set_notice(Some(format!("已更新 HTTP 端口为 {next_port}")));
+            let msg = match shell.language() {
+                LanguagePref::ZhCn => format!("已更新 HTTP 端口为 {next_port}"),
+                LanguagePref::En => format!("Updated HTTP port to {next_port}"),
+            };
+            shell.set_notice(Some(msg));
             shell.set_error(None);
             shell.sync_http_server(cx);
         }
@@ -662,12 +708,23 @@ pub fn apply_http_port_from_input(
         .trim()
         .to_owned();
     let Ok(port) = raw.parse::<u16>() else {
-        shell.set_error(Some(format!("端口格式无效：{raw}（请输入 1024–65535）")));
+        let msg = match shell.language() {
+            LanguagePref::ZhCn => format!("端口格式无效：{raw}（请输入 1024–65535）"),
+            LanguagePref::En => format!("Invalid port: {raw} (enter 1024–65535)"),
+        };
+        shell.set_error(Some(msg));
         cx.notify();
         return;
     };
     if port < 1024 {
-        shell.set_error(Some("建议使用 1024–65535 范围内的非特权本地端口".into()));
+        shell.set_error(Some(
+            crate::i18n::pick(
+                shell.language(),
+                "建议使用 1024–65535 范围内的非特权本地端口",
+                "Use an unprivileged local port in the 1024–65535 range",
+            )
+            .to_owned(),
+        ));
         cx.notify();
         return;
     }
@@ -679,7 +736,11 @@ pub fn apply_http_port_from_input(
         .update(cx, |s, cx| s.set_value(port.to_string(), window, cx));
     match svc.update_http_api_config(cfg) {
         Ok(_) => {
-            shell.set_notice(Some(format!("已保存 HTTP 端口：{port}")));
+            let msg = match shell.language() {
+                LanguagePref::ZhCn => format!("已保存 HTTP 端口：{port}"),
+                LanguagePref::En => format!("Saved HTTP port: {port}"),
+            };
+            shell.set_notice(Some(msg));
             shell.set_error(None);
             shell.sync_http_server(cx);
         }
@@ -698,7 +759,14 @@ pub fn reset_http_token(shell: &mut AppShell, cx: &mut Context<AppShell>) {
     cfg.token = Some(generate_bearer_token());
     match svc.update_http_api_config(cfg) {
         Ok(_) => {
-            shell.set_notice(Some("已生成新的 256 位随机 Bearer 令牌".into()));
+            shell.set_notice(Some(
+                crate::i18n::pick(
+                    shell.language(),
+                    "已生成新的 256 位随机 Bearer 令牌",
+                    "Generated a new 256-bit random Bearer token",
+                )
+                .to_owned(),
+            ));
             shell.set_error(None);
             shell.sync_http_server(cx);
         }

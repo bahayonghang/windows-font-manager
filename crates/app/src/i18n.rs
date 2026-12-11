@@ -597,6 +597,22 @@ define_strings! {
     TrayPauseHttp => ("暂停本地 HTTP API", "Pause Local HTTP API"),
     TrayResumeHttp => ("恢复本地 HTTP API", "Resume Local HTTP API"),
     TrayQuit => ("退出", "Quit"),
+
+    // --- Additional Snapshot & Dialog Actions ---
+    ActionConfirm => ("确认", "Confirm"),
+    SidebarSnapPartial => ("部分", "Partial"),
+    SidebarSnapImport => ("导入", "Import"),
+    ActionExportShort => ("导出", "Export"),
+    ModalTakePartialSnapshotTitle => ("保存部分快照（已选字族）", "Take Partial Snapshot (Selected)"),
+    ModalTakePartialSnapshotConfirm => ("保存部分快照", "Save Partial"),
+}
+
+/// Select a bilingual string slice for `lang` (for dynamic runtime notices & file dialogs).
+pub const fn pick<'a>(lang: LanguagePref, zh: &'a str, en: &'a str) -> &'a str {
+    match lang {
+        LanguagePref::ZhCn => zh,
+        LanguagePref::En => en,
+    }
 }
 
 // ---------------------------------------------------------------------------
