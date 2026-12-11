@@ -460,6 +460,7 @@ impl Default for AgentPolicyConfig {
 
 /// Local loopback HTTP API configuration (disabled by default).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HttpApiConfig {
     pub enabled: bool,
     pub bind_addr: String,
@@ -478,11 +479,43 @@ impl Default for HttpApiConfig {
     }
 }
 
-/// Scanning scope toggles for OS-owned and per-user directories.
+/// UI language preference persisted in `config.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum LanguagePref {
+    #[default]
+    #[serde(rename = "zh-CN", alias = "zh_cn", alias = "zh")]
+    ZhCn,
+    #[serde(rename = "en", alias = "en-US", alias = "en_us")]
+    En,
+}
+
+impl LanguagePref {
+    pub const ALL: [Self; 2] = [Self::ZhCn, Self::En];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ZhCn => "zh-CN",
+            Self::En => "en",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "en" | "en-us" | "en_us" => Self::En,
+            _ => Self::ZhCn,
+        }
+    }
+}
+
+/// Scanning scope and desktop integration toggles persisted in `config.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SystemConfig {
     pub scan_system_fonts: bool,
     pub scan_user_fonts: bool,
+    pub single_instance: bool,
+    pub close_to_tray: bool,
+    pub autostart: bool,
 }
 
 impl Default for SystemConfig {
@@ -490,6 +523,9 @@ impl Default for SystemConfig {
         Self {
             scan_system_fonts: true,
             scan_user_fonts: true,
+            single_instance: true,
+            close_to_tray: false,
+            autostart: false,
         }
     }
 }
@@ -502,8 +538,11 @@ pub struct Config {
     #[serde(default)]
     pub active_library_id: Option<String>,
     pub appearance: AppearanceConfig,
+    #[serde(default)]
+    pub language: LanguagePref,
     pub agent_policy: AgentPolicyConfig,
     pub http_api: HttpApiConfig,
+    #[serde(default)]
     pub system: SystemConfig,
 }
 
@@ -521,6 +560,7 @@ impl Config {
             }],
             active_library_id: Some("default".into()),
             appearance: AppearanceConfig::default(),
+            language: LanguagePref::default(),
             agent_policy: AgentPolicyConfig::default(),
             http_api: HttpApiConfig::default(),
             system: SystemConfig::default(),
@@ -622,7 +662,10 @@ impl<T> Page<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AccentPreset, AppearanceConfig, BackdropPref, Config, ThemeModePref};
+    use super::{
+        AccentPreset, AppearanceConfig, BackdropPref, Config, LanguagePref, SystemConfig,
+        ThemeModePref,
+    };
     use crate::paths::DataRoot;
     use tempfile::TempDir;
 
@@ -671,5 +714,19 @@ mod tests {
         let json = serde_json::to_string(&full_cfg).unwrap();
         let decoded: Config = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, full_cfg);
+    }
+
+    #[test]
+    fn language_and_system_config_round_trip_and_default_cleanly() {
+        for lang in LanguagePref::ALL {
+            assert_eq!(LanguagePref::parse(lang.as_str()), lang);
+        }
+        let legacy_system = r#"{"scan_system_fonts": false, "scan_user_fonts": true}"#;
+        let parsed: SystemConfig = serde_json::from_str(legacy_system).unwrap();
+        assert!(!parsed.scan_system_fonts);
+        assert!(parsed.scan_user_fonts);
+        assert!(parsed.single_instance);
+        assert!(!parsed.close_to_tray);
+        assert!(!parsed.autostart);
     }
 }

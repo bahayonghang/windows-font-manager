@@ -23,7 +23,10 @@ use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use wfm::{FontService, IpcServerHandle, MAX_LIMIT, PageParams, ServiceError};
+use wfm::{
+    FontService, HttpServerHandle, IpcServerHandle, MAX_LIMIT, PageParams, ServiceError,
+    generate_bearer_token,
+};
 
 use crate::material;
 use crate::preview_cache::{DEFAULT_CACHE_BYTES, PreviewCache};
@@ -39,6 +42,10 @@ use crate::views::detail_panel::{
     render_detail_panel, resized_detail_width,
 };
 use crate::views::filter_popover::{FilterState, render_filter_popover, render_sort_popover};
+use crate::views::settings::{
+    SettingsState, handle_settings_capture_key_down, handle_settings_key_down, refresh_audit_log,
+    render_settings_confirm_dialog, render_settings_view, toggle_settings,
+};
 use crate::views::snapshots::render_snapshots_section;
 use crate::views::specimen_wall::{SpecimenWallState, render_specimen_wall};
 use crate::views::toolbar::{MAX_PREVIEW_SIZE, MIN_PREVIEW_SIZE, render_toolbar};
@@ -261,6 +268,8 @@ pub struct AppShell {
     pub(crate) detail_state: DetailPanelState,
     pub(crate) specimen_state: SpecimenWallState,
     pub(crate) compare_state: CompareState,
+    pub(crate) settings_state: SettingsState,
+    http_server: Option<HttpServerHandle>,
     _ipc_server: Option<IpcServerHandle>,
     _appearance: Subscription,
     _activation: Subscription,
@@ -456,10 +465,18 @@ impl AppShell {
             selected_families.insert(f.clone());
         }
 
+        let initial_http_port = service
+            .as_deref()
+            .map(|svc| svc.config().http_api.port)
+            .unwrap_or_else(|| font_core::model::HttpApiConfig::default().port);
+        let initial_http_enabled = service
+            .as_deref()
+            .is_some_and(|svc| svc.config().http_api.enabled);
         let trash_state = TrashAndLibraryState::new(service.as_deref(), cx);
         let detail_state = DetailPanelState::new(window, cx);
         let specimen_state = SpecimenWallState::default();
         let compare_state = CompareState::default();
+        let settings_state = SettingsState::new(initial_http_port, window, cx);
 
         let ipc_server = service.as_ref().and_then(|svc| {
             let (tx, rx) = std::sync::mpsc::channel::<()>();
@@ -485,6 +502,9 @@ impl AppShell {
                             }
                             let updated = this.update(cx, |shell, cx| {
                                 shell.reload_cached();
+                                if shell.settings_state.open {
+                                    refresh_audit_log(shell, cx);
+                                }
                                 shell.preview_cache.bump_generation();
                                 cx.notify();
                             });
@@ -541,6 +561,8 @@ impl AppShell {
             detail_state,
             specimen_state,
             compare_state,
+            settings_state,
+            http_server: None,
             _ipc_server: ipc_server,
             _appearance: appearance,
             _activation: activation,
@@ -551,6 +573,9 @@ impl AppShell {
             _opentype_feature_sub: opentype_feature_sub,
         };
         shell.start_background_scan(cx);
+        if initial_http_enabled {
+            shell.sync_http_server(cx);
+        }
         shell
     }
 
@@ -1375,6 +1400,110 @@ impl AppShell {
         self.last_error = msg;
     }
 
+    pub(crate) fn last_notice(&self) -> Option<&str> {
+        self.last_notice.as_deref()
+    }
+
+    pub(crate) fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
+    pub(crate) fn http_running_port(&self) -> Option<u16> {
+        self.http_server.as_ref().map(|h| h.port())
+    }
+
+    /// Synchronize the live `127.0.0.1` [`HttpServerHandle`] against persisted `config.json`.
+    ///
+    /// Starts, stops, or restarts the server immediately, bridging external mutations back to
+    /// GPUI via a single event-driven channel (zero idle polling timers).
+    pub(crate) fn sync_http_server(&mut self, cx: &mut Context<Self>) {
+        let was_running = self.http_server.take().is_some();
+        let Some(svc) = self.service.clone() else {
+            cx.notify();
+            return;
+        };
+        let mut http_cfg = svc.config().http_api;
+        if !http_cfg.enabled {
+            if was_running {
+                self.last_notice = Some("已停止本地 127.0.0.1 HTTP API 服务".into());
+                self.last_error = None;
+            }
+            cx.notify();
+            return;
+        }
+
+        let token = match http_cfg
+            .token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(existing) => existing.to_owned(),
+            None => {
+                let generated = generate_bearer_token();
+                http_cfg.token = Some(generated.clone());
+                let _ = svc.update_http_api_config(http_cfg.clone());
+                generated
+            }
+        };
+
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let rx = Arc::new(std::sync::Mutex::new(rx));
+        match HttpServerHandle::start(
+            Arc::clone(&svc),
+            http_cfg.port,
+            token,
+            Arc::new(move || {
+                let _ = tx.send(());
+            }),
+        ) {
+            Ok(handle) => {
+                let bound_port = handle.port();
+                self.http_server = Some(handle);
+                self.last_notice = Some(format!(
+                    "本地 HTTP API 与 Streamable MCP 已监听 127.0.0.1:{bound_port}"
+                ));
+                self.last_error = None;
+
+                cx.spawn(async move |this, cx| {
+                    loop {
+                        let rx_clone = Arc::clone(&rx);
+                        let got_event = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let guard = rx_clone.lock().ok()?;
+                                guard.recv().ok()?;
+                                while guard.try_recv().is_ok() {}
+                                Some(())
+                            })
+                            .await;
+                        if got_event.is_none() {
+                            break;
+                        }
+                        let updated = this.update(cx, |shell, cx| {
+                            shell.reload_cached();
+                            if shell.settings_state.open {
+                                refresh_audit_log(shell, cx);
+                            }
+                            shell.preview_cache.bump_generation();
+                            cx.notify();
+                        });
+                        if updated.is_err() {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
+            Err(err) => {
+                http_cfg.enabled = false;
+                let _ = svc.update_http_api_config(http_cfg);
+                self.last_error = Some(format!("启动本地 HTTP API 失败：{err}"));
+            }
+        }
+        cx.notify();
+    }
+
     pub(crate) fn bump_preview_generation(&mut self) {
         self.preview_cache.bump_generation();
     }
@@ -1791,10 +1920,72 @@ impl Render for AppShell {
         self.preview_cache.drain_evicted(window);
 
         let t = cx.global::<UiTheme>().tokens;
-        let title = div()
-            .type_body()
-            .text_color(t.ink.color())
-            .child("字体管理器");
+        let hover = t.hover.color();
+        let settings_open = self.settings_state.open;
+        let title_row = h_flex()
+            .items_center()
+            .gap(px(SPACE_MD))
+            .child(
+                div()
+                    .type_body()
+                    .text_color(t.ink.color())
+                    .child("字体管理器"),
+            )
+            .child(
+                div()
+                    .id("titlebar-settings-toggle")
+                    .h(px(24.))
+                    .px(px(SPACE_SM))
+                    .flex()
+                    .items_center()
+                    .rounded(px(theme::RADIUS_CONTROL))
+                    .border_1()
+                    .shadow_none()
+                    .type_meta()
+                    .cursor_pointer()
+                    .when(settings_open, |el| {
+                        el.bg(t.selection.color())
+                            .border_color(t.accent.color())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.accent_text.color())
+                    })
+                    .when(!settings_open, |el| {
+                        el.bg(t.tile_bg.color())
+                            .border_color(t.border.color())
+                            .text_color(t.ink.color())
+                            .hover(move |s| s.bg(hover))
+                    })
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        toggle_settings(this, window, cx);
+                    }))
+                    .child(if settings_open {
+                        "返回字体库"
+                    } else {
+                        "设置"
+                    }),
+            );
+
+        if settings_open {
+            let settings_body = render_settings_view(self, window, cx);
+            let repair_confirm = render_settings_confirm_dialog(self, cx);
+
+            return v_flex()
+                .id("app-shell-root")
+                .size_full()
+                .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    if handle_settings_capture_key_down(this, event, window, cx) {
+                        cx.stop_propagation();
+                    }
+                }))
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    if handle_settings_key_down(this, event, window, cx) {
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(TitleBar::new().child(title_row))
+                .child(settings_body)
+                .when_some(repair_confirm, |el, dlg| el.child(dlg));
+        }
 
         let toolbar = render_toolbar(
             &self.search,
@@ -1894,7 +2085,7 @@ impl Render for AppShell {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 handle_external_paths_drop(this, paths, cx);
             }))
-            .child(TitleBar::new().child(title))
+            .child(TitleBar::new().child(title_row))
             .child(
                 h_flex()
                     .flex_1()

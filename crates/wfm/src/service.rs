@@ -19,8 +19,9 @@ use font_core::export::{ExportError, ExportFamilyResult, FamilyDetail, GlyphPage
 use font_core::importer::ImportError;
 use font_core::license::LicenseAssessment;
 use font_core::model::{
-    AgentPolicyConfig, Config, FaceSlim, FamilySummary, LibraryConfig, LicenseVerdict, Page,
-    ScanReport, Source, StatusSummary, TagColorKey,
+    AgentPolicyConfig, AppearanceConfig, Config, FaceSlim, FamilySummary, HttpApiConfig,
+    LanguagePref, LibraryConfig, LicenseVerdict, Page, ScanReport, Source, StatusSummary,
+    SystemConfig, TagColorKey,
 };
 use font_core::paths::{DataRoot, PathError, normalize_path_key};
 use font_core::query::{QueryParseError, ScopeCounts};
@@ -418,6 +419,55 @@ impl FontService {
             cfg.agent_policy = policy;
             data_root.save_config(cfg)?;
             Ok(())
+        })
+    }
+
+    /// Update and persist [`AppearanceConfig`] in both memory and `config.json`.
+    pub fn update_appearance(
+        &self,
+        appearance: AppearanceConfig,
+    ) -> Result<AppearanceConfig, ServiceError> {
+        self.update_config(|cfg, data_root| {
+            cfg.appearance = appearance.clone();
+            data_root.save_config(cfg)?;
+            Ok(appearance)
+        })
+    }
+
+    /// Update and persist [`LanguagePref`] in both memory and `config.json`.
+    pub fn update_language(&self, language: LanguagePref) -> Result<LanguagePref, ServiceError> {
+        self.update_config(|cfg, data_root| {
+            cfg.language = language;
+            data_root.save_config(cfg)?;
+            Ok(language)
+        })
+    }
+
+    /// Update and persist [`SystemConfig`] in both memory and `config.json`.
+    pub fn update_system_config(&self, system: SystemConfig) -> Result<SystemConfig, ServiceError> {
+        self.update_config(|cfg, data_root| {
+            cfg.system = system.clone();
+            data_root.save_config(cfg)?;
+            Ok(system)
+        })
+    }
+
+    /// Update and persist [`HttpApiConfig`] in both memory and `config.json`,
+    /// enforcing strict IPv4 loopback (`127.0.0.1`) binding.
+    pub fn update_http_api_config(
+        &self,
+        http_api: HttpApiConfig,
+    ) -> Result<HttpApiConfig, ServiceError> {
+        crate::http::validate_loopback_host(&http_api.bind_addr)?;
+        if http_api.port == 0 {
+            return Err(ServiceError::InvalidArgument(
+                "HTTP API port must be between 1 and 65535".into(),
+            ));
+        }
+        self.update_config(|cfg, data_root| {
+            cfg.http_api = http_api.clone();
+            data_root.save_config(cfg)?;
+            Ok(http_api)
         })
     }
 
@@ -1599,5 +1649,115 @@ fn summarize_paths(paths: &[PathBuf]) -> String {
         0 => "(empty)".into(),
         1..=3 => names.join(", "),
         n => format!("{n} paths ({}, ...)", names[0]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use font_core::activator::InMemoryFontActivator;
+    use font_core::model::{
+        AccentPreset, AgentPolicyConfig, AppearanceConfig, BackdropPref, ClientPermission,
+        HttpApiConfig, LanguagePref, SystemConfig, ThemeModePref,
+    };
+    use font_core::paths::DataRoot;
+    use tempfile::TempDir;
+
+    use super::FontService;
+
+    #[test]
+    fn settings_config_persistence_round_trips_across_reopen() {
+        let tmp = TempDir::new().unwrap();
+        let root = DataRoot::new(tmp.path().join("data"), true);
+        let svc = FontService::open_with_activator(
+            root.clone(),
+            Some(Vec::new()),
+            Arc::new(InMemoryFontActivator::new()),
+        )
+        .unwrap();
+
+        let appearance = AppearanceConfig {
+            theme: ThemeModePref::Oled,
+            backdrop: BackdropPref::MicaAlt,
+            accent_preset: AccentPreset::Emerald,
+            reduce_transparency: true,
+            preview_text: "测试预览".into(),
+            preview_size: 32,
+        };
+        assert_eq!(
+            svc.update_appearance(appearance.clone()).unwrap(),
+            appearance
+        );
+
+        assert_eq!(
+            svc.update_language(LanguagePref::En).unwrap(),
+            LanguagePref::En
+        );
+
+        let system = SystemConfig {
+            scan_system_fonts: true,
+            scan_user_fonts: false,
+            single_instance: false,
+            close_to_tray: true,
+            autostart: true,
+        };
+        assert_eq!(svc.update_system_config(system.clone()).unwrap(), system);
+
+        // Non-loopback bind_addr and port 0 must be rejected.
+        assert!(
+            svc.update_http_api_config(HttpApiConfig {
+                bind_addr: "0.0.0.0".into(),
+                ..HttpApiConfig::default()
+            })
+            .is_err()
+        );
+        assert!(
+            svc.update_http_api_config(HttpApiConfig {
+                port: 0,
+                ..HttpApiConfig::default()
+            })
+            .is_err()
+        );
+
+        let http_cfg = HttpApiConfig {
+            enabled: true,
+            bind_addr: "127.0.0.1".into(),
+            port: 17890,
+            token: Some("0123456789abcdef".into()),
+        };
+        assert_eq!(
+            svc.update_http_api_config(http_cfg.clone()).unwrap(),
+            http_cfg
+        );
+
+        let mut policy = AgentPolicyConfig {
+            allow_l1_http: true,
+            allow_l2: true,
+            auto_safety_snapshot: false,
+            ..AgentPolicyConfig::default()
+        };
+        policy.clients.insert(
+            "mcp:claude".into(),
+            ClientPermission {
+                allow_l1: Some(true),
+                allow_l2: Some(false),
+            },
+        );
+        svc.set_agent_policy(policy.clone()).unwrap();
+
+        // Re-open FontService from disk and confirm every section persisted intact.
+        let reopened = FontService::open_with_activator(
+            root,
+            Some(Vec::new()),
+            Arc::new(InMemoryFontActivator::new()),
+        )
+        .unwrap();
+        let cfg = reopened.config();
+        assert_eq!(cfg.appearance, appearance);
+        assert_eq!(cfg.language, LanguagePref::En);
+        assert_eq!(cfg.system, system);
+        assert_eq!(cfg.http_api, http_cfg);
+        assert_eq!(cfg.agent_policy, policy);
     }
 }

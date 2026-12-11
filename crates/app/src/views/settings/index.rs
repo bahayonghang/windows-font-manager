@@ -1,0 +1,789 @@
+//! Pure Settings search index, category metadata, OS material stratification,
+//! and responsive geometry helpers (`DESIGN.md` `style:native-glass`).
+//!
+//! Kept free of GPUI rendering so every indexing, jump-expansion, OS-stratification,
+//! and responsive wrap rule is unit-tested deterministically.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
+use font_core::audit::AuditEntry;
+use font_core::model::{AgentPolicyConfig, AppearanceConfig, BackdropPref, ThemeModePref};
+
+use crate::material::{MICA_MIN_BUILD, OsFacts};
+use crate::theme::{
+    SETTINGS_COMPACT_RAIL_WIDTH, SETTINGS_MAX_CONTENT_WIDTH, SETTINGS_MIN_LABEL_WIDTH,
+    SETTINGS_NARROW_BREAKPOINT, SIDEBAR_WIDTH, SPACE_LG, SPACE_MD, SPACE_XL,
+};
+
+/// Canonical known Agent clients surfaced by default in the per-client permission table.
+pub const DEFAULT_AGENT_CLIENTS: [&str; 4] =
+    ["mcp:claude", "mcp:cursor", "mcp:codex", "mcp:antigravity"];
+
+/// Five top-level Settings navigation categories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SettingsCategory {
+    Appearance,
+    Libraries,
+    Agent,
+    Language,
+    System,
+}
+
+impl SettingsCategory {
+    pub const ALL: [Self; 5] = [
+        Self::Appearance,
+        Self::Libraries,
+        Self::Agent,
+        Self::Language,
+        Self::System,
+    ];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Appearance => "settings-cat-appearance",
+            Self::Libraries => "settings-cat-libraries",
+            Self::Agent => "settings-cat-agent",
+            Self::Language => "settings-cat-language",
+            Self::System => "settings-cat-system",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "外观",
+            Self::Libraries => "字体库",
+            Self::Agent => "AI Agent 与服务",
+            Self::Language => "语言",
+            Self::System => "系统",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Appearance => "主题模式、Windows 材质、强调色与辅助显示选项",
+            Self::Libraries => "多字体库目录、数据存储模式与 HKCU 注册表修复",
+            Self::Agent => "本地 127.0.0.1 HTTP API、Agent 分级授权、MCP 配置与审计日志",
+            Self::Language => "界面显示语言偏好（写入 config.json）",
+            Self::System => "单实例运行、托盘行为、开机自启与字体扫描范围",
+        }
+    }
+
+    /// Crisp monochrome glyph shown in the navigation rail and compact 56 px strip.
+    pub const fn glyph(self) -> &'static str {
+        match self {
+            Self::Appearance => "◐",
+            Self::Libraries => "▤",
+            Self::Agent => "◈",
+            Self::Language => "文",
+            Self::System => "⚙",
+        }
+    }
+}
+
+/// Stable expander identifiers for whole-row clickable expanders.
+pub const EXPANDER_BACKDROP: &str = "backdrop-expander";
+pub const EXPANDER_LIBRARIES: &str = "libraries-expander";
+pub const EXPANDER_REGISTRY_REPAIR: &str = "registry-repair-expander";
+pub const EXPANDER_HTTP_API: &str = "http-api-expander";
+pub const EXPANDER_AGENT_POLICY: &str = "agent-policy-expander";
+pub const EXPANDER_AGENT_CLIENTS: &str = "agent-clients-expander";
+pub const EXPANDER_MCP_CONFIG: &str = "mcp-config-expander";
+pub const EXPANDER_AUDIT_LOG: &str = "audit-log-expander";
+pub const EXPANDER_SCAN_SOURCES: &str = "scan-sources-expander";
+
+/// One searchable Settings entry, covering both top-level cards and child rows
+/// inside collapsed expanders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingIndexEntry {
+    pub id: &'static str,
+    pub category: SettingsCategory,
+    /// Owning expander ID if this entry is an expander header or child row inside it.
+    pub expander_id: Option<&'static str>,
+    /// Direct child index inside the category's scrollable detail column (0 = header, 1+ = cards).
+    pub scroll_index: usize,
+    pub title: &'static str,
+    pub description: &'static str,
+    pub config_keys: &'static [&'static str],
+}
+
+/// Pure, statically indexed registry of every setting card and child row.
+pub struct SettingsSearchIndex;
+
+const ENTRIES: &[SettingIndexEntry] = &[
+    // --- Section 1: Appearance ---
+    SettingIndexEntry {
+        id: "appearance-theme",
+        category: SettingsCategory::Appearance,
+        expander_id: None,
+        scroll_index: 1,
+        title: "主题模式",
+        description: "选择跟随系统、浅色、深色或 OLED 纯黑界面外观",
+        config_keys: &["theme", "appearance", "oled", "dark", "light", "system"],
+    },
+    SettingIndexEntry {
+        id: "appearance-backdrop",
+        category: SettingsCategory::Appearance,
+        expander_id: Some(EXPANDER_BACKDROP),
+        scroll_index: 2,
+        title: "窗口材质",
+        description: "按 Windows 版本分层提供 Mica、Mica Alt 或不透明纯色背景",
+        config_keys: &[
+            "backdrop", "material", "mica", "mica_alt", "solid", "opaque",
+        ],
+    },
+    SettingIndexEntry {
+        id: "appearance-reduce-transparency",
+        category: SettingsCategory::Appearance,
+        expander_id: Some(EXPANDER_BACKDROP),
+        scroll_index: 2,
+        title: "应用内减弱透明",
+        description: "强制全部界面表面使用不透明配色，关闭半透明玻璃透视",
+        config_keys: &["reduce_transparency", "transparency", "opaque"],
+    },
+    SettingIndexEntry {
+        id: "appearance-reduce-motion",
+        category: SettingsCategory::Appearance,
+        expander_id: Some(EXPANDER_BACKDROP),
+        scroll_index: 2,
+        title: "系统减弱动态效果状态",
+        description: "只读同步 Windows 客户端动画设置（SPI_GETCLIENTAREAANIMATION）",
+        config_keys: &["reduce_motion", "motion", "animation"],
+    },
+    SettingIndexEntry {
+        id: "appearance-accent-preset",
+        category: SettingsCategory::Appearance,
+        expander_id: None,
+        scroll_index: 3,
+        title: "强调色（Colourway Dial）",
+        description: "在 6 套通过 WCAG 2.2 AA 对比度门禁的精选强调色间即时切换",
+        config_keys: &[
+            "accent_preset",
+            "accent",
+            "colourway",
+            "fluent-blue",
+            "terracotta",
+            "emerald",
+            "violet",
+            "rose",
+            "graphite",
+        ],
+    },
+    // --- Section 2: Libraries & Registry Repair ---
+    SettingIndexEntry {
+        id: "libraries-list",
+        category: SettingsCategory::Libraries,
+        expander_id: Some(EXPANDER_LIBRARIES),
+        scroll_index: 1,
+        title: "多字体库管理",
+        description: "查看、添加、切换或移除本地字体库目录（移除不删除磁盘文件）",
+        config_keys: &["libraries", "library", "active_library_id", "add_library"],
+    },
+    SettingIndexEntry {
+        id: "libraries-data-root",
+        category: SettingsCategory::Libraries,
+        expander_id: None,
+        scroll_index: 2,
+        title: "数据目录与运行模式",
+        description: "显示当前配置、索引数据库存放路径及便携 / 标准运行模式",
+        config_keys: &["data_root", "portable", "config.json", "state.db"],
+    },
+    SettingIndexEntry {
+        id: "libraries-repair-registry",
+        category: SettingsCategory::Libraries,
+        expander_id: Some(EXPANDER_REGISTRY_REPAIR),
+        scroll_index: 3,
+        title: "修复重复字体名",
+        description: "预检扫描并备份修复 HKCU 字体注册表中的重复项、孤立编号与断链",
+        config_keys: &[
+            "repair_registry",
+            "registry",
+            "hkcu",
+            "duplicate",
+            "dry_run",
+        ],
+    },
+    // --- Section 3: AI Agent & Local Service ---
+    SettingIndexEntry {
+        id: "agent-http-api",
+        category: SettingsCategory::Agent,
+        expander_id: Some(EXPANDER_HTTP_API),
+        scroll_index: 1,
+        title: "本地 HTTP API 服务",
+        description: "在 127.0.0.1 启动或停止 Bearer 鉴权 REST 与 Streamable HTTP MCP 服务",
+        config_keys: &["http_api", "http", "127.0.0.1", "loopback", "api"],
+    },
+    SettingIndexEntry {
+        id: "agent-http-port",
+        category: SettingsCategory::Agent,
+        expander_id: Some(EXPANDER_HTTP_API),
+        scroll_index: 1,
+        title: "HTTP 监听端口",
+        description: "配置本地 127.0.0.1 HTTP API 监听端口并立即应用",
+        config_keys: &["port", "http_api.port", "17890", "18423"],
+    },
+    SettingIndexEntry {
+        id: "agent-http-token",
+        category: SettingsCategory::Agent,
+        expander_id: Some(EXPANDER_HTTP_API),
+        scroll_index: 1,
+        title: "Bearer 认证令牌",
+        description: "查看、复制或重置 256 位随机 HTTP Bearer Token",
+        config_keys: &["token", "bearer", "http_api.token", "secret"],
+    },
+    SettingIndexEntry {
+        id: "agent-allow-l1-http",
+        category: SettingsCategory::Agent,
+        expander_id: Some(EXPANDER_AGENT_POLICY),
+        scroll_index: 2,
+        title: "HTTP 默认允许 L1 变更",
+        description: "允许通过本地 HTTP API 执行激活、停用、导入与分组等可逆操作",
+        config_keys: &["allow_l1_http", "l1", "agent_policy"],
+    },
+    SettingIndexEntry {
+        id: "agent-allow-l2",
+        category: SettingsCategory::Agent,
+        expander_id: Some(EXPANDER_AGENT_POLICY),
+        scroll_index: 2,
+        title: "L2 危险操作总开关",
+        description: "允许 Agent 在提供严格布尔 confirm=true 时执行彻底删除与注册表修复",
+        config_keys: &["allow_l2", "l2", "dangerous", "destructive"],
+    },
+    SettingIndexEntry {
+        id: "agent-auto-safety-snapshot",
+        category: SettingsCategory::Agent,
+        expander_id: Some(EXPANDER_AGENT_POLICY),
+        scroll_index: 2,
+        title: "自动拍摄安全快照",
+        description: "批量停用或切换分组/快照前自动保存当前激活状态以便一键回滚",
+        config_keys: &["auto_safety_snapshot", "safety_snapshot", "snapshot"],
+    },
+    SettingIndexEntry {
+        id: "agent-clients",
+        category: SettingsCategory::Agent,
+        expander_id: Some(EXPANDER_AGENT_CLIENTS),
+        scroll_index: 3,
+        title: "客户端独立权限",
+        description: "为 Claude、Cursor、Codex、Antigravity 等客户端单独配置 L1 / L2 权限",
+        config_keys: &[
+            "clients",
+            "agent_policy.clients",
+            "mcp:claude",
+            "mcp:cursor",
+            "mcp:codex",
+            "mcp:antigravity",
+        ],
+    },
+    SettingIndexEntry {
+        id: "agent-mcp-config",
+        category: SettingsCategory::Agent,
+        expander_id: Some(EXPANDER_MCP_CONFIG),
+        scroll_index: 4,
+        title: "MCP 客户端一键配置",
+        description: "生成 Claude、Cursor、Codex、Antigravity 可直接粘贴的 MCP 配置片段",
+        config_keys: &[
+            "mcp",
+            "mcpServers",
+            "claude",
+            "cursor",
+            "codex",
+            "antigravity",
+        ],
+    },
+    SettingIndexEntry {
+        id: "agent-audit-log",
+        category: SettingsCategory::Agent,
+        expander_id: Some(EXPANDER_AUDIT_LOG),
+        scroll_index: 5,
+        title: "操作审计日志",
+        description: "按动作或客户端筛选并分页查阅不可篡改的操作审计记录",
+        config_keys: &["audit_log", "audit", "history", "log"],
+    },
+    // --- Section 4: Language ---
+    SettingIndexEntry {
+        id: "language-pref",
+        category: SettingsCategory::Language,
+        expander_id: None,
+        scroll_index: 1,
+        title: "界面语言",
+        description: "在简体中文（zh-CN）与 English（en）间切换并持久化至 config.json",
+        config_keys: &["language", "zh-CN", "en", "i18n", "locale"],
+    },
+    // --- Section 5: System ---
+    SettingIndexEntry {
+        id: "system-single-instance",
+        category: SettingsCategory::System,
+        expander_id: None,
+        scroll_index: 1,
+        title: "单实例运行",
+        description: "重复启动应用时唤醒已有窗口，避免多实例争用写入锁",
+        config_keys: &["single_instance", "instance", "system"],
+    },
+    SettingIndexEntry {
+        id: "system-close-to-tray",
+        category: SettingsCategory::System,
+        expander_id: None,
+        scroll_index: 2,
+        title: "关闭窗口最小化到托盘",
+        description: "关闭主窗口时保持后台会话激活与本地服务在系统托盘常驻",
+        config_keys: &["close_to_tray", "tray", "minimize"],
+    },
+    SettingIndexEntry {
+        id: "system-autostart",
+        category: SettingsCategory::System,
+        expander_id: None,
+        scroll_index: 3,
+        title: "开机自动启动",
+        description: "登录 Windows 后自动在后台启动字体管理器",
+        config_keys: &["autostart", "startup", "boot"],
+    },
+    SettingIndexEntry {
+        id: "system-scan-system-fonts",
+        category: SettingsCategory::System,
+        expander_id: Some(EXPANDER_SCAN_SOURCES),
+        scroll_index: 4,
+        title: "扫描系统字体目录",
+        description: "索引 Windows 系统字体目录（始终保持只读保护）",
+        config_keys: &["scan_system_fonts", "system_fonts"],
+    },
+    SettingIndexEntry {
+        id: "system-scan-user-fonts",
+        category: SettingsCategory::System,
+        expander_id: Some(EXPANDER_SCAN_SOURCES),
+        scroll_index: 4,
+        title: "扫描用户字体目录",
+        description: "索引当前用户的本地已安装字体目录",
+        config_keys: &["scan_user_fonts", "user_fonts"],
+    },
+];
+
+impl SettingsSearchIndex {
+    /// Return every indexed setting entry across all 5 categories and closed expanders.
+    pub fn all_entries() -> &'static [SettingIndexEntry] {
+        ENTRIES
+    }
+
+    /// Search all settings (including child rows inside closed expanders) by Chinese title,
+    /// description, category name, or canonical config key.
+    pub fn search(query: &str) -> Vec<&'static SettingIndexEntry> {
+        let tokens: Vec<String> = query
+            .split_whitespace()
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if tokens.is_empty() {
+            return Vec::new();
+        }
+
+        let mut scored: Vec<(u8, usize, &'static SettingIndexEntry)> = Vec::new();
+        for (idx, entry) in Self::all_entries().iter().enumerate() {
+            let title_lc = entry.title.to_ascii_lowercase();
+            let desc_lc = entry.description.to_ascii_lowercase();
+            let cat_lc = entry.category.label().to_ascii_lowercase();
+            let id_lc = entry.id.to_ascii_lowercase();
+
+            let mut best_rank = 3u8;
+            let mut matched_all = true;
+            for tok in &tokens {
+                let exact_key = entry
+                    .config_keys
+                    .iter()
+                    .any(|k| k.eq_ignore_ascii_case(tok));
+                let prefix_key = entry
+                    .config_keys
+                    .iter()
+                    .any(|k| k.to_ascii_lowercase().starts_with(tok));
+                let sub_key = entry
+                    .config_keys
+                    .iter()
+                    .any(|k| k.to_ascii_lowercase().contains(tok));
+                let in_title = title_lc.contains(tok);
+                let in_desc = desc_lc.contains(tok) || cat_lc.contains(tok) || id_lc.contains(tok);
+
+                if exact_key {
+                    best_rank = 0;
+                } else if prefix_key || in_title {
+                    best_rank = best_rank.min(1);
+                } else if sub_key || in_desc {
+                    best_rank = best_rank.min(2);
+                } else {
+                    matched_all = false;
+                    break;
+                }
+            }
+
+            if matched_all {
+                scored.push((best_rank, idx, entry));
+            }
+        }
+
+        scored.sort_by_key(|(rank, idx, _)| (*rank, *idx));
+        scored.into_iter().map(|(_, _, e)| e).collect()
+    }
+}
+
+/// Whether the left navigation rail should automatically collapse to a `56 px` icon strip.
+pub fn is_narrow_rail(window_width: f32) -> bool {
+    window_width <= SETTINGS_NARROW_BREAKPOINT
+}
+
+/// Resolved left navigation rail width (`232 px` normal, `56 px` compact when `<= 760 px`).
+pub fn effective_rail_width(window_width: f32) -> f32 {
+    if is_narrow_rail(window_width) {
+        SETTINGS_COMPACT_RAIL_WIDTH
+    } else {
+        SIDEBAR_WIDTH
+    }
+}
+
+/// Responsive wrapping predicate (`DESIGN.md`): returns `true` whenever available card content
+/// width minus trailing control width leaves `< 120 px` for the label stack, so the trailing
+/// control wraps cleanly onto its own row underneath the label instead of crushing the title.
+pub fn should_wrap_card_control(
+    window_width: f32,
+    rail_width: f32,
+    trailing_control_width: f32,
+) -> bool {
+    let right_pane = (window_width - rail_width).max(0.0);
+    let column_width = (right_pane - 2.0 * SPACE_XL).clamp(0.0, SETTINGS_MAX_CONTENT_WIDTH);
+    let inner_card_width = (column_width - 2.0 * SPACE_LG).max(0.0);
+    let leading_and_gaps = 28.0 + SPACE_MD + SPACE_MD;
+    let remaining_label = inner_card_width - leading_and_gaps - trailing_control_width;
+    remaining_label < SETTINGS_MIN_LABEL_WIDTH
+}
+
+/// Stratify backdrop material options honestly by host OS build (`DESIGN.md`).
+///
+/// - Windows 11 (`>= 22621`): `Mica`, `Mica Alt`, `Solid`.
+/// - Windows 10 (`< 22621`) or unknown: `Solid` only.
+pub fn available_backdrop_options(os_build: Option<u32>) -> &'static [BackdropPref] {
+    match os_build {
+        Some(build) if build >= MICA_MIN_BUILD => &[
+            BackdropPref::Mica,
+            BackdropPref::MicaAlt,
+            BackdropPref::Solid,
+        ],
+        _ => &[BackdropPref::Solid],
+    }
+}
+
+/// Explain why the active window material is currently forced to `Opaque` (`Solid`), if any
+/// R1 precedence override is active.
+pub fn backdrop_override_reason(
+    facts: &OsFacts,
+    appearance: &AppearanceConfig,
+) -> Option<&'static str> {
+    if facts.high_contrast {
+        return Some("系统已开启高对比度模式，窗口材质已强制回退为不透明纯色。");
+    }
+    if appearance.theme == ThemeModePref::Oled {
+        return Some("OLED 纯黑主题下，窗口材质始终为不透明纯黑（alpha = 1.0）。");
+    }
+    if facts.reduce_transparency || appearance.reduce_transparency {
+        return Some("已启用减弱透明效果，窗口材质已强制回退为不透明纯色。");
+    }
+    if !facts.transparency_effects {
+        return Some("Windows 设置中的“透明效果”已关闭，窗口材质已回退为不透明纯色。");
+    }
+    if !matches!(facts.os_build, Some(build) if build >= MICA_MIN_BUILD) {
+        return Some("当前系统版本不支持 Mica / Mica Alt 系统材质，已回退为不透明分层表面。");
+    }
+    None
+}
+
+/// Resolve the sibling `wfm` CLI binary dynamically at runtime without hardcoding any host path.
+pub fn resolve_wfm_exe_path() -> PathBuf {
+    let bin_name = if cfg!(windows) { "wfm.exe" } else { "wfm" };
+    if let Ok(current) = std::env::current_exe()
+        && let Some(dir) = current.parent()
+    {
+        let sibling = dir.join(bin_name);
+        if sibling.exists() {
+            return sibling;
+        }
+    }
+    PathBuf::from(bin_name)
+}
+
+/// Build the deduplicated ordered list of Agent clients for the per-client permission table:
+/// the 4 built-in defaults plus any configured in `agent_policy.clients` or observed in `audit_log`.
+pub fn merged_agent_clients(
+    policy: &AgentPolicyConfig,
+    audit_entries: &[AuditEntry],
+) -> Vec<String> {
+    let mut ordered = Vec::new();
+    let mut seen_lower = BTreeSet::new();
+
+    for builtin in DEFAULT_AGENT_CLIENTS {
+        seen_lower.insert(builtin.to_ascii_lowercase());
+        ordered.push(builtin.to_owned());
+    }
+    for key in policy.clients.keys() {
+        let trimmed = key.trim();
+        if !trimmed.is_empty() && seen_lower.insert(trimmed.to_ascii_lowercase()) {
+            ordered.push(trimmed.to_owned());
+        }
+    }
+    for entry in audit_entries {
+        if let Some(ref client) = entry.client_name {
+            let trimmed = client.trim();
+            if !trimmed.is_empty() && seen_lower.insert(trimmed.to_ascii_lowercase()) {
+                ordered.push(trimmed.to_owned());
+            }
+        }
+    }
+    ordered
+}
+
+#[cfg(test)]
+mod tests {
+    use font_core::audit::AuditEntry;
+    use font_core::model::{
+        AgentPolicyConfig, AppearanceConfig, BackdropPref, ClientPermission, ThemeModePref,
+    };
+
+    use super::{
+        EXPANDER_AGENT_POLICY, EXPANDER_AUDIT_LOG, EXPANDER_BACKDROP, EXPANDER_HTTP_API,
+        EXPANDER_REGISTRY_REPAIR, SettingsCategory, SettingsSearchIndex,
+        available_backdrop_options, backdrop_override_reason, effective_rail_width, is_narrow_rail,
+        merged_agent_clients, should_wrap_card_control,
+    };
+    use crate::material::{MICA_MIN_BUILD, OsFacts};
+
+    fn win11_facts() -> OsFacts {
+        OsFacts {
+            high_contrast: false,
+            transparency_effects: true,
+            os_build: Some(26100),
+            reduce_transparency: false,
+            reduce_motion: false,
+        }
+    }
+
+    #[test]
+    fn search_index_matches_chinese_titles_and_canonical_config_keys() {
+        let by_zh = SettingsSearchIndex::search("强调色");
+        assert!(!by_zh.is_empty());
+        assert_eq!(by_zh[0].id, "appearance-accent-preset");
+        assert_eq!(by_zh[0].category, SettingsCategory::Appearance);
+
+        for (key, expected_id, expected_cat) in [
+            ("theme", "appearance-theme", SettingsCategory::Appearance),
+            (
+                "backdrop",
+                "appearance-backdrop",
+                SettingsCategory::Appearance,
+            ),
+            (
+                "accent_preset",
+                "appearance-accent-preset",
+                SettingsCategory::Appearance,
+            ),
+            (
+                "reduce_transparency",
+                "appearance-reduce-transparency",
+                SettingsCategory::Appearance,
+            ),
+            ("libraries", "libraries-list", SettingsCategory::Libraries),
+            (
+                "repair_registry",
+                "libraries-repair-registry",
+                SettingsCategory::Libraries,
+            ),
+            ("http_api", "agent-http-api", SettingsCategory::Agent),
+            ("port", "agent-http-port", SettingsCategory::Agent),
+            ("token", "agent-http-token", SettingsCategory::Agent),
+            (
+                "allow_l1_http",
+                "agent-allow-l1-http",
+                SettingsCategory::Agent,
+            ),
+            ("allow_l2", "agent-allow-l2", SettingsCategory::Agent),
+            ("clients", "agent-clients", SettingsCategory::Agent),
+            ("mcp", "agent-mcp-config", SettingsCategory::Agent),
+            ("audit_log", "agent-audit-log", SettingsCategory::Agent),
+            ("language", "language-pref", SettingsCategory::Language),
+            (
+                "single_instance",
+                "system-single-instance",
+                SettingsCategory::System,
+            ),
+            (
+                "close_to_tray",
+                "system-close-to-tray",
+                SettingsCategory::System,
+            ),
+            ("autostart", "system-autostart", SettingsCategory::System),
+        ] {
+            let hits = SettingsSearchIndex::search(key);
+            assert!(
+                hits.iter()
+                    .any(|e| e.id == expected_id && e.category == expected_cat),
+                "expected config key `{key}` to match `{expected_id}` in {expected_cat:?}, got {hits:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn search_index_finds_children_inside_closed_expanders_and_reports_owner() {
+        let rt = SettingsSearchIndex::search("reduce_transparency");
+        assert_eq!(rt[0].id, "appearance-reduce-transparency");
+        assert_eq!(rt[0].expander_id, Some(EXPANDER_BACKDROP));
+
+        let l2 = SettingsSearchIndex::search("allow_l2");
+        assert_eq!(l2[0].id, "agent-allow-l2");
+        assert_eq!(l2[0].expander_id, Some(EXPANDER_AGENT_POLICY));
+
+        let port = SettingsSearchIndex::search("port");
+        assert_eq!(port[0].id, "agent-http-port");
+        assert_eq!(port[0].expander_id, Some(EXPANDER_HTTP_API));
+
+        let repair = SettingsSearchIndex::search("repair_registry");
+        assert_eq!(repair[0].id, "libraries-repair-registry");
+        assert_eq!(repair[0].expander_id, Some(EXPANDER_REGISTRY_REPAIR));
+
+        let audit = SettingsSearchIndex::search("audit_log");
+        assert_eq!(audit[0].id, "agent-audit-log");
+        assert_eq!(audit[0].expander_id, Some(EXPANDER_AUDIT_LOG));
+    }
+
+    #[test]
+    fn narrow_rail_collapse_threshold_is_760_px() {
+        assert!(is_narrow_rail(760.0));
+        assert!(is_narrow_rail(640.0));
+        assert!(!is_narrow_rail(761.0));
+        assert!(!is_narrow_rail(1280.0));
+        assert_eq!(effective_rail_width(760.0), 56.0);
+        assert_eq!(effective_rail_width(900.0), 232.0);
+    }
+
+    #[test]
+    fn responsive_card_wrap_triggers_when_remaining_label_below_120_px() {
+        // Wide window with compact switch: plenty of room -> does not wrap.
+        assert!(!should_wrap_card_control(1280.0, 232.0, 44.0));
+        // Wide window with wide segmented control (320 px): 980 - 32 - 52 - 320 = 576 >= 120.
+        assert!(!should_wrap_card_control(1280.0, 232.0, 320.0));
+        // Narrow window (640 px, 56 px rail -> 584 px right pane -> 536 column -> 504 inner -> 452 after icon/gaps):
+        // With 340 px segmented control -> 112 px < 120 px -> MUST wrap!
+        assert!(should_wrap_card_control(640.0, 56.0, 340.0));
+        // Same narrow window with 44 px switch -> 408 px >= 120 px -> stays inline.
+        assert!(!should_wrap_card_control(640.0, 56.0, 44.0));
+    }
+
+    #[test]
+    fn os_material_stratification_hides_mica_on_windows_10() {
+        assert_eq!(
+            available_backdrop_options(Some(MICA_MIN_BUILD)),
+            &[
+                BackdropPref::Mica,
+                BackdropPref::MicaAlt,
+                BackdropPref::Solid
+            ]
+        );
+        assert_eq!(
+            available_backdrop_options(Some(26100)),
+            &[
+                BackdropPref::Mica,
+                BackdropPref::MicaAlt,
+                BackdropPref::Solid
+            ]
+        );
+        assert_eq!(
+            available_backdrop_options(Some(19045)),
+            &[BackdropPref::Solid]
+        );
+        assert_eq!(available_backdrop_options(None), &[BackdropPref::Solid]);
+
+        let base_app = AppearanceConfig::default();
+        assert!(backdrop_override_reason(&win11_facts(), &base_app).is_none());
+        assert!(
+            backdrop_override_reason(
+                &OsFacts {
+                    high_contrast: true,
+                    ..win11_facts()
+                },
+                &base_app
+            )
+            .is_some()
+        );
+        assert!(
+            backdrop_override_reason(
+                &win11_facts(),
+                &AppearanceConfig {
+                    theme: ThemeModePref::Oled,
+                    ..base_app.clone()
+                }
+            )
+            .is_some()
+        );
+        assert!(
+            backdrop_override_reason(
+                &win11_facts(),
+                &AppearanceConfig {
+                    reduce_transparency: true,
+                    ..base_app.clone()
+                }
+            )
+            .is_some()
+        );
+        assert!(
+            backdrop_override_reason(
+                &OsFacts {
+                    os_build: Some(19045),
+                    ..win11_facts()
+                },
+                &base_app
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn merged_agent_clients_combines_defaults_configured_and_audited_without_duplicates() {
+        let mut policy = AgentPolicyConfig::default();
+        policy
+            .clients
+            .insert("mcp:custom-bot".into(), ClientPermission::default());
+        policy
+            .clients
+            .insert("MCP:Claude".into(), ClientPermission::default());
+
+        let audit = vec![AuditEntry {
+            id: 1,
+            timestamp: "2026-01-01T00:00:00Z".into(),
+            channel: "http_api".into(),
+            client_name: Some("http:design-script".into()),
+            action: "activate_fonts".into(),
+            target_summary: "Alpha".into(),
+            safety_snapshot: None,
+            success: true,
+            error_code: None,
+            error_message: None,
+        }];
+
+        let merged = merged_agent_clients(&policy, &audit);
+        assert_eq!(
+            merged,
+            vec![
+                "mcp:claude",
+                "mcp:cursor",
+                "mcp:codex",
+                "mcp:antigravity",
+                "mcp:custom-bot",
+                "http:design-script",
+            ]
+        );
+    }
+
+    #[test]
+    fn search_index_entries_have_unique_ids_and_valid_scroll_indices() {
+        let mut ids = std::collections::HashSet::new();
+        for entry in SettingsSearchIndex::all_entries() {
+            assert!(ids.insert(entry.id), "duplicate setting id: {}", entry.id);
+            assert!(!entry.title.trim().is_empty());
+            assert!(!entry.description.trim().is_empty());
+            assert!(!entry.config_keys.is_empty());
+            assert!(entry.scroll_index >= 1);
+        }
+    }
+}

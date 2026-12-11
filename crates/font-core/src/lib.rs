@@ -31,8 +31,8 @@ pub use importer::{DuplicateEntry, ImportError, ImportReport, ImportedFile, Skip
 pub use license::LicenseAssessment;
 pub use model::{
     AgentPolicyConfig, AppearanceConfig, ClientPermission, Config, Face, FaceId, FaceSlim,
-    FamilySummary, FontFormat, HttpApiConfig, LibraryConfig, LicenseSource, LicenseVerdict, Page,
-    ScanError, ScanReport, Source, StatusSummary, SystemConfig, TagColorKey,
+    FamilySummary, FontFormat, HttpApiConfig, LanguagePref, LibraryConfig, LicenseSource,
+    LicenseVerdict, Page, ScanError, ScanReport, Source, StatusSummary, SystemConfig, TagColorKey,
 };
 pub use paths::DataRoot;
 pub use query::{

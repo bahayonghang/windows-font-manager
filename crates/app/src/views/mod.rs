@@ -7,6 +7,7 @@ pub mod detail_panel;
 pub mod filter_popover;
 pub mod font_grid;
 pub mod font_list;
+pub mod settings;
 pub mod snapshots;
 pub mod specimen_wall;
 pub mod toolbar;

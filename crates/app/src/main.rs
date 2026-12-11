@@ -53,7 +53,7 @@ fn main() {
                     size(px(1280.), px(820.)),
                     cx,
                 ))),
-                window_min_size: Some(size(px(900.), px(600.))),
+                window_min_size: Some(size(px(640.), px(520.))),
                 window_background: material.window_background(),
                 app_id: Some("WindowsFontManager".into()),
                 ..TitleBar::window_options()

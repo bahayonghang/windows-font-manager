@@ -184,6 +184,17 @@ const fn preset_accents(preset: AccentPreset) -> PresetAccents {
     }
 }
 
+/// Solid accent swatch colour for a given [`AccentPreset`] in the active [`Mode`].
+///
+/// Exposed so views (e.g. the Appearance Colourway Dial) never contain hex literals.
+pub const fn accent_swatch(preset: AccentPreset, mode: Mode) -> Tint {
+    let a = preset_accents(preset);
+    match mode {
+        Mode::Light => Tint::solid(a.light_accent),
+        Mode::Dark | Mode::Oled => Tint::solid(a.dark_accent),
+    }
+}
+
 /// Foreground, surface fill, and hairline border for semantic tags and status badges.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[allow(dead_code)]
@@ -806,6 +817,10 @@ pub const SPACE_LG: f32 = 16.0;
 pub const SPACE_XL: f32 = 24.0;
 pub const SIDEBAR_WIDTH: f32 = 232.0;
 pub const SELECTION_PILL: f32 = 3.0;
+pub const SETTINGS_COMPACT_RAIL_WIDTH: f32 = 56.0;
+pub const SETTINGS_NARROW_BREAKPOINT: f32 = 760.0;
+pub const SETTINGS_MAX_CONTENT_WIDTH: f32 = 980.0;
+pub const SETTINGS_MIN_LABEL_WIDTH: f32 = 120.0;
 
 // ---------------------------------------------------------------------------
 // Contrast gates (6 presets × 6 groups + semantic tags/status + tabular numerals)
@@ -816,7 +831,7 @@ mod tests {
     use font_core::model::{AccentPreset, TagColorKey, ThemeModePref};
     use gpui_kit::WindowAppearance;
 
-    use super::{Mode, StatusKind, Tint, Tokens, resolve_mode, tnum_features};
+    use super::{Mode, StatusKind, Tint, Tokens, accent_swatch, resolve_mode, tnum_features};
 
     fn luminance(t: Tint) -> f64 {
         let lin = |c: u32| {
@@ -1036,5 +1051,23 @@ mod tests {
     fn tnum_features_enables_tabular_numerals() {
         let feats = tnum_features();
         assert_eq!(feats.tag_value_list(), &[("tnum".to_string(), 1)]);
+    }
+
+    #[test]
+    fn accent_swatch_matches_tokens_accent_for_every_preset_and_mode() {
+        for preset in AccentPreset::ALL {
+            assert_eq!(
+                accent_swatch(preset, Mode::Light),
+                Tokens::light_with(preset).accent
+            );
+            assert_eq!(
+                accent_swatch(preset, Mode::Dark),
+                Tokens::dark_with(preset).accent
+            );
+            assert_eq!(
+                accent_swatch(preset, Mode::Oled),
+                Tokens::oled_with(preset).accent
+            );
+        }
     }
 }
