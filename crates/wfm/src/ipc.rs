@@ -467,40 +467,141 @@ mod platform {
         CloseHandle, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY,
         ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
     };
+    use windows::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACE_REVISION, ACL, AddAccessAllowedAce, GetLengthSid,
+        GetTokenInformation, InitializeAcl, InitializeSecurityDescriptor, PSECURITY_DESCRIPTOR,
+        SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorDacl, TOKEN_QUERY,
+        TOKEN_USER, TokenUser,
+    };
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_NONE, FlushFileBuffers,
-        LOCKFILE_EXCLUSIVE_LOCK, LockFileEx, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile,
-        UnlockFileEx, WriteFile,
+        CreateFileW, FILE_ALL_ACCESS, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE,
+        FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, FlushFileBuffers, LOCKFILE_EXCLUSIVE_LOCK,
+        LockFileEx, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, UnlockFileEx, WriteFile,
     };
     use windows::Win32::System::IO::OVERLAPPED;
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
+        PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+        WaitNamedPipeW,
     };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     use windows::core::PCWSTR;
 
     use super::{
         FileLockGuard, IpcAction, IpcRequest, IpcResponse, MAX_IPC_FRAME_BYTES,
         PIPE_CONNECT_DEADLINE_MS, PIPE_WAIT_TIMEOUT_MS,
     };
+    use crate::policy::CallerChannel;
     use crate::service::{FontService, ServiceError};
 
     fn to_wide_null(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(Some(0)).collect()
     }
 
-    fn create_pipe_instance(pipe_name: &str) -> Result<HANDLE, ServiceError> {
+    struct CurrentUserDacl {
+        sd: SECURITY_DESCRIPTOR,
+        _acl_buf: Vec<u32>,
+    }
+
+    impl CurrentUserDacl {
+        fn build() -> Result<Self, ServiceError> {
+            const ACL_REVISION_NUM: u32 = 2;
+            const SECURITY_DESCRIPTOR_REVISION_NUM: u32 = 1;
+
+            let mut token = HANDLE::default();
+            unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
+                .map_err(|e| ServiceError::Ipc(format!("OpenProcessToken failed: {e}")))?;
+
+            let mut needed: u32 = 0;
+            let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
+            if needed == 0 {
+                unsafe {
+                    let _ = CloseHandle(token);
+                }
+                return Err(ServiceError::Ipc(
+                    "GetTokenInformation(TokenUser) returned zero length".into(),
+                ));
+            }
+            let mut token_buf = vec![0u8; needed as usize];
+            let res = unsafe {
+                GetTokenInformation(
+                    token,
+                    TokenUser,
+                    Some(token_buf.as_mut_ptr().cast()),
+                    needed,
+                    &mut needed,
+                )
+            };
+            unsafe {
+                let _ = CloseHandle(token);
+            }
+            res.map_err(|e| ServiceError::Ipc(format!("GetTokenInformation failed: {e}")))?;
+
+            let token_user = unsafe { &*(token_buf.as_ptr().cast::<TOKEN_USER>()) };
+            let user_sid = token_user.User.Sid;
+            let sid_len = unsafe { GetLengthSid(user_sid) } as usize;
+            let raw_acl_bytes =
+                std::mem::size_of::<ACL>() + std::mem::size_of::<ACCESS_ALLOWED_ACE>() + sid_len;
+            let acl_u32_len = raw_acl_bytes.div_ceil(4);
+            let acl_byte_len = (acl_u32_len * 4) as u32;
+            let mut acl_buf = vec![0u32; acl_u32_len];
+            let acl_ptr = acl_buf.as_mut_ptr().cast::<ACL>();
+
+            unsafe { InitializeAcl(acl_ptr, acl_byte_len, ACE_REVISION(ACL_REVISION_NUM)) }
+                .map_err(|e| ServiceError::Ipc(format!("InitializeAcl failed: {e}")))?;
+            unsafe {
+                AddAccessAllowedAce(
+                    acl_ptr,
+                    ACE_REVISION(ACL_REVISION_NUM),
+                    FILE_ALL_ACCESS.0,
+                    user_sid,
+                )
+            }
+            .map_err(|e| ServiceError::Ipc(format!("AddAccessAllowedAce failed: {e}")))?;
+
+            let mut sd = SECURITY_DESCRIPTOR::default();
+            let psd = PSECURITY_DESCRIPTOR((&mut sd as *mut SECURITY_DESCRIPTOR).cast());
+            unsafe { InitializeSecurityDescriptor(psd, SECURITY_DESCRIPTOR_REVISION_NUM) }
+                .map_err(|e| {
+                    ServiceError::Ipc(format!("InitializeSecurityDescriptor failed: {e}"))
+                })?;
+            unsafe { SetSecurityDescriptorDacl(psd, true, Some(acl_ptr), false) }
+                .map_err(|e| ServiceError::Ipc(format!("SetSecurityDescriptorDacl failed: {e}")))?;
+
+            Ok(Self {
+                sd,
+                _acl_buf: acl_buf,
+            })
+        }
+
+        fn as_security_attributes(&mut self) -> SECURITY_ATTRIBUTES {
+            SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: (&mut self.sd as *mut SECURITY_DESCRIPTOR).cast(),
+                bInheritHandle: false.into(),
+            }
+        }
+    }
+
+    fn create_pipe_instance(pipe_name: &str, first_instance: bool) -> Result<HANDLE, ServiceError> {
         let wide = to_wide_null(pipe_name);
+        let mut dacl = CurrentUserDacl::build()?;
+        let sa = dacl.as_security_attributes();
+        let open_mode = if first_instance {
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
+        } else {
+            PIPE_ACCESS_DUPLEX | FILE_FLAGS_AND_ATTRIBUTES(0)
+        };
         let handle = unsafe {
             CreateNamedPipeW(
                 PCWSTR(wide.as_ptr()),
-                PIPE_ACCESS_DUPLEX,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                open_mode,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 PIPE_UNLIMITED_INSTANCES,
                 64 * 1024,
                 64 * 1024,
                 0,
-                None,
+                Some(&sa),
             )
         };
         if handle == INVALID_HANDLE_VALUE || handle.is_invalid() {
@@ -520,7 +621,7 @@ mod platform {
         shutdown: Arc<AtomicBool>,
         ready_tx: SyncSender<Result<(), ServiceError>>,
     ) {
-        let mut current_pipe = match create_pipe_instance(pipe_name) {
+        let mut current_pipe = match create_pipe_instance(pipe_name, true) {
             Ok(h) => {
                 let _ = ready_tx.send(Ok(()));
                 h
@@ -557,7 +658,7 @@ mod platform {
                 unsafe {
                     let _ = CloseHandle(current_pipe);
                 }
-                match create_pipe_instance(pipe_name) {
+                match create_pipe_instance(pipe_name, false) {
                     Ok(h) => {
                         current_pipe = h;
                         continue;
@@ -571,7 +672,7 @@ mod platform {
             let next_pipe = if shutdown.load(Ordering::Acquire) {
                 None
             } else {
-                create_pipe_instance(pipe_name).ok()
+                create_pipe_instance(pipe_name, false).ok()
             };
 
             handle_connected_client(current_pipe, &service, &on_change, on_wake.as_deref());
@@ -593,7 +694,7 @@ mod platform {
 
             match next_pipe {
                 Some(h) => current_pipe = h,
-                None => match create_pipe_instance(pipe_name) {
+                None => match create_pipe_instance(pipe_name, false) {
                     Ok(h) => current_pipe = h,
                     Err(_) => break,
                 },
@@ -632,15 +733,22 @@ mod platform {
                         }
                         IpcResponse::success(id, serde_json::json!({ "woken": true }))
                     }
-                    other => match service.execute_ipc_action(&req.caller, other) {
-                        Ok(data) => {
-                            if was_mutating {
-                                on_change();
-                            }
-                            IpcResponse::success(id, data)
+                    other => {
+                        // Never trust an external wire client claiming `CallerChannel::Gui`.
+                        let mut effective_caller = req.caller;
+                        if effective_caller.channel == CallerChannel::Gui {
+                            effective_caller.channel = CallerChannel::NamedPipe;
                         }
-                        Err(err) => IpcResponse::failure(id, err.code(), err.to_string()),
-                    },
+                        match service.execute_ipc_action(&effective_caller, other) {
+                            Ok(data) => {
+                                if was_mutating {
+                                    on_change();
+                                }
+                                IpcResponse::success(id, data)
+                            }
+                            Err(err) => IpcResponse::failure(id, err.code(), err.to_string()),
+                        }
+                    }
                 }
             }
             Err(err) => IpcResponse::failure(

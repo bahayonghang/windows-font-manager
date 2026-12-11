@@ -300,6 +300,44 @@ pub(crate) fn import_snapshot_json(
     Ok(db.import_snapshot_json(path)?)
 }
 
+/// Estimate how many currently active non-system faces a Snapshot application would deactivate.
+///
+/// Used for L2 bulk-deactivation gating (`>= 5` faces in `Switch` mode) prior to mutating state.
+pub(crate) fn estimate_snapshot_deactivation_count(
+    db_mutex: &Mutex<StateDb>,
+    activator: &dyn FontActivator,
+    name: &str,
+    mode: SnapshotApplyMode,
+) -> Result<usize, ServiceError> {
+    if mode != SnapshotApplyMode::Switch {
+        return Ok(0);
+    }
+    let (snapshot, live_active) = {
+        let db = db_mutex.lock().map_err(|_| ServiceError::LockPoisoned)?;
+        let snapshot = db.get_snapshot(name)?;
+        let live_active = collect_live_active_non_system_faces(&db, activator)?;
+        (snapshot, live_active)
+    };
+    let snap_faces = snapshot.faces.unwrap_or_default();
+    let mut target_face_keys: HashSet<(String, u32)> = HashSet::new();
+    let mut target_path_keys: HashSet<String> = HashSet::new();
+    for entry in &snap_faces {
+        let norm = normalize_path_key(&entry.face_id.path);
+        target_face_keys.insert((norm.clone(), entry.face_id.index));
+        target_path_keys.insert(norm);
+    }
+    let count = live_active
+        .iter()
+        .filter(|live| {
+            let exact_in_target =
+                target_face_keys.contains(&(live.norm_path.clone(), live.target.face_id.index));
+            let path_in_target = target_path_keys.contains(&live.norm_path);
+            !exact_in_target && !path_in_target
+        })
+        .count();
+    Ok(count)
+}
+
 /// Apply an exact-`FaceId` **Snapshot** in `Switch` or `Merge` mode.
 ///
 /// - Never activates another file merely because it shares the same **Family** name.

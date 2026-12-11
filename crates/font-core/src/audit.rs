@@ -91,7 +91,17 @@ impl StateDb {
 
         self.conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_log(action);
-             CREATE INDEX IF NOT EXISTS idx_audit_client_name ON audit_log(client_name);",
+             CREATE INDEX IF NOT EXISTS idx_audit_client_name ON audit_log(client_name);
+             CREATE TRIGGER IF NOT EXISTS trg_audit_log_no_update
+             BEFORE UPDATE ON audit_log
+             BEGIN
+                 SELECT RAISE(ABORT, 'audit_log is append-only');
+             END;
+             CREATE TRIGGER IF NOT EXISTS trg_audit_log_no_delete
+             BEFORE DELETE ON audit_log
+             BEGIN
+                 SELECT RAISE(ABORT, 'audit_log is append-only');
+             END;",
         )?;
 
         Ok(())
@@ -368,5 +378,13 @@ mod tests {
             .unwrap();
         assert_eq!(t_cli, 1);
         assert_eq!(by_client[0].id, second.id);
+
+        // Append-only triggers enforce immutability at the SQLite layer.
+        assert!(
+            db.conn
+                .execute("UPDATE audit_log SET action = 'tampered'", [])
+                .is_err()
+        );
+        assert!(db.conn.execute("DELETE FROM audit_log", []).is_err());
     }
 }

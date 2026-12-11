@@ -324,29 +324,31 @@ pub fn tool_registry() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "take_snapshot".into(),
-            description: "Capture an exact-FaceId Snapshot of currently active non-system faces, or of specific families (L1 reversible).".into(),
+            description: "Capture an exact-FaceId Snapshot of currently active non-system faces, or of specific families (L1 reversible; overwriting an existing snapshot requires L2 + strict boolean confirm: true).".into(),
             tier: PermissionTier::L1Reversible,
             input_schema: json!({
                 "type": "object",
                 "required": ["name"],
                 "properties": {
-                    "name": { "type": "string", "description": "Snapshot name (overwrites if existing)." },
+                    "name": { "type": "string", "description": "Snapshot name (overwriting an existing snapshot requires L2 + confirm: true)." },
                     "families": { "type": "array", "items": { "type": "string" }, "description": "Optional Family names for a partial snapshot." },
-                    "description": { "type": "string", "description": "Optional human-readable description." }
+                    "description": { "type": "string", "description": "Optional human-readable description." },
+                    "confirm": { "type": "boolean", "description": "Strict JSON boolean true required when overwriting an existing snapshot (L2)." }
                 },
                 "additionalProperties": false
             }),
         },
         ToolSpec {
             name: "apply_snapshot".into(),
-            description: "Apply a saved exact-FaceId Snapshot in switch (auto Safety snapshot) or merge mode (L1 reversible).".into(),
+            description: "Apply a saved exact-FaceId Snapshot in switch (auto Safety snapshot) or merge mode (L1 reversible; switch deactivating >=5 active faces requires L2 + strict boolean confirm: true).".into(),
             tier: PermissionTier::L1Reversible,
             input_schema: json!({
                 "type": "object",
                 "required": ["name"],
                 "properties": {
                     "name": { "type": "string", "description": "Snapshot name." },
-                    "mode": { "type": "string", "enum": ["switch", "merge"], "default": "switch", "description": "Apply mode: switch or merge." }
+                    "mode": { "type": "string", "enum": ["switch", "merge"], "default": "switch", "description": "Apply mode: switch or merge." },
+                    "confirm": { "type": "boolean", "description": "Strict JSON boolean true required when switch mode deactivates >=5 active faces (L2)." }
                 },
                 "additionalProperties": false
             }),
@@ -509,9 +511,35 @@ pub fn dispatch_tool_with_on_change(
                 None => opt_lenient_f32(obj, "size")?.unwrap_or(DEFAULT_SPECIMEN_SIZE_PX),
             };
             let theme = opt_string(obj, "theme")?.unwrap_or_else(|| DEFAULT_SPECIMEN_THEME.into());
-            let output_path = match opt_string(obj, "output_path")? {
+            let raw_output_path = match opt_string(obj, "output_path")? {
                 Some(p) => Some(PathBuf::from(p)),
                 None => opt_string(obj, "output")?.map(PathBuf::from),
+            };
+            let output_path = if let Some(path) = raw_output_path {
+                if matches!(
+                    caller.channel,
+                    crate::policy::CallerChannel::HttpApi
+                        | crate::policy::CallerChannel::StdioMcp
+                        | crate::policy::CallerChannel::NamedPipe
+                ) {
+                    let previews_dir = data_root.root().join("previews");
+                    let resolved = if path.is_absolute() {
+                        path
+                    } else {
+                        previews_dir.join(&path)
+                    };
+                    if !font_core::activator::is_path_under_dir(&resolved, &previews_dir) {
+                        return Err(ServiceError::InvalidArgument(
+                            "render_specimen output_path must stay inside <data_root>/previews for Agent channels"
+                                .into(),
+                        ));
+                    }
+                    Some(resolved)
+                } else {
+                    Some(path)
+                }
+            } else {
+                None
             };
             let include_base64 = opt_lenient_bool(obj, "include_base64")?.unwrap_or(false);
             let req = RenderSpecimenRequest {
@@ -578,10 +606,11 @@ pub fn dispatch_tool_with_on_change(
             let name = req_string(obj, "name")?;
             let families = opt_string_vec(obj, "families")?;
             let description = opt_string(obj, "description")?;
+            let effective_caller = attach_confirm_arg(caller, obj);
             run_mutation(
                 data_root,
                 local_service,
-                caller,
+                &effective_caller,
                 IpcAction::TakeSnapshot {
                     name,
                     families,
@@ -598,10 +627,11 @@ pub fn dispatch_tool_with_on_change(
                     "invalid apply_snapshot mode '{mode_raw}': expected one of switch, merge"
                 ))
             })?;
+            let effective_caller = attach_confirm_arg(caller, obj);
             run_mutation(
                 data_root,
                 local_service,
-                caller,
+                &effective_caller,
                 IpcAction::ApplySnapshot { name, mode },
                 on_change,
             )
@@ -1060,5 +1090,189 @@ mod tests {
             }
         }
         assert_eq!((l0, l1, l2), (8, 8, 2));
+    }
+
+    #[test]
+    fn system_font_path_blocks_parent_dir_traversal() {
+        let sys_dir = std::path::Path::new(r"C:\Windows\Fonts");
+        let sneaky = std::path::Path::new(r"C:\Windows\System32\..\Fonts\arial.ttf");
+        assert!(font_core::activator::is_system_font_path_with(
+            sneaky,
+            Some(sys_dir)
+        ));
+    }
+
+    #[test]
+    fn render_specimen_blocks_external_output_path_on_agent_channels() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_root = font_core::paths::DataRoot::new(dir.path().to_path_buf(), false);
+        let caller = crate::policy::CallerContext {
+            channel: crate::policy::CallerChannel::HttpApi,
+            client_name: Some("test-agent".into()),
+            confirm_raw: None,
+        };
+        let outside = dir.path().join("config.json");
+        let err = super::dispatch_tool(
+            &data_root,
+            None,
+            &caller,
+            "render_specimen",
+            serde_json::json!({
+                "family": "Anything",
+                "output_path": outside.to_string_lossy(),
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "invalid_argument");
+    }
+
+    #[test]
+    fn named_pipe_forged_gui_caller_cannot_bypass_l2_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_root = font_core::paths::DataRoot::new(dir.path().to_path_buf(), false);
+        let svc = std::sync::Arc::new(
+            crate::FontService::open_with_activator(
+                data_root.clone(),
+                None,
+                std::sync::Arc::new(font_core::activator::InMemoryFontActivator::new()),
+            )
+            .unwrap(),
+        );
+        let server = svc.start_ipc_server(|| {}).unwrap();
+        let req = crate::ipc::IpcRequest::new(
+            crate::policy::CallerContext::gui(),
+            crate::IpcAction::EmptyTrash,
+        );
+        let res = crate::IpcClient::send(&data_root, &req)
+            .unwrap()
+            .expect("IPC server must respond");
+        server.shutdown();
+        assert!(!res.ok);
+        assert_eq!(res.error_code.as_deref(), Some("permission_denied"));
+    }
+
+    #[test]
+    fn snapshot_overwrite_escalates_to_l2_and_requires_strict_confirm() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_root = font_core::paths::DataRoot::new(dir.path().to_path_buf(), false);
+        let svc = std::sync::Arc::new(
+            crate::FontService::open_with_activator(
+                data_root.clone(),
+                None,
+                std::sync::Arc::new(font_core::activator::InMemoryFontActivator::new()),
+            )
+            .unwrap(),
+        );
+        let cli_caller = crate::policy::CallerContext {
+            channel: crate::policy::CallerChannel::Cli,
+            client_name: Some("agent".into()),
+            confirm_raw: None,
+        };
+        // First capture succeeds at L1.
+        svc.take_snapshot_for_caller(&cli_caller, "release-set", None, None)
+            .unwrap();
+        // Overwriting existing snapshot without L2 enabled fails.
+        let err = svc
+            .take_snapshot_for_caller(&cli_caller, "release-set", None, None)
+            .unwrap_err();
+        assert_eq!(err.code(), "permission_denied");
+
+        // Enable L2 in config; still requires strict boolean confirm: true.
+        let mut policy = svc.effective_agent_policy().unwrap();
+        policy.allow_l2 = true;
+        svc.set_agent_policy(policy).unwrap();
+
+        let err_confirm = svc
+            .take_snapshot_for_caller(&cli_caller, "release-set", None, None)
+            .unwrap_err();
+        assert_eq!(err_confirm.code(), "confirm_required");
+
+        let confirmed_caller = crate::policy::CallerContext {
+            channel: crate::policy::CallerChannel::Cli,
+            client_name: Some("agent".into()),
+            confirm_raw: Some(serde_json::Value::Bool(true)),
+        };
+        let res = svc
+            .take_snapshot_for_caller(&confirmed_caller, "release-set", None, None)
+            .unwrap();
+        assert!(res.overwritten);
+    }
+
+    #[test]
+    fn snapshot_switch_deactivating_five_or_more_faces_escalates_to_l2() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_root = font_core::paths::DataRoot::new(dir.path().to_path_buf(), false);
+        let lib_dir = data_root.library_dir();
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        let font_bytes = font_core::test_fixtures::build_ttf(
+            &font_core::test_fixtures::TestFontSpec::regular("BulkFamily"),
+        );
+        let mut paths = Vec::new();
+        for idx in 0..5 {
+            let p = lib_dir.join(format!("bulk_{idx}.ttf"));
+            std::fs::write(&p, &font_bytes).unwrap();
+            paths.push(p.to_string_lossy().to_string());
+        }
+        let svc = std::sync::Arc::new(
+            crate::FontService::open_with_activator(
+                data_root.clone(),
+                Some(vec![font_core::scanner::ScanSourceDir {
+                    path: lib_dir,
+                    source: font_core::model::Source::Library,
+                }]),
+                std::sync::Arc::new(font_core::activator::InMemoryFontActivator::new()),
+            )
+            .unwrap(),
+        );
+        svc.scan().unwrap();
+
+        let cli_caller = crate::policy::CallerContext {
+            channel: crate::policy::CallerChannel::Cli,
+            client_name: Some("agent".into()),
+            confirm_raw: None,
+        };
+        // Capture empty snapshot while 0 faces are active.
+        svc.take_snapshot_for_caller(&cli_caller, "empty-state", None, None)
+            .unwrap();
+        // Activate all 5 faces.
+        svc.activate_fonts(&paths, font_core::activator::ActivationMode::Persistent)
+            .unwrap();
+
+        // Switching to empty-state deactivates 5 faces -> escalates to L2 (denied by default).
+        let err = svc
+            .apply_snapshot_for_caller(
+                &cli_caller,
+                "empty-state",
+                font_core::snapshot::SnapshotApplyMode::Switch,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), "permission_denied");
+
+        let mut policy = svc.effective_agent_policy().unwrap();
+        policy.allow_l2 = true;
+        svc.set_agent_policy(policy).unwrap();
+
+        let err_confirm = svc
+            .apply_snapshot_for_caller(
+                &cli_caller,
+                "empty-state",
+                font_core::snapshot::SnapshotApplyMode::Switch,
+            )
+            .unwrap_err();
+        assert_eq!(err_confirm.code(), "confirm_required");
+
+        let confirmed = crate::policy::CallerContext {
+            channel: crate::policy::CallerChannel::Cli,
+            client_name: Some("agent".into()),
+            confirm_raw: Some(serde_json::Value::Bool(true)),
+        };
+        let applied = svc
+            .apply_snapshot_for_caller(
+                &confirmed,
+                "empty-state",
+                font_core::snapshot::SnapshotApplyMode::Switch,
+            )
+            .unwrap();
+        assert_eq!(applied.deactivated.len(), 5);
     }
 }

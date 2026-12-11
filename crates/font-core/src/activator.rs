@@ -272,10 +272,7 @@ pub fn user_fonts_dir() -> Option<PathBuf> {
     }
 }
 
-/// Return true if `path` is equal to or nested inside `dir` (respecting directory boundaries).
-pub fn is_path_under_dir(path: &Path, dir: &Path) -> bool {
-    let p = normalize_path_key(path);
-    let d = normalize_path_key(dir);
+fn is_normalized_key_under(p: &str, d: &str) -> bool {
     let d_trimmed = d.trim_end_matches('/');
     if d_trimmed.is_empty() {
         return false;
@@ -283,6 +280,32 @@ pub fn is_path_under_dir(path: &Path, dir: &Path) -> bool {
     p == d_trimmed
         || p.strip_prefix(d_trimmed)
             .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Return true if `path` is equal to or nested inside `dir` (respecting directory boundaries).
+///
+/// Handles lexical `.`/`..` traversal, relative paths (resolved against `current_dir`),
+/// and symlinks/junctions when both paths exist on disk.
+pub fn is_path_under_dir(path: &Path, dir: &Path) -> bool {
+    let d_norm = normalize_path_key(dir);
+    let p_norm = normalize_path_key(path);
+    if is_normalized_key_under(&p_norm, &d_norm) {
+        return true;
+    }
+    if path.is_relative()
+        && let Ok(cwd) = std::env::current_dir()
+    {
+        let abs = cwd.join(path);
+        if is_normalized_key_under(&normalize_path_key(&abs), &d_norm) {
+            return true;
+        }
+    }
+    if let (Ok(canon_p), Ok(canon_d)) = (std::fs::canonicalize(path), std::fs::canonicalize(dir))
+        && is_normalized_key_under(&normalize_path_key(&canon_p), &normalize_path_key(&canon_d))
+    {
+        return true;
+    }
+    false
 }
 
 /// Return true if `path` resides under `%SystemRoot%\Fonts`.

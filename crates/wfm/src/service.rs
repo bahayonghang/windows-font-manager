@@ -1505,22 +1505,25 @@ impl FontService {
         families: Option<&[String]>,
         description: Option<&str>,
     ) -> Result<TakeSnapshotResult, ServiceError> {
-        self.run_audited(
-            caller,
-            PermissionTier::L1Reversible,
-            "take_snapshot",
-            name.to_owned(),
-            || {
-                let res = crate::curation_service::take_snapshot(
-                    &self.db,
-                    self.activator.as_ref(),
-                    name,
-                    families,
-                    description,
-                )?;
-                Ok((res, None))
-            },
-        )
+        let is_overwrite = {
+            let db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
+            db.get_snapshot(name).is_ok()
+        };
+        let tier = if is_overwrite {
+            PermissionTier::L2Dangerous
+        } else {
+            PermissionTier::L1Reversible
+        };
+        self.run_audited(caller, tier, "take_snapshot", name.to_owned(), || {
+            let res = crate::curation_service::take_snapshot(
+                &self.db,
+                self.activator.as_ref(),
+                name,
+                families,
+                description,
+            )?;
+            Ok((res, None))
+        })
     }
 
     /// Apply a **Snapshot** in `Switch` or `Merge` mode by exact `FaceId`.
@@ -1538,9 +1541,24 @@ impl FontService {
         name: &str,
         mode: SnapshotApplyMode,
     ) -> Result<ApplySnapshotResult, ServiceError> {
+        const BULK_SNAPSHOT_DEACTIVATE_THRESHOLD: usize = 5;
+        let deactivation_count = crate::curation_service::estimate_snapshot_deactivation_count(
+            &self.db,
+            self.activator.as_ref(),
+            name,
+            mode,
+        )
+        .unwrap_or(0);
+        let tier = if mode == SnapshotApplyMode::Switch
+            && deactivation_count >= BULK_SNAPSHOT_DEACTIVATE_THRESHOLD
+        {
+            PermissionTier::L2Dangerous
+        } else {
+            PermissionTier::L1Reversible
+        };
         self.run_audited(
             caller,
-            PermissionTier::L1Reversible,
+            tier,
             "apply_snapshot",
             format!("{name} [{}]", mode.as_str()),
             || {

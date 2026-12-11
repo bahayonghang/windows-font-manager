@@ -548,7 +548,7 @@ enum SnapshotCommand {
     },
     /// Capture a full (currently active non-system faces) or partial (`--families`) Snapshot.
     Take {
-        /// Snapshot name (overwrites if existing, reporting previous_summary).
+        /// Snapshot name (overwrites if existing, requiring L2 + --confirm).
         name: String,
         /// Optional comma-separated list of Family names for a partial snapshot.
         #[arg(long, value_delimiter = ',')]
@@ -556,6 +556,12 @@ enum SnapshotCommand {
         /// Optional human-readable description.
         #[arg(long)]
         description: Option<String>,
+        /// Strict confirmation flag when overwriting an existing snapshot (L2).
+        #[arg(long)]
+        confirm: bool,
+        /// Raw JSON confirmation literal (only strict JSON boolean `true` is accepted).
+        #[arg(long)]
+        confirm_raw: Option<String>,
         /// Output structured JSON.
         #[arg(long)]
         json: bool,
@@ -567,6 +573,12 @@ enum SnapshotCommand {
         /// Apply mode (`switch` or `merge`, defaults to `switch`).
         #[arg(long, value_enum, default_value_t = CliSnapshotMode::Switch)]
         mode: CliSnapshotMode,
+        /// Strict confirmation flag when switch mode deactivates >=5 active faces (L2).
+        #[arg(long)]
+        confirm: bool,
+        /// Raw JSON confirmation literal (only strict JSON boolean `true` is accepted).
+        #[arg(long)]
+        confirm_raw: Option<String>,
         /// Output structured JSON.
         #[arg(long)]
         json: bool,
@@ -1480,9 +1492,11 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
                 name,
                 families,
                 description,
+                confirm,
+                confirm_raw,
                 json,
             } => {
-                let caller = build_cli_caller(client_name, false, None);
+                let caller = build_cli_caller(client_name, confirm, confirm_raw);
                 let res: TakeSnapshotResult = dispatch_typed(
                     &data_root,
                     &caller,
@@ -1502,8 +1516,14 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
                     );
                 }
             }
-            SnapshotCommand::Apply { name, mode, json } => {
-                let caller = build_cli_caller(client_name, false, None);
+            SnapshotCommand::Apply {
+                name,
+                mode,
+                confirm,
+                confirm_raw,
+                json,
+            } => {
+                let caller = build_cli_caller(client_name, confirm, confirm_raw);
                 let res: ApplySnapshotResult = dispatch_typed(
                     &data_root,
                     &caller,
@@ -1632,6 +1652,7 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
             let _ = rt.block_on(tokio::signal::ctrl_c());
             http_handle.shutdown();
             ipc_handle.shutdown();
+            let _ = service.cleanup_session_activations();
         }
         Command::Call {
             tool,

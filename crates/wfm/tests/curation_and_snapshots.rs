@@ -571,7 +571,8 @@ fn cli_curation_and_snapshot_json_end_to_end() {
     assert_eq!(take1_json["overwritten"], false);
     assert_eq!(take1_json["snapshot"]["face_count"], 1);
 
-    let take2 = Command::new(bin)
+    // Overwriting an existing snapshot escalates to L2 and is denied until allow_l2 + --confirm.
+    let take2_denied = Command::new(bin)
         .env("WFM_DATA_DIR", &data_dir)
         .args([
             "snapshot",
@@ -583,7 +584,32 @@ fn cli_curation_and_snapshot_json_end_to_end() {
         ])
         .output()
         .unwrap();
-    assert!(take2.status.success());
+    assert!(!take2_denied.status.success());
+
+    let cfg_path = data_dir.join("config.json");
+    let mut cfg: font_core::model::Config =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    cfg.agent_policy.allow_l2 = true;
+    std::fs::write(&cfg_path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
+
+    let take2 = Command::new(bin)
+        .env("WFM_DATA_DIR", &data_dir)
+        .args([
+            "snapshot",
+            "take",
+            "brand-snap",
+            "--families",
+            "Studio Sans",
+            "--confirm",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        take2.status.success(),
+        "snapshot overwrite stderr: {}",
+        String::from_utf8_lossy(&take2.stderr)
+    );
     let take2_json: Value = serde_json::from_slice(&take2.stdout).unwrap();
     assert_eq!(take2_json["overwritten"], true);
     assert_eq!(take2_json["previous_summary"]["name"], "brand-snap");

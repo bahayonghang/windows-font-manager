@@ -134,7 +134,8 @@ pub(crate) fn activate_fonts(
 
     let mut skipped_system: Vec<FaceId> = Vec::new();
     let mut already_active: Vec<FaceId> = Vec::new();
-    let mut sync_db_already_active: Vec<FaceId> = Vec::new();
+    let mut sync_db_persistent: Vec<FaceId> = Vec::new();
+    let mut sync_db_session: Vec<FaceId> = Vec::new();
     let mut to_activate: Vec<ActivationTarget> = Vec::new();
 
     for item in resolved {
@@ -143,21 +144,21 @@ pub(crate) fn activate_fonts(
             continue;
         }
         let norm = normalize_path_key(&item.target.face_id.path);
+        let in_persistent = persistent_keys.contains(&norm);
+        let in_session = session_keys.contains(&norm);
         let is_already_in_target_state = match mode {
-            ActivationMode::Persistent => persistent_keys.contains(&norm),
-            ActivationMode::Session => {
-                persistent_keys.contains(&norm) || session_keys.contains(&norm)
-            }
+            ActivationMode::Persistent => in_persistent,
+            ActivationMode::Session => in_persistent || in_session,
         };
 
         if is_already_in_target_state {
-            // Keep DB reconciled if activator already had it active before DB knew.
-            let db_matches = match mode {
-                ActivationMode::Persistent => item.active && !item.session_only,
-                ActivationMode::Session => item.active,
-            };
-            if !db_matches {
-                sync_db_already_active.push(item.target.face_id.clone());
+            // Keep DB reconciled with the activator's true activation mode.
+            if in_persistent {
+                if !(item.active && !item.session_only) {
+                    sync_db_persistent.push(item.target.face_id.clone());
+                }
+            } else if !item.active {
+                sync_db_session.push(item.target.face_id.clone());
             }
             already_active.push(item.target.face_id);
         } else {
@@ -165,14 +166,14 @@ pub(crate) fn activate_fonts(
         }
     }
 
-    if !sync_db_already_active.is_empty() {
+    if !sync_db_persistent.is_empty() || !sync_db_session.is_empty() {
         let mut db = db_mutex.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        let sync_mode = if mode == ActivationMode::Session {
-            ActivationMode::Session
-        } else {
-            ActivationMode::Persistent
-        };
-        db.mark_faces_active(&sync_db_already_active, sync_mode)?;
+        if !sync_db_persistent.is_empty() {
+            db.mark_faces_active(&sync_db_persistent, ActivationMode::Persistent)?;
+        }
+        if !sync_db_session.is_empty() {
+            db.mark_faces_active(&sync_db_session, ActivationMode::Session)?;
+        }
     }
 
     // Precheck short-circuit: ZERO Win32 activation calls when nothing needs changing.

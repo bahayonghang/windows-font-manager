@@ -7,7 +7,7 @@
 
 use std::ffi::OsStr;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use thiserror::Error;
 
@@ -193,17 +193,60 @@ fn default_local_app_data() -> Option<PathBuf> {
     None
 }
 
+/// Lexically resolve `.` and `..` components without hitting the filesystem,
+/// preserving drive/UNC prefixes and root directories on Windows.
+pub fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => stack.push(comp),
+            Component::CurDir => {}
+            Component::ParentDir => match stack.last() {
+                Some(Component::Normal(_)) => {
+                    stack.pop();
+                }
+                Some(Component::Prefix(_)) | Some(Component::RootDir) => {
+                    // Cannot traverse above root directory.
+                }
+                _ => stack.push(comp),
+            },
+            Component::Normal(_) => stack.push(comp),
+        }
+    }
+    let mut out = PathBuf::new();
+    for comp in stack {
+        out.push(comp.as_os_str());
+    }
+    out
+}
+
 /// Normalize a font file path into a stable cache/database key.
 ///
-/// Strips Windows verbatim prefixes (`\\?\`), normalizes path separators to `/`,
-/// and lowercases on Windows so path lookups are case-insensitive.
+/// Strips Windows verbatim prefixes (`\\?\`), collapses `.`/`..` segments,
+/// normalizes path separators to `/`, and lowercases on Windows so path lookups
+/// are case-insensitive.
 pub fn normalize_path_key(path: &Path) -> String {
     let raw = path.to_string_lossy();
     let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
-    let forward = stripped.replace('\\', "/");
+    let cleaned = lexical_normalize(Path::new(stripped));
+    let forward = cleaned.to_string_lossy().replace('\\', "/");
     if cfg!(windows) {
         forward.to_ascii_lowercase()
     } else {
         forward
+    }
+}
+
+#[cfg(test)]
+mod path_key_tests {
+    use std::path::Path;
+
+    use super::normalize_path_key;
+
+    #[test]
+    fn normalize_path_key_collapses_dot_and_parent_segments() {
+        let traversed = Path::new(r"C:\Windows\System32\..\Fonts\.\arial.ttf");
+        let canonical = Path::new(r"C:\Windows\Fonts\arial.ttf");
+        assert_eq!(normalize_path_key(traversed), normalize_path_key(canonical));
     }
 }
