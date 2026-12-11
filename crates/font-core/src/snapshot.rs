@@ -115,6 +115,8 @@ pub struct SnapshotList {
     pub slim: bool,
     pub total: usize,
     pub snapshots: Vec<SnapshotSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// Result of applying a **Snapshot** (`Switch` or `Merge`).
@@ -502,10 +504,19 @@ impl StateDb {
             }
         }
         let total = snapshots.len();
+        let note = if full {
+            None
+        } else {
+            Some(
+                "Slim snapshot list: exact face entries omitted. Pass full: true (--full) to include every recorded FaceId."
+                    .into(),
+            )
+        };
         Ok(SnapshotList {
             slim: !full,
             total,
             snapshots,
+            note,
         })
     }
 

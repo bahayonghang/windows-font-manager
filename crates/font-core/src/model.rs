@@ -593,6 +593,8 @@ pub struct Page<T> {
     pub has_more: bool,
     pub next_offset: Option<usize>,
     pub slim: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 impl<T> Page<T> {
@@ -608,7 +610,13 @@ impl<T> Page<T> {
             has_more,
             next_offset,
             slim,
+            note: None,
         }
+    }
+
+    pub fn with_note(mut self, note: impl Into<String>) -> Self {
+        self.note = Some(note.into());
+        self
     }
 }
 

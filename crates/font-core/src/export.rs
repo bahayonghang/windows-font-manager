@@ -156,6 +156,8 @@ pub struct FamilyDetail {
     pub duplicate_conflicts: Vec<DuplicateConflict>,
     pub curation: FamilyCurationDetail,
     pub faces: Vec<FaceDetail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// Merged union `cmap` ranges retained in memory for O(ranges) virtualized glyph paging
     /// without bloating serialized JSON payloads.
     #[serde(skip)]
@@ -565,6 +567,15 @@ impl StateDb {
             })
             .collect();
 
+        let note = if full {
+            None
+        } else {
+            Some(
+                "Slim family detail: per-face copyright, license text/url, designer, manufacturer, file paths, and extra OpenType features omitted. Pass full: true (--full) to expand all metadata."
+                    .into(),
+            )
+        };
+
         Ok(Some(FamilyDetail {
             slim: !full,
             family: canonical_family,
@@ -585,6 +596,7 @@ impl StateDb {
             duplicate_conflicts,
             curation,
             faces,
+            note,
             union_cmap_ranges,
         }))
     }

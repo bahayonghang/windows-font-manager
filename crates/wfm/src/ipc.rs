@@ -93,6 +93,9 @@ pub enum IpcAction {
     SetCuration {
         request: CurationSetRequest,
     },
+    DeleteTag {
+        name: String,
+    },
     CreateCollection {
         name: String,
         description: Option<String>,
@@ -147,6 +150,7 @@ impl IpcAction {
             Self::DeleteFromTrashPermanently { .. } => "delete_from_trash_permanently",
             Self::EmptyTrash => "empty_trash",
             Self::SetCuration { .. } => "manage_curation",
+            Self::DeleteTag { .. } => "delete_tag",
             Self::CreateCollection { .. } => "create_collection",
             Self::RenameCollection { .. } => "rename_collection",
             Self::DeleteCollection { .. } => "delete_collection",

@@ -3,6 +3,7 @@
 //! Runs as a Windows console subsystem binary (never linking GPUI) with
 //! structured `--json` output and explicit error codes for AI Agents and scripts.
 
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -25,9 +26,10 @@ use font_core::trash::{MoveToTrashResult, PurgeTrashResult, RestoreFromTrashResu
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use wfm::{
-    CallerContext, CurationSetRequest, CurationSetResult, FontService, ImportFontsResult,
-    IpcAction, PageParams, QueryArgs, RemoveLibraryResult, RenderSpecimenRequest, ServiceError,
-    SwitchLibraryResult, execute_or_forward_at,
+    CallerContext, CurationSetRequest, CurationSetResult, FontService, HttpServerHandle,
+    ImportFontsResult, IpcAction, IpcClient, PageParams, QueryArgs, RemoveLibraryResult,
+    RenderSpecimenRequest, ServiceError, SwitchLibraryResult, dispatch_tool, execute_or_forward_at,
+    generate_bearer_token, run_stdio_mcp, validate_loopback_host,
 };
 use win_fonts::WinFontsActivator;
 
@@ -352,6 +354,37 @@ enum Command {
         #[command(subcommand)]
         action: SnapshotCommand,
     },
+    /// Run the built-in zero-dependency stdio MCP (JSON-RPC 2.0) server on stdin/stdout.
+    Mcp,
+    /// Run a headless Named Pipe + 127.0.0.1 Bearer-token HTTP API & Streamable HTTP MCP host.
+    Serve {
+        /// Loopback TCP port on 127.0.0.1 (defaults to config.http_api.port; 0 picks an ephemeral port).
+        #[arg(long)]
+        port: Option<u16>,
+        /// Explicit Bearer token (defaults to config.http_api.token or a freshly generated token).
+        #[arg(long)]
+        token: Option<String>,
+        /// Output startup discovery metadata as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Invoke any of the 18 unified Agent tools directly with JSON arguments.
+    Call {
+        /// Unified tool name (e.g. `status`, `list_families`, `manage_curation`, `empty_trash`).
+        tool: String,
+        /// JSON object string of tool arguments (defaults to `{}`).
+        #[arg(long)]
+        args: Option<String>,
+        /// Strict confirmation flag for L2 dangerous tools (sets JSON `confirm: true`).
+        #[arg(long)]
+        confirm: bool,
+        /// Raw JSON confirmation literal (only strict JSON boolean `true` is accepted).
+        #[arg(long)]
+        confirm_raw: Option<String>,
+        /// Output structured JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -661,6 +694,8 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
             | SnapshotCommand::Export { json, .. }
             | SnapshotCommand::Import { json, .. } => *json,
         },
+        Command::Mcp => false,
+        Command::Serve { json, .. } | Command::Call { json, .. } => *json,
     };
 
     let data_root = resolve_data_root(cli.data_dir).map_err(|e| (want_json, e))?;
@@ -1540,6 +1575,85 @@ fn run(cli: Cli) -> Result<(), (bool, ServiceError)> {
                 }
             }
         },
+        Command::Mcp => {
+            run_stdio_mcp(&data_root, client_name).map_err(|e| (false, e))?;
+        }
+        Command::Serve { port, token, json } => {
+            if IpcClient::ping(&data_root) {
+                return Err((
+                    json,
+                    ServiceError::HostAlreadyRunning(format!(
+                        "an active host is already serving data root {}",
+                        data_root.root().display()
+                    )),
+                ));
+            }
+            let service = Arc::new(open_readonly_service(&data_root).map_err(|e| (json, e))?);
+            let cfg = service.config();
+            validate_loopback_host(&cfg.http_api.bind_addr).map_err(|e| (json, e))?;
+            let bind_port = port.unwrap_or(cfg.http_api.port);
+            let bearer = token
+                .or(cfg.http_api.token)
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(generate_bearer_token);
+
+            let ipc_handle = service.start_ipc_server(|| {}).map_err(|e| (json, e))?;
+            let http_handle =
+                HttpServerHandle::start(Arc::clone(&service), bind_port, bearer, Arc::new(|| {}))
+                    .map_err(|e| (json, e))?;
+
+            let info = http_handle.discovery_info();
+            if json {
+                print_json(&serde_json::json!({
+                    "host": info.host,
+                    "port": info.port,
+                    "token": info.token,
+                    "pid": info.pid,
+                    "started_at": info.started_at,
+                    "pipe_name": ipc_handle.pipe_name(),
+                    "api_json": data_root.api_json_path(),
+                }));
+            } else {
+                println!(
+                    "Serving Windows Font Manager on http://{}:{} (pipe: {}, api.json: {})",
+                    info.host,
+                    info.port,
+                    ipc_handle.pipe_name(),
+                    data_root.api_json_path().display()
+                );
+            }
+            let _ = std::io::stdout().flush();
+
+            // Wait for Ctrl+C, then shut down both hosts cleanly (removing api.json).
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| (json, ServiceError::Http(format!("signal runtime: {e}"))))?;
+            let _ = rt.block_on(tokio::signal::ctrl_c());
+            http_handle.shutdown();
+            ipc_handle.shutdown();
+        }
+        Command::Call {
+            tool,
+            args,
+            confirm,
+            confirm_raw,
+            json,
+        } => {
+            let parsed_args: serde_json::Value = match args {
+                Some(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw).map_err(|e| {
+                    (
+                        json,
+                        ServiceError::InvalidArgument(format!("invalid JSON in --args: {e}")),
+                    )
+                })?,
+                _ => serde_json::json!({}),
+            };
+            let caller = build_cli_caller(client_name, confirm, confirm_raw);
+            let res = dispatch_tool(&data_root, None, &caller, &tool, parsed_args)
+                .map_err(|e| (json, e))?;
+            print_json(&res);
+        }
     }
 
     Ok(())

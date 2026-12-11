@@ -57,6 +57,10 @@ pub const MAX_LIMIT: usize = 200;
 pub enum ServiceError {
     #[error("invalid pagination limit {requested}: must be between 1 and {max}")]
     InvalidLimit { requested: usize, max: usize },
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+    #[error("unknown tool: {0}")]
+    UnknownTool(String),
     #[error("invalid specimen parameter: {0}")]
     InvalidSpecimenArg(String),
     #[error("{0}")]
@@ -97,6 +101,10 @@ pub enum ServiceError {
     SessionRequiresGuiHost,
     #[error("IPC error: {0}")]
     Ipc(String),
+    #[error("HTTP server error: {0}")]
+    Http(String),
+    #[error("another Windows Font Manager host is already running: {0}")]
+    HostAlreadyRunning(String),
     #[error("{message}")]
     Remote { code: String, message: String },
     #[error("{0}")]
@@ -110,6 +118,8 @@ impl ServiceError {
     pub fn code(&self) -> &str {
         match self {
             ServiceError::InvalidLimit { .. } => "invalid_limit",
+            ServiceError::InvalidArgument(_) => "invalid_argument",
+            ServiceError::UnknownTool(_) => "unknown_tool",
             ServiceError::InvalidTarget(_) => "invalid_target",
             ServiceError::TargetNotFound(_) => "target_not_found",
             ServiceError::InvalidSpecimenArg(_) | ServiceError::InvalidQuery(_) => {
@@ -146,6 +156,8 @@ impl ServiceError {
             ServiceError::Permission(err) => err.code(),
             ServiceError::SessionRequiresGuiHost => "session_requires_gui_host",
             ServiceError::Ipc(_) => "ipc_error",
+            ServiceError::Http(_) => "http_error",
+            ServiceError::HostAlreadyRunning(_) => "host_already_running",
             ServiceError::Remote { code, .. } => code.as_str(),
             ServiceError::Export(err) => match err {
                 ExportError::NotFound(_) | ExportError::MissingSourceFile(_) => "not_found",
@@ -548,6 +560,10 @@ impl FontService {
             IpcAction::SetCuration { request } => {
                 serde_json::to_value(self.set_curation_for_caller(caller, &request)?)
                     .map_err(|e| ServiceError::Ipc(e.to_string()))?
+            }
+            IpcAction::DeleteTag { name } => {
+                self.delete_tag_for_caller(caller, &name)?;
+                serde_json::json!({ "deleted": name })
             }
             IpcAction::CreateCollection { name, description } => serde_json::to_value(
                 self.create_collection_for_caller(caller, &name, description.as_deref())?,
@@ -1192,11 +1208,19 @@ impl FontService {
     }
 
     pub fn delete_tag(&self, name: &str) -> Result<(), ServiceError> {
+        self.delete_tag_for_caller(&CallerContext::gui(), name)
+    }
+
+    pub fn delete_tag_for_caller(
+        &self,
+        caller: &CallerContext,
+        name: &str,
+    ) -> Result<(), ServiceError> {
         self.run_audited(
-            &CallerContext::gui(),
+            caller,
             PermissionTier::L1Reversible,
             "manage_curation",
-            format!("tag:{name}"),
+            format!("delete tag:{name}"),
             || {
                 let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
                 db.delete_tag(name)?;

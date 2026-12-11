@@ -37,6 +37,11 @@ impl<T> QueryPage<T> {
         }
     }
 
+    pub fn with_note(mut self, note: impl Into<String>) -> Self {
+        self.page.note = Some(note.into());
+        self
+    }
+
     pub fn into_items(self) -> Vec<T> {
         self.page.items
     }
@@ -129,6 +134,9 @@ pub(crate) fn list_families(
         offset,
         true,
         res.coverage,
+    )
+    .with_note(
+        "Slim family listing (default limit 50, max 200). Call get_family_detail(family, full: true) for full metadata or paginate via offset/limit.",
     ))
 }
 
@@ -147,6 +155,9 @@ pub(crate) fn list_faces(
         offset,
         true,
         res.coverage,
+    )
+    .with_note(
+        "Slim face listing (default limit 50, max 200). Call get_family_detail(family, full: true) for full per-face metadata or paginate via offset/limit.",
     ))
 }
 

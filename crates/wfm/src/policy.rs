@@ -196,6 +196,14 @@ impl<'de> Deserialize<'de> for StrictConfirm {
     }
 }
 
+/// Strictly validate an L2 confirmation value, accepting ONLY JSON boolean `true`.
+///
+/// Rejects `None`, `false`, strings (`"true"`, `"1"`, `"yes"`), integers (`1`, `0`),
+/// and all other JSON types with structured [`PermissionError`] codes.
+pub fn parse_strict_confirm(val: Option<&Value>, action: &str) -> Result<bool, PermissionError> {
+    StrictConfirm::validate_raw(val, action).map(|c| c.0)
+}
+
 /// Structured error returned when the three-tier permission gate blocks an operation.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum PermissionError {

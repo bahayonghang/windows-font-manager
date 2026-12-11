@@ -119,6 +119,10 @@ impl DataRoot {
         self.root.join("state.db")
     }
 
+    pub fn api_json_path(&self) -> PathBuf {
+        self.root.join("api.json")
+    }
+
     /// Create directories, initialize `config.json` if missing, and bootstrap `state.db` in WAL mode.
     pub fn ensure_initialized(&self) -> Result<Config, PathError> {
         for dir in [
