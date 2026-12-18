@@ -343,7 +343,6 @@ impl PreviewCache {
 
     /// Actively evict cached preview bitmaps, queued jobs, and underlying raw font bytes for `path`,
     /// scheduling any evicted `RenderImage` instances for deterministic GPU teardown.
-    #[allow(dead_code)]
     pub fn evict_path(&mut self, path: &Path) -> usize {
         let target = normalize_path_key(path);
         global_font_bytes_cache().evict_path(path);

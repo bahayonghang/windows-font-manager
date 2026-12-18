@@ -3,7 +3,7 @@
 use std::ops::Deref;
 
 use font_core::curation::{CollectionRecord, TagRecord};
-use font_core::db::{DesktopSnapshotQuery, FaceFilter, FamilyFilter, StateDbPool};
+use font_core::db::{DesktopCatalogQuery, FaceFilter, FamilyFilter, StateDbPool};
 use font_core::license::LicenseAssessment;
 use font_core::model::{FaceSlim, FamilySummary, LicenseVerdict, Page, StatusSummary};
 use font_core::paths::DataRoot;
@@ -17,9 +17,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::service::{PageParams, ServiceError};
 
-/// Consistent single-pass snapshot tailored for internal desktop UI refreshes.
+/// Consistent single-pass catalog view tailored for internal desktop UI refreshes.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DesktopSnapshot {
+pub struct DesktopCatalog {
     pub status: StatusSummary,
     pub scope_counts: ScopeCounts,
     pub coverage: LicenseCoverage,
@@ -183,13 +183,13 @@ pub(crate) fn scope_counts(db: &StateDbPool) -> Result<ScopeCounts, ServiceError
     db.with_read(|conn| Ok(conn.scope_counts()?))
 }
 
-pub(crate) fn query_desktop_snapshot(
+pub(crate) fn query_desktop_catalog(
     db: &StateDbPool,
     data_root: &DataRoot,
-    query: &DesktopSnapshotQuery,
-) -> Result<DesktopSnapshot, ServiceError> {
-    let snap = db.with_read(|conn| Ok::<_, ServiceError>(conn.query_desktop_snapshot(query)?))?;
-    Ok(DesktopSnapshot {
+    query: &DesktopCatalogQuery,
+) -> Result<DesktopCatalog, ServiceError> {
+    let snap = db.with_read(|conn| Ok::<_, ServiceError>(conn.query_desktop_catalog(query)?))?;
+    Ok(DesktopCatalog {
         status: StatusSummary {
             data_root: data_root.root().to_path_buf(),
             portable: data_root.is_portable(),

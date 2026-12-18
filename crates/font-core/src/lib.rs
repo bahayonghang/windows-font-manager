@@ -22,7 +22,7 @@ pub mod test_fixtures;
 pub mod trash;
 
 pub use audit::{AuditEntry, AuditFilter, NewAuditEntry};
-pub use db::{DbDesktopSnapshot, DesktopSnapshotQuery};
+pub use db::{DbDesktopCatalog, DesktopCatalogQuery};
 pub use export::{
     DuplicateConflict, DuplicateConflictKind, ExportError, ExportFamilyResult, FaceDetail,
     FamilyCurationDetail, FamilyDetail, GlyphEntry, GlyphPage, SLIM_OPENTYPE_FEATURE_LIMIT,

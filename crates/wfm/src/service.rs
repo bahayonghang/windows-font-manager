@@ -14,9 +14,7 @@ use font_core::audit::{AuditEntry, AuditFilter, NewAuditEntry};
 use font_core::curation::{
     CollectionRecord, CurationError, CurationList, FamilyCuration, TagRecord,
 };
-use font_core::db::{
-    DbError, DesktopSnapshotQuery, FaceFilter, FamilyFilter, StateDb, StateDbPool,
-};
+use font_core::db::{DbError, DesktopCatalogQuery, FaceFilter, FamilyFilter, StateDb, StateDbPool};
 use font_core::export::{ExportError, ExportFamilyResult, FamilyDetail, GlyphPage};
 use font_core::importer::ImportError;
 use font_core::license::LicenseAssessment;
@@ -50,7 +48,7 @@ use crate::ipc::{
     unpack_ipc_response,
 };
 use crate::policy::{CallerContext, PermissionError, PermissionTier, check_permission};
-use crate::query_service::{DesktopSnapshot, QueryPage};
+use crate::query_service::{DesktopCatalog, QueryPage};
 use crate::specimen::{RenderSpecimenRequest, RenderSpecimenResult, execute_render_specimen};
 
 /// Default page size for paginated listings.
@@ -254,6 +252,34 @@ impl FontService {
         })
     }
 
+    /// Open in strict read-only mode against an existing `DataRoot` so cross-process CLI and
+    /// stdio MCP read queries never open writable SQLite handles or contend with an active WAL writer.
+    ///
+    /// If `state.db` has not been created yet on a brand-new `DataRoot`, transparently falls back
+    /// to [`Self::open_with_activator`] once to initialize the empty database.
+    pub fn open_readonly_with_activator(
+        data_root: DataRoot,
+        activator: Arc<dyn FontActivator>,
+    ) -> Result<Self, ServiceError> {
+        let db_path = data_root.db_path();
+        if !db_path.exists() {
+            return Self::open_with_activator(data_root, None, activator);
+        }
+        let mut config = data_root
+            .load_config()
+            .unwrap_or_else(|_| Config::default_for_library_dir(data_root.library_dir()));
+        normalize_config_active_library(&mut config, &data_root);
+        let db = StateDbPool::open_readonly(&db_path)?;
+        Ok(Self {
+            data_root,
+            config: Mutex::new(config),
+            custom_sources: None,
+            custom_os_dirs: None,
+            db,
+            activator,
+        })
+    }
+
     /// Override OS System/User font directories (for isolated testing) while keeping
     /// dynamic multi-Library scanning from `config.libraries`.
     pub fn with_os_font_dirs(
@@ -421,15 +447,15 @@ impl FontService {
         crate::query_service::scope_counts(&self.db)
     }
 
-    /// Execute a consistent single-connection snapshot query for internal desktop UI refreshes.
+    /// Execute a consistent single-connection catalog query for internal desktop UI refreshes.
     ///
     /// External Agent client surfaces (`list_families`, `list_faces`, CLI, MCP, HTTP API) continue
     /// enforcing [`DEFAULT_LIMIT`] (`50`) and [`MAX_LIMIT`] (`200`).
-    pub fn query_desktop_snapshot(
+    pub fn query_desktop_catalog(
         &self,
-        query: &DesktopSnapshotQuery,
-    ) -> Result<DesktopSnapshot, ServiceError> {
-        crate::query_service::query_desktop_snapshot(&self.db, &self.data_root, query)
+        query: &DesktopCatalogQuery,
+    ) -> Result<DesktopCatalog, ServiceError> {
+        crate::query_service::query_desktop_catalog(&self.db, &self.data_root, query)
     }
 
     /// Read the effective [`AgentPolicyConfig`], preferring freshly persisted `config.json`

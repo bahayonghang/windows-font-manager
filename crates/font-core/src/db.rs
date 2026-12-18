@@ -36,6 +36,8 @@ pub enum DbError {
     Json(#[from] serde_json::Error),
     #[error("database state lock poisoned")]
     LockPoisoned,
+    #[error("cannot write through a read-only database pool")]
+    ReadOnlyPool,
 }
 
 /// Cached file stamp used for incremental scan skips.
@@ -157,7 +159,7 @@ impl Drop for ImmediateWriteGuard<'_> {
 /// WAL snapshots without ever waiting on the writer mutex.
 pub struct StateDbPool {
     db_path: PathBuf,
-    writer: Mutex<StateDb>,
+    writer: Option<Mutex<StateDb>>,
     readers: Mutex<Vec<StateDb>>,
     max_idle_readers: usize,
 }
@@ -196,7 +198,21 @@ impl StateDbPool {
         let initial_reader = StateDb::open_readonly(path)?;
         Ok(Self {
             db_path: path.to_path_buf(),
-            writer: Mutex::new(writer),
+            writer: Some(Mutex::new(writer)),
+            readers: Mutex::new(vec![initial_reader]),
+            max_idle_readers: DEFAULT_MAX_IDLE_READERS,
+        })
+    }
+
+    /// Open an existing WAL-initialized `state.db` with read-only connections only (`writer: None`).
+    ///
+    /// Never opens a writable handle or runs DDL/DML migrations, so cross-process CLI and stdio MCP
+    /// read queries return immediately even while another process holds an active WAL write lock.
+    pub fn open_readonly(path: &Path) -> Result<Self, DbError> {
+        let initial_reader = StateDb::open_readonly(path)?;
+        Ok(Self {
+            db_path: path.to_path_buf(),
+            writer: None,
             readers: Mutex::new(vec![initial_reader]),
             max_idle_readers: DEFAULT_MAX_IDLE_READERS,
         })
@@ -220,7 +236,8 @@ impl StateDbPool {
 
     /// Acquire exclusive access to the single writer [`StateDb`].
     pub fn write(&self) -> Result<MutexGuard<'_, StateDb>, DbError> {
-        self.writer.lock().map_err(|_| DbError::LockPoisoned)
+        let writer = self.writer.as_ref().ok_or(DbError::ReadOnlyPool)?;
+        writer.lock().map_err(|_| DbError::LockPoisoned)
     }
 
     /// Run a read-only query closure on a concurrent WAL reader connection.
@@ -247,19 +264,59 @@ impl StateDb {
     pub fn open(path: &Path) -> Result<Self, DbError> {
         let conn = Connection::open(path)?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
+            "PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
+        let mode: String = conn.query_row("PRAGMA journal_mode;", [], |row| row.get(0))?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            let _: String = conn.query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))?;
+        }
         let db = Self {
             conn,
             readonly: false,
         };
-        db.migrate()?;
-        db.ensure_trash_schema()?;
-        db.ensure_audit_schema()?;
+        if !db.is_full_schema_ready() {
+            db.migrate()?;
+            db.ensure_trash_schema()?;
+            db.ensure_audit_schema()?;
+            db.mark_full_schema_ready()?;
+        }
         Ok(db)
+    }
+
+    fn is_full_schema_ready(&self) -> bool {
+        let has_meta: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+        if !has_meta {
+            return false;
+        }
+        let expected = format!("v{SCHEMA_VERSION}-full");
+        self.conn
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key = 'full_schema_ready'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some_and(|v| v == expected)
+    }
+
+    fn mark_full_schema_ready(&self) -> Result<(), DbError> {
+        let expected = format!("v{SCHEMA_VERSION}-full");
+        self.conn.execute(
+            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('full_schema_ready', ?1)",
+            params![expected],
+        )?;
+        Ok(())
     }
 
     /// Open an existing WAL-initialized `state.db` in strict read-only mode
@@ -680,100 +737,7 @@ impl StateDb {
         file: &ScannedFileRecord,
         faces: &[Face],
     ) -> Result<(), DbError> {
-        let now = chrono::Utc::now().to_rfc3339();
-        let tx = self.conn.transaction()?;
-        tx.execute(
-            "INSERT INTO font_files (
-                normalized_path, original_path, source, format,
-                mtime_secs, mtime_nanos, file_size, file_hash, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-            ON CONFLICT(normalized_path) DO UPDATE SET
-                original_path = excluded.original_path,
-                source = excluded.source,
-                format = excluded.format,
-                mtime_secs = excluded.mtime_secs,
-                mtime_nanos = excluded.mtime_nanos,
-                file_size = excluded.file_size,
-                file_hash = excluded.file_hash,
-                updated_at = excluded.updated_at",
-            params![
-                file.normalized_path,
-                file.original_path.to_string_lossy().as_ref(),
-                file.source.as_str(),
-                file.format.as_str(),
-                file.mtime_secs,
-                i64::from(file.mtime_nanos),
-                file.file_size as i64,
-                file.file_hash,
-                now,
-            ],
-        )?;
-
-        tx.execute(
-            "DELETE FROM faces WHERE normalized_path = ?1",
-            params![file.normalized_path],
-        )?;
-
-        {
-            let mut insert_face = tx.prepare(
-                "INSERT INTO faces (
-                    normalized_path, face_index, original_path, source, format,
-                    family, localized_family, style, postscript_name,
-                    active, session_only, is_variable, weight_class, is_italic,
-                    glyph_count, char_count, cjk_count,
-                    scripts_json, opentype_features_json,
-                    copyright, license_text, license_url, version, designer, manufacturer,
-                    file_size, file_hash, cmap_ranges_json
-                ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5,
-                    ?6, ?7, ?8, ?9,
-                    ?10, ?11, ?12, ?13, ?14,
-                    ?15, ?16, ?17,
-                    ?18, ?19,
-                    ?20, ?21, ?22, ?23, ?24, ?25,
-                    ?26, ?27, ?28
-                )",
-            )?;
-
-            for face in faces {
-                let scripts_json = serde_json::to_string(&face.scripts)?;
-                let features_json = serde_json::to_string(&face.opentype_features)?;
-                let cmap_json = serde_json::to_string(&face.cmap_ranges)?;
-                insert_face.execute(params![
-                    file.normalized_path,
-                    i64::from(face.id.index),
-                    face.id.path.to_string_lossy().as_ref(),
-                    face.source.as_str(),
-                    face.format.as_str(),
-                    face.family,
-                    face.localized_family,
-                    face.style,
-                    face.postscript_name,
-                    i32::from(face.active),
-                    i32::from(face.session_only),
-                    i32::from(face.is_variable),
-                    i64::from(face.weight_class),
-                    i32::from(face.is_italic),
-                    i64::from(face.glyph_count),
-                    i64::from(face.char_count),
-                    i64::from(face.cjk_count),
-                    scripts_json,
-                    features_json,
-                    face.copyright,
-                    face.license_text,
-                    face.license_url,
-                    face.version,
-                    face.designer,
-                    face.manufacturer,
-                    face.file_size as i64,
-                    face.file_hash,
-                    cmap_json,
-                ])?;
-            }
-        }
-
-        tx.commit()?;
-        Ok(())
+        self.upsert_files_and_faces_iter(std::iter::once((file, faces)))
     }
 
     /// Insert or replace a batch of scanned file records and their parsed faces inside a single
@@ -785,6 +749,13 @@ impl StateDb {
         if batch.is_empty() {
             return Ok(());
         }
+        self.upsert_files_and_faces_iter(batch.iter().map(|(file, faces)| (file, faces.as_slice())))
+    }
+
+    fn upsert_files_and_faces_iter<'a>(
+        &mut self,
+        items: impl IntoIterator<Item = (&'a ScannedFileRecord, &'a [Face])>,
+    ) -> Result<(), DbError> {
         let now = chrono::Utc::now().to_rfc3339();
         let tx = self.conn.transaction()?;
         {
@@ -824,7 +795,7 @@ impl StateDb {
                 )",
             )?;
 
-            for (file, faces) in batch {
+            for (file, faces) in items {
                 upsert_file.execute(params![
                     file.normalized_path,
                     file.original_path.to_string_lossy().as_ref(),
@@ -2229,17 +2200,20 @@ impl StateDb {
         Ok(records)
     }
 
-    /// Execute a consistent single-connection desktop UI snapshot query inside one WAL read mark.
+    /// Execute a consistent single-connection desktop UI catalog query inside one WAL read mark.
     ///
     /// Computes `DbCounts`, all 8 `ScopeCounts`, `LicenseCoverage`, the complete filtered/sorted
     /// `Vec<FamilySummary>` (including Collection/Tag narrowing without 200-item pagination loops),
     /// full `Vec<FamilyJumpCandidate>` across all indexed families, plus `collections`, `tags`,
     /// `snapshots`, and `trash_items` in a single scalar-only pass over `faces JOIN font_files`
     /// (`cmap_ranges_json` is read only when `contains_chars` is active).
-    pub fn query_desktop_snapshot(
+    ///
+    /// Note: unlike standalone `scope_counts()`, this derives `counts` and `scope_counts` directly
+    /// from the already-loaded `all_records` slice to avoid a second SQL pass over `faces`.
+    pub fn query_desktop_catalog(
         &self,
-        query: &DesktopSnapshotQuery,
-    ) -> Result<DbDesktopSnapshot, DbError> {
+        query: &DesktopCatalogQuery,
+    ) -> Result<DbDesktopCatalog, DbError> {
         let _read_tx = self.conn.unchecked_transaction()?;
 
         let total_files: usize =
@@ -2373,7 +2347,7 @@ impl StateDb {
             }
         };
 
-        Ok(DbDesktopSnapshot {
+        Ok(DbDesktopCatalog {
             counts,
             scope_counts,
             coverage,
@@ -2387,9 +2361,9 @@ impl StateDb {
     }
 }
 
-/// Query parameters for [`StateDb::query_desktop_snapshot`] and `FontService::query_desktop_snapshot`.
+/// Query parameters for [`StateDb::query_desktop_catalog`] and `FontService::query_desktop_catalog`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DesktopSnapshotQuery {
+pub struct DesktopCatalogQuery {
     /// Active **Family** filter (`None` for non-family views such as `Trash`).
     pub family_filter: Option<FamilyFilter>,
     /// Optional case-insensitive **Collection** name filter applied on top of `family_filter`.
@@ -2398,9 +2372,9 @@ pub struct DesktopSnapshotQuery {
     pub tag_name: Option<String>,
 }
 
-/// Consistent single-connection desktop UI snapshot produced in one read pass.
+/// Consistent single-connection desktop UI catalog state produced in one read pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DbDesktopSnapshot {
+pub struct DbDesktopCatalog {
     pub counts: DbCounts,
     pub scope_counts: ScopeCounts,
     pub coverage: LicenseCoverage,
@@ -2412,15 +2386,19 @@ pub struct DbDesktopSnapshot {
     pub trash_items: Vec<crate::trash::TrashItem>,
 }
 
+fn wrap_subquery_error<E: std::error::Error + Send + Sync + 'static>(err: E) -> DbError {
+    DbError::Sqlite(rusqlite::Error::FromSqlConversionFailure(
+        0,
+        rusqlite::types::Type::Text,
+        Box::new(err),
+    ))
+}
+
 fn curation_err_to_db(err: crate::curation::CurationError) -> DbError {
     match err {
         crate::curation::CurationError::Db(db_err) => db_err,
         crate::curation::CurationError::Sqlite(sq_err) => DbError::Sqlite(sq_err),
-        other => DbError::Sqlite(rusqlite::Error::FromSqlConversionFailure(
-            0,
-            rusqlite::types::Type::Text,
-            Box::new(other),
-        )),
+        other => wrap_subquery_error(other),
     }
 }
 
@@ -2428,11 +2406,7 @@ fn snapshot_err_to_db(err: crate::snapshot::SnapshotError) -> DbError {
     match err {
         crate::snapshot::SnapshotError::Db(db_err) => db_err,
         crate::snapshot::SnapshotError::Sqlite(sq_err) => DbError::Sqlite(sq_err),
-        other => DbError::Sqlite(rusqlite::Error::FromSqlConversionFailure(
-            0,
-            rusqlite::types::Type::Text,
-            Box::new(other),
-        )),
+        other => wrap_subquery_error(other),
     }
 }
 

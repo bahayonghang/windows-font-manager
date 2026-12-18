@@ -17,12 +17,12 @@ use font_core::model::{Config, Face, FaceId, FontFormat, LibraryConfig, ScanRepo
 use font_core::parser::parse_font_bytes;
 use font_core::paths::{DataRoot, normalize_path_key};
 use font_core::raster::global_font_bytes_cache;
+use font_core::scanner::build_scanned_file_and_faces;
 use font_core::trash::{
     MoveToTrashResult, PurgeTrashResult, RestoreFromTrashResult, RestoredTrashItem, TrashItem,
     generate_trash_id, move_file_safely, resolve_restore_destination, unique_trash_filename,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::activation::resolve_targets;
 use crate::service::{FontService, ServiceError};
@@ -598,56 +598,19 @@ fn prepare_reindexed_file(
         .map(|d| (d.as_secs() as i64, d.subsec_nanos()))
         .unwrap_or((0, 0));
 
-    let file_hash = sha256_hex(&bytes);
     let key = normalize_path_key(path);
     let active = matches!(source, Source::System | Source::User);
-
-    let faces: Vec<Face> = parsed_faces
-        .into_iter()
-        .map(|pf| Face {
-            id: FaceId {
-                path: path.to_path_buf(),
-                index: pf.index,
-            },
-            source,
-            format,
-            family: pf.family,
-            localized_family: pf.localized_family,
-            style: pf.style,
-            postscript_name: pf.postscript_name,
-            active,
-            session_only: false,
-            is_variable: pf.is_variable,
-            weight_class: pf.weight_class,
-            is_italic: pf.is_italic,
-            glyph_count: pf.glyph_count,
-            char_count: pf.char_count,
-            cjk_count: pf.cjk_count,
-            scripts: pf.scripts,
-            opentype_features: pf.opentype_features,
-            copyright: pf.copyright,
-            license_text: pf.license_text,
-            license_url: pf.license_url,
-            version: pf.version,
-            designer: pf.designer,
-            manufacturer: pf.manufacturer,
-            file_size,
-            file_hash: Some(file_hash.clone()),
-            cmap_ranges: pf.cmap_ranges,
-        })
-        .collect();
-
-    let file_rec = ScannedFileRecord {
-        normalized_path: key,
-        original_path: path.to_path_buf(),
+    Ok(build_scanned_file_and_faces(
+        key,
+        path,
         source,
         format,
+        active,
         mtime_secs,
         mtime_nanos,
         file_size,
-        file_hash: Some(file_hash),
-    };
-    Ok((file_rec, faces))
+        parsed_faces,
+    ))
 }
 
 fn allocate_library_id(name: &str, existing: &[LibraryConfig]) -> String {
@@ -691,16 +654,6 @@ fn match_library_id(path: &Path, config: &Config) -> Option<String> {
         .iter()
         .find(|lib| is_path_under_dir(path, &lib.path))
         .map(|lib| lib.id.clone())
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    hex
 }
 
 /// Helper to build scan sources combining explicit OS dirs (if overridden for tests) with

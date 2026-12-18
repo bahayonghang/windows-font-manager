@@ -38,7 +38,7 @@ pub use params::{
 pub use policy::{
     CallerChannel, CallerContext, PermissionError, PermissionTier, StrictConfirm, check_permission,
 };
-pub use query_service::{DesktopSnapshot, QueryArgs, QueryPage};
+pub use query_service::{DesktopCatalog, QueryArgs, QueryPage};
 pub use service::{
     DEFAULT_LIMIT, FontService, MAX_LIMIT, PageParams, ServiceError, pipe_name_for_root,
 };

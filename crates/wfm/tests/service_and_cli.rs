@@ -263,9 +263,9 @@ fn service_scan_with_progress_streams_batches_and_preserves_headless_scan_report
 }
 
 #[test]
-fn desktop_snapshot_aggregates_unbounded_families_and_jump_candidates_in_one_read_while_agent_limits_hold()
+fn desktop_catalog_aggregates_unbounded_families_and_jump_candidates_in_one_read_while_agent_limits_hold()
  {
-    use font_core::DesktopSnapshotQuery;
+    use font_core::DesktopCatalogQuery;
     use font_core::activator::ActivationMode;
     use font_core::db::ScannedFileRecord;
     use font_core::model::{Face, FaceId, FontFormat, LicenseSource, LicenseVerdict, TagColorKey};
@@ -401,14 +401,16 @@ fn desktop_snapshot_aggregates_unbounded_families_and_jump_candidates_in_one_rea
     svc.attach_tag("Bulk Family 050", "SansTag").unwrap();
     svc.take_snapshot("Baseline", None, None).unwrap();
 
-    // 1. Unfiltered desktop snapshot returns all 240 families (> MAX_LIMIT = 200) in one consistent read!
+    // 1. Unfiltered desktop catalog returns all 240 families (> MAX_LIMIT = 200) in one consistent read!
     let snap = svc
-        .query_desktop_snapshot(&DesktopSnapshotQuery {
+        .query_desktop_catalog(&DesktopCatalogQuery {
             family_filter: Some(FamilyFilter::default()),
             collection_name: None,
             tag_name: None,
         })
-        .expect("query_desktop_snapshot must succeed on read-only pool without reading cmap_ranges_json");
+        .expect(
+            "query_desktop_catalog must succeed on read-only pool without reading cmap_ranges_json",
+        );
     assert_eq!(snap.families.len(), 240);
     assert_eq!(snap.jump_candidates.len(), 240);
     assert_eq!(snap.status.total_families, 240);
@@ -428,10 +430,10 @@ fn desktop_snapshot_aggregates_unbounded_families_and_jump_candidates_in_one_rea
     assert_eq!(snap.coverage.classified, 100);
     assert_eq!(snap.coverage.unclassified, 140);
 
-    // 2. Filtered desktop snapshot (Collection / Tag) narrows `families` & `coverage` while keeping
+    // 2. Filtered desktop catalog (Collection / Tag) narrows `families` & `coverage` while keeping
     //    ALL 240 `jump_candidates` in memory for zero-DB context-menu quick search!
     let col_snap = svc
-        .query_desktop_snapshot(&DesktopSnapshotQuery {
+        .query_desktop_catalog(&DesktopCatalogQuery {
             family_filter: Some(FamilyFilter::default()),
             collection_name: Some("hero set".into()),
             tag_name: None,
@@ -448,7 +450,7 @@ fn desktop_snapshot_aggregates_unbounded_families_and_jump_candidates_in_one_rea
     );
 
     let trash_view_snap = svc
-        .query_desktop_snapshot(&DesktopSnapshotQuery {
+        .query_desktop_catalog(&DesktopCatalogQuery {
             family_filter: None,
             collection_name: None,
             tag_name: None,

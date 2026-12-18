@@ -559,20 +559,46 @@ fn parse_font_job(job: &PendingParseJob) -> Result<(ScannedFileRecord, Vec<Face>
     // Explicitly free potentially multi-megabyte raw font bytes before sending parsed structs.
     drop(bytes);
 
+    Ok(build_scanned_file_and_faces(
+        job.normalized_path.clone(),
+        &job.path,
+        job.source,
+        job.format_hint,
+        job.active,
+        job.mtime_secs,
+        job.mtime_nanos,
+        job.file_size,
+        parsed_faces,
+    ))
+}
+
+/// Assemble a [`ScannedFileRecord`] and its indexed [`Face`] records from parsed font tables.
+#[allow(clippy::too_many_arguments)]
+pub fn build_scanned_file_and_faces(
+    normalized_path: String,
+    original_path: &std::path::Path,
+    source: Source,
+    format: FontFormat,
+    active: bool,
+    mtime_secs: i64,
+    mtime_nanos: u32,
+    file_size: u64,
+    parsed_faces: Vec<crate::parser::ParsedFace>,
+) -> (ScannedFileRecord, Vec<Face>) {
     let faces: Vec<Face> = parsed_faces
         .into_iter()
         .map(|pf| Face {
             id: FaceId {
-                path: job.path.clone(),
+                path: original_path.to_path_buf(),
                 index: pf.index,
             },
-            source: job.source,
-            format: job.format_hint,
+            source,
+            format,
             family: pf.family,
             localized_family: pf.localized_family,
             style: pf.style,
             postscript_name: pf.postscript_name,
-            active: job.active,
+            active,
             session_only: false,
             is_variable: pf.is_variable,
             weight_class: pf.weight_class,
@@ -588,22 +614,22 @@ fn parse_font_job(job: &PendingParseJob) -> Result<(ScannedFileRecord, Vec<Face>
             version: pf.version,
             designer: pf.designer,
             manufacturer: pf.manufacturer,
-            file_size: job.file_size,
+            file_size,
             file_hash: None,
             cmap_ranges: pf.cmap_ranges,
         })
         .collect();
 
     let file_rec = ScannedFileRecord {
-        normalized_path: job.normalized_path.clone(),
-        original_path: job.path.clone(),
-        source: job.source,
-        format: job.format_hint,
-        mtime_secs: job.mtime_secs,
-        mtime_nanos: job.mtime_nanos,
-        file_size: job.file_size,
+        normalized_path,
+        original_path: original_path.to_path_buf(),
+        source,
+        format,
+        mtime_secs,
+        mtime_nanos,
+        file_size,
         file_hash: None,
     };
 
-    Ok((file_rec, faces))
+    (file_rec, faces)
 }

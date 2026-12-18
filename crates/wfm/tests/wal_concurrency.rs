@@ -454,3 +454,89 @@ fn scan_narrows_write_lock_and_never_blocks_concurrent_read_queries() {
         "concurrent read calls during active scan blocked for {elapsed:?} (expected < 200ms)"
     );
 }
+
+#[test]
+fn cross_process_cli_and_mcp_readonly_open_never_block_on_active_wal_writer() {
+    use serde_json::{Value, json};
+    use std::process::Command;
+    use wfm::{CallerContext, dispatch_tool};
+
+    let tmp = TempDir::new().unwrap();
+    let data_root = DataRoot::new(tmp.path().join("data"), true);
+    let lib_dir = tmp.path().join("library");
+    fs::create_dir_all(&lib_dir).unwrap();
+    fs::write(
+        lib_dir.join("CrossProc.ttf"),
+        build_ttf(&TestFontSpec::regular("CrossProc Sans")),
+    )
+    .unwrap();
+
+    let host_svc = FontService::open_with_activator(
+        data_root.clone(),
+        Some(vec![ScanSourceDir {
+            source: Source::Library,
+            path: lib_dir,
+        }]),
+        Arc::new(InMemoryFontActivator::new()),
+    )
+    .unwrap();
+    host_svc.scan().unwrap();
+
+    let db_path = data_root.db_path();
+    let (wal_locked_tx, wal_locked_rx) = mpsc::channel::<()>();
+    let (release_wal_tx, release_wal_rx) = mpsc::channel::<()>();
+
+    // Hold an uncommitted `BEGIN IMMEDIATE` WAL write lock for up to 2.5 seconds.
+    let writer_holder = thread::spawn(move || {
+        let mut ext_db = StateDb::open(&db_path).unwrap();
+        let mut tx = ext_db.begin_immediate().unwrap();
+        tx.create_tag("WriterHoldTag", TagColorKey::Amber).unwrap();
+        wal_locked_tx.send(()).unwrap();
+        let _ = release_wal_rx.recv_timeout(Duration::from_millis(2500));
+        drop(tx);
+    });
+    wal_locked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    // 1. Brand-new headless stdio MCP `dispatch_tool(..., local_service: None, ...)` opens via
+    //    `with_read_service` (`open_readonly_with_activator`) and returns immediately (< 300ms).
+    let t_mcp = Instant::now();
+    let mcp_val = dispatch_tool(
+        &data_root,
+        None,
+        &CallerContext::stdio_mcp("cross-proc-agent"),
+        "list_families",
+        json!({ "limit": 20 }),
+    )
+    .unwrap();
+    let mcp_elapsed = t_mcp.elapsed();
+    assert_eq!(mcp_val["total"], 1);
+    assert!(
+        mcp_elapsed < Duration::from_millis(300),
+        "headless MCP read tool blocked on active WAL writer for {mcp_elapsed:?}"
+    );
+
+    // 2. Real external `wfm status --json` & `wfm list-families --json` subprocesses open via
+    //    `open_readonly_service` and return immediately while the WAL write lock is still held!
+    let bin = env!("CARGO_BIN_EXE_wfm");
+    let t_cli = Instant::now();
+    let out = Command::new(bin)
+        .env("WFM_DATA_DIR", data_root.root())
+        .args(["list-families", "--json", "--limit", "20"])
+        .output()
+        .unwrap();
+    let cli_elapsed = t_cli.elapsed();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["total"], 1);
+    assert!(
+        cli_elapsed < Duration::from_millis(800),
+        "cross-process CLI read blocked on active WAL writer for {cli_elapsed:?}"
+    );
+
+    let _ = release_wal_tx.send(());
+    writer_holder.join().unwrap();
+}

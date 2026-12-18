@@ -1030,9 +1030,8 @@ fn with_read_service<T>(
     if let Some(svc) = local_service {
         return f(svc);
     }
-    let svc = FontService::open_with_activator(
+    let svc = FontService::open_readonly_with_activator(
         data_root.clone(),
-        None,
         Arc::new(WinFontsActivator::new()),
     )?;
     f(&svc)

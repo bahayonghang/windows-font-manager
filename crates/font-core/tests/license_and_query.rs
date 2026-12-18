@@ -1397,16 +1397,16 @@ fn lazy_projection_skips_json_columns_until_filtered_and_matches_cjk_ext_aliases
             .total,
         3
     );
-    // Read-only connection desktop snapshot ALSO succeeds with all three JSON columns poisoned!
+    // Read-only connection desktop catalog query ALSO succeeds with all three JSON columns poisoned!
     let ro_db = StateDb::open_readonly(&db_path).unwrap();
     let ro_snap = ro_db
-        .query_desktop_snapshot(&font_core::DesktopSnapshotQuery {
+        .query_desktop_catalog(&font_core::DesktopCatalogQuery {
             family_filter: Some(FamilyFilter::default()),
             collection_name: None,
             tag_name: None,
         })
         .expect(
-            "query_desktop_snapshot on read-only connection must never read poisoned JSON columns",
+            "query_desktop_catalog on read-only connection must never read poisoned JSON columns",
         );
     assert_eq!(ro_snap.families.len(), 3);
     assert_eq!(ro_snap.jump_candidates.len(), 3);

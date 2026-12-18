@@ -637,7 +637,7 @@ fn resolve_data_root(data_dir: Option<PathBuf>) -> Result<DataRoot, ServiceError
 }
 
 fn open_readonly_service(data_root: &DataRoot) -> Result<FontService, ServiceError> {
-    FontService::open_with_activator(data_root.clone(), None, Arc::new(WinFontsActivator::new()))
+    FontService::open_readonly_with_activator(data_root.clone(), Arc::new(WinFontsActivator::new()))
 }
 
 fn build_cli_caller(
