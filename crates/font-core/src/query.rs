@@ -253,6 +253,15 @@ pub struct FaceQueryResult {
     pub coverage: LicenseCoverage,
 }
 
+/// Lightweight quick-jump candidate for one indexed **Family** (used by desktop context-menu
+/// and command-palette quick search without re-querying SQLite).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FamilyJumpCandidate {
+    pub family: String,
+    pub localized_family: Option<String>,
+    pub is_active: bool,
+}
+
 /// Merge overlapping or adjacent inclusive Unicode codepoint ranges into sorted disjoint intervals.
 pub fn merge_cmap_ranges(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
     ranges.sort_unstable();
@@ -291,22 +300,33 @@ pub fn ranges_contain_all_chars(sorted_ranges: &[(u32, u32)], text: &str) -> boo
         .all(|ch| ranges_contain_codepoint(sorted_ranges, ch as u32))
 }
 
-/// Case-insensitive script match supporting the aggregate `CJK` alias (`Han`/`Hiragana`/`Katakana`/`Hangul`).
+/// Case-insensitive script match supporting the aggregate `CJK` alias (`Han`/`Hiragana`/`Katakana`/`Hangul`)
+/// and common language-to-script aliases (`chinese`/`zh` -> `Han`, `japanese`/`ja` -> `Hiragana`/`Katakana`/`Han`,
+/// `korean`/`ko` -> `Hangul`).
 pub fn matches_script(scripts: &[String], query_script: &str) -> bool {
     let q = query_script.trim();
     if q.is_empty() {
         return true;
     }
-    if q.eq_ignore_ascii_case("cjk") {
-        return scripts.iter().any(|s| {
+    match q.to_ascii_lowercase().as_str() {
+        "cjk" => scripts.iter().any(|s| {
             s.eq_ignore_ascii_case("han")
                 || s.eq_ignore_ascii_case("cjk")
                 || s.eq_ignore_ascii_case("hiragana")
                 || s.eq_ignore_ascii_case("katakana")
                 || s.eq_ignore_ascii_case("hangul")
-        });
+        }),
+        "chinese" | "zh" | "hans" | "hant" => scripts
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case("han") || s.eq_ignore_ascii_case("cjk")),
+        "japanese" | "ja" | "jp" | "kana" => scripts.iter().any(|s| {
+            s.eq_ignore_ascii_case("hiragana")
+                || s.eq_ignore_ascii_case("katakana")
+                || s.eq_ignore_ascii_case("han")
+        }),
+        "korean" | "ko" | "kr" => scripts.iter().any(|s| s.eq_ignore_ascii_case("hangul")),
+        _ => scripts.iter().any(|s| s.eq_ignore_ascii_case(q)),
     }
-    scripts.iter().any(|s| s.eq_ignore_ascii_case(q))
 }
 
 /// Case-insensitive OpenType feature tag match (e.g. `liga`, `kern`, `tnum`, `smcp`, `ss01`, `vert`).

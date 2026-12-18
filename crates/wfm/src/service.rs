@@ -14,7 +14,9 @@ use font_core::audit::{AuditEntry, AuditFilter, NewAuditEntry};
 use font_core::curation::{
     CollectionRecord, CurationError, CurationList, FamilyCuration, TagRecord,
 };
-use font_core::db::{DbError, FaceFilter, FamilyFilter, StateDb, StateDbPool};
+use font_core::db::{
+    DbError, DesktopSnapshotQuery, FaceFilter, FamilyFilter, StateDb, StateDbPool,
+};
 use font_core::export::{ExportError, ExportFamilyResult, FamilyDetail, GlyphPage};
 use font_core::importer::ImportError;
 use font_core::license::LicenseAssessment;
@@ -48,7 +50,7 @@ use crate::ipc::{
     unpack_ipc_response,
 };
 use crate::policy::{CallerContext, PermissionError, PermissionTier, check_permission};
-use crate::query_service::QueryPage;
+use crate::query_service::{DesktopSnapshot, QueryPage};
 use crate::specimen::{RenderSpecimenRequest, RenderSpecimenResult, execute_render_specimen};
 
 /// Default page size for paginated listings.
@@ -417,6 +419,17 @@ impl FontService {
     /// Compute live counts across all GUI browse scopes (including `RecentImports` & `SessionActive`).
     pub fn scope_counts(&self) -> Result<ScopeCounts, ServiceError> {
         crate::query_service::scope_counts(&self.db)
+    }
+
+    /// Execute a consistent single-connection snapshot query for internal desktop UI refreshes.
+    ///
+    /// External Agent client surfaces (`list_families`, `list_faces`, CLI, MCP, HTTP API) continue
+    /// enforcing [`DEFAULT_LIMIT`] (`50`) and [`MAX_LIMIT`] (`200`).
+    pub fn query_desktop_snapshot(
+        &self,
+        query: &DesktopSnapshotQuery,
+    ) -> Result<DesktopSnapshot, ServiceError> {
+        crate::query_service::query_desktop_snapshot(&self.db, &self.data_root, query)
     }
 
     /// Read the effective [`AgentPolicyConfig`], preferring freshly persisted `config.json`

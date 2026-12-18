@@ -9,10 +9,11 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use font_core::activator::ActivationMode;
-use font_core::curation::{CollectionRecord, TagRecord, normalize_family_key};
-use font_core::db::{FamilyFilter, FamilyScope};
+use font_core::curation::{CollectionRecord, TagRecord};
+use font_core::db::{DesktopSnapshotQuery, FamilyScope};
 use font_core::model::{
     FamilySummary, FontFormat, LanguagePref, LicenseVerdict, StatusSummary, SystemConfig,
     TagColorKey,
@@ -30,10 +31,7 @@ use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use wfm::{
-    FontService, HttpServerHandle, IpcServerHandle, MAX_LIMIT, PageParams, ServiceError,
-    generate_bearer_token,
-};
+use wfm::{FontService, HttpServerHandle, IpcServerHandle, ServiceError, generate_bearer_token};
 
 use crate::i18n::{
     StrKey, fmt_ctx_add_to_collection, fmt_error_banner, fmt_material_status,
@@ -152,18 +150,23 @@ impl Nav {
     }
 }
 
-/// Snapshot loaded from `FontService` for one UI view state.
+/// Default debounce window (~120 ms) before firing async queries on live search/filter text edits.
+pub(crate) const INPUT_DEBOUNCE_DELAY: Duration = Duration::from_millis(120);
+
+/// Snapshot loaded from `FontService::query_desktop_snapshot` for one UI view state.
 pub(crate) struct LoadedSnapshot {
     status: StatusSummary,
     scope_counts: ScopeCounts,
     families: Vec<FamilySummary>,
+    jump_candidates: Vec<ContextSearchCandidate>,
     collections: Vec<CollectionRecord>,
     tags: Vec<TagRecord>,
     snapshots: Vec<SnapshotSummary>,
+    trash_items: Vec<font_core::TrashItem>,
     coverage: LicenseCoverage,
 }
 
-/// Page through `FontService::list_families` without bypassing service limits.
+/// Load a consistent desktop UI snapshot in a single read-only connection checkout.
 #[cfg_attr(not(test), allow(dead_code))]
 fn load_snapshot(
     service: &FontService,
@@ -182,70 +185,72 @@ fn load_snapshot_filtered(
     collection_filter: Option<&str>,
     tag_filter: Option<&str>,
 ) -> Result<LoadedSnapshot, ServiceError> {
-    let status = service.status()?;
-    let scope_counts = service.scope_counts()?;
-    let collections = service.list_collections().unwrap_or_default();
-    let tags = service.list_tags().unwrap_or_default();
-    let snapshots = service
-        .list_snapshots(false)
-        .map(|s| s.snapshots)
-        .unwrap_or_default();
-
-    let Some(scope) = nav.scope() else {
-        return Ok(LoadedSnapshot {
-            status,
-            scope_counts,
-            families: Vec::new(),
-            collections,
-            tags,
-            snapshots,
-            coverage: LicenseCoverage::default(),
-        });
-    };
-
-    let filter = filter_state.to_family_filter(scope, search);
-
-    let mut families = Vec::new();
-    let mut offset = 0usize;
-    let coverage = loop {
-        let page =
-            service.list_families(&filter, PageParams::new(Some(MAX_LIMIT), Some(offset)))?;
-        let cov = page.coverage;
-        let has_more = page.has_more;
-        let next_offset = page.next_offset;
-        families.extend(page.into_items());
-        match next_offset {
-            Some(next) if has_more => offset = next,
-            _ => break cov,
-        }
-    };
-
-    if let Some(col_name) = collection_filter
-        && let Some(col) = collections
-            .iter()
-            .find(|c| c.name.eq_ignore_ascii_case(col_name))
-    {
-        let allowed: HashSet<String> = col
-            .families
-            .iter()
-            .map(|f| normalize_family_key(f))
-            .collect();
-        families.retain(|f| allowed.contains(&normalize_family_key(&f.family)));
-    }
-
-    if let Some(tag_name) = tag_filter {
-        families.retain(|f| f.tags.iter().any(|t| t.eq_ignore_ascii_case(tag_name)));
-    }
-
+    let family_filter = nav
+        .scope()
+        .map(|scope| filter_state.to_family_filter(scope, search));
+    let snap = service.query_desktop_snapshot(&DesktopSnapshotQuery {
+        family_filter,
+        collection_name: collection_filter.map(str::to_owned),
+        tag_name: tag_filter.map(str::to_owned),
+    })?;
+    let jump_candidates = snap
+        .jump_candidates
+        .into_iter()
+        .map(|c| ContextSearchCandidate {
+            family: c.family,
+            localized_family: c.localized_family,
+            is_active: c.is_active,
+        })
+        .collect();
     Ok(LoadedSnapshot {
-        status,
-        scope_counts,
-        families,
-        collections,
-        tags,
-        snapshots,
-        coverage,
+        status: snap.status,
+        scope_counts: snap.scope_counts,
+        families: snap.families,
+        jump_candidates,
+        collections: snap.collections,
+        tags: snap.tags,
+        snapshots: snap.snapshots,
+        trash_items: snap.trash_items,
+        coverage: snap.coverage,
     })
+}
+
+/// Generation-guarded debounce coordinator (~120 ms) for live search and filter text inputs.
+///
+/// Coalesces rapid typing into one background snapshot query while allowing immediate
+/// navigation, clear-all, or quick-jump actions to invalidate pending debounce timers so
+/// stale delayed callbacks never overwrite newer UI state.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct InputDebounceCoordinator {
+    generation: u64,
+    pending: bool,
+}
+
+impl InputDebounceCoordinator {
+    pub fn schedule(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.pending = true;
+        self.generation
+    }
+
+    pub fn cancel_pending(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.pending = false;
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn is_pending(&self) -> bool {
+        self.pending
+    }
+
+    pub fn should_fire(&mut self, token: u64) -> bool {
+        if self.pending && self.generation == token {
+            self.pending = false;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// Generation-guarded coordinator for asynchronous UI snapshot queries.
@@ -347,6 +352,7 @@ pub struct AppShell {
     pending_jump_family: Option<String>,
     cached_search_candidates: Vec<ContextSearchCandidate>,
     snapshot_coord: SnapshotLoadCoordinator,
+    input_debounce: InputDebounceCoordinator,
     context_menu: Option<Entity<ContextMenu>>,
     pub(crate) command_palette: CommandPaletteState,
     pub(crate) shortcuts_modal_open: bool,
@@ -469,13 +475,21 @@ impl AppShell {
             this.refresh_tray_snapshot(cx);
         });
 
-        let search_sub = cx.subscribe(&search, |this, input, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
+        let search_sub = cx.subscribe(&search, |this, input, event: &InputEvent, cx| match event {
+            InputEvent::Change => {
+                let next = input.read(cx).value().to_string();
+                if this.search_query != next {
+                    this.search_query = next;
+                    this.schedule_debounced_reload(cx);
+                    cx.notify();
+                }
+            }
+            InputEvent::PressEnter { .. } => {
                 this.search_query = input.read(cx).value().to_string();
                 this.reload_cached(cx);
-                this.preview_cache.bump_generation();
                 cx.notify();
             }
+            _ => {}
         });
 
         let preview_sub = cx.subscribe(&preview_input, |this, input, event: &InputEvent, cx| {
@@ -488,25 +502,41 @@ impl AppShell {
 
         let contains_chars_sub = cx.subscribe(
             &contains_chars_input,
-            |this, input, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
+            |this, input, event: &InputEvent, cx| match event {
+                InputEvent::Change => {
+                    let next = input.read(cx).value().to_string();
+                    if this.filter_state.contains_chars != next {
+                        this.filter_state.contains_chars = next;
+                        this.schedule_debounced_reload(cx);
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter { .. } => {
                     this.filter_state.contains_chars = input.read(cx).value().to_string();
                     this.reload_cached(cx);
-                    this.preview_cache.bump_generation();
                     cx.notify();
                 }
+                _ => {}
             },
         );
 
         let opentype_feature_sub = cx.subscribe(
             &opentype_feature_input,
-            |this, input, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
+            |this, input, event: &InputEvent, cx| match event {
+                InputEvent::Change => {
+                    let next = input.read(cx).value().to_string();
+                    if this.filter_state.opentype_feature != next {
+                        this.filter_state.opentype_feature = next;
+                        this.schedule_debounced_reload(cx);
+                        cx.notify();
+                    }
+                }
+                InputEvent::PressEnter { .. } => {
                     this.filter_state.opentype_feature = input.read(cx).value().to_string();
                     this.reload_cached(cx);
-                    this.preview_cache.bump_generation();
                     cx.notify();
                 }
+                _ => {}
             },
         );
 
@@ -773,6 +803,7 @@ impl AppShell {
             pending_jump_family: None,
             cached_search_candidates: Vec::new(),
             snapshot_coord: SnapshotLoadCoordinator::default(),
+            input_debounce: InputDebounceCoordinator::default(),
             context_menu: None,
             command_palette,
             shortcuts_modal_open: false,
@@ -1251,8 +1282,12 @@ impl AppShell {
             self.active_collection_filter = None;
             self.active_tag_filter = None;
             self.search_query.clear();
-            self.search.update(cx, |s, cx| s.set_value("", window, cx));
             self.filter_state.clear_filters();
+            self.search.update(cx, |s, cx| s.set_value("", window, cx));
+            self.contains_chars_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.opentype_feature_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
             self.selected_families.clear();
             self.selected_families.insert(family.clone());
             self.selected_family = Some(family.clone());
@@ -2865,7 +2900,21 @@ impl AppShell {
         self.preview_cache.bump_generation();
     }
 
+    fn schedule_debounced_reload(&mut self, cx: &mut Context<Self>) {
+        let token = self.input_debounce.schedule();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(INPUT_DEBOUNCE_DELAY).await;
+            let _ = this.update(cx, |shell, cx| {
+                if shell.input_debounce.should_fire(token) {
+                    shell.reload_cached(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn reload_cached(&mut self, cx: &mut Context<Self>) {
+        self.input_debounce.cancel_pending();
         let Some(svc) = self.service.clone() else {
             return;
         };
@@ -2875,19 +2924,13 @@ impl AppShell {
         let filter_state = self.filter_state.clone();
         let col_filter = self.active_collection_filter.clone();
         let tag_filter = self.active_tag_filter.clone();
-        let is_unfiltered_library = nav == Nav::Library
-            && search_query.trim().is_empty()
-            && !filter_state.has_active_filters()
-            && col_filter.is_none()
-            && tag_filter.is_none();
 
         refresh_open_detail(self, cx);
 
         cx.spawn(async move |this, cx| {
-            let (snap_res, trash_items, libraries, all_candidates) = cx
+            let (snap_res, libraries) = cx
                 .background_executor()
                 .spawn(async move {
-                    let trash_items = svc.list_trash().ok();
                     let libraries = svc.list_libraries().ok();
                     let snap_res = load_snapshot_filtered(
                         &svc,
@@ -2898,21 +2941,7 @@ impl AppShell {
                         tag_filter.as_deref(),
                     )
                     .map_err(|e| e.to_string());
-
-                    let all_candidates = match &snap_res {
-                        Ok(snap) if is_unfiltered_library => Some(
-                            snap.families
-                                .iter()
-                                .map(|f| ContextSearchCandidate {
-                                    family: f.family.clone(),
-                                    localized_family: f.localized_family.clone(),
-                                    is_active: f.is_active(),
-                                })
-                                .collect::<Vec<_>>(),
-                        ),
-                        _ => load_all_context_candidates(&svc),
-                    };
-                    (snap_res, trash_items, libraries, all_candidates)
+                    (snap_res, libraries)
                 })
                 .await;
 
@@ -2927,13 +2956,12 @@ impl AppShell {
                     return;
                 };
 
-                shell.trash_state.apply_loaded(trash_items, libraries);
-                if let Some(candidates) = all_candidates {
-                    shell.cached_search_candidates = candidates;
-                }
-
                 match outcome {
                     Ok(snap) => {
+                        shell
+                            .trash_state
+                            .apply_loaded(Some(snap.trash_items), libraries);
+                        shell.cached_search_candidates = snap.jump_candidates;
                         shell.status = snap.status;
                         shell.scope_counts = snap.scope_counts;
                         shell.families = snap.families;
@@ -2957,6 +2985,7 @@ impl AppShell {
                         shell.last_error = None;
                     }
                     Err(err) => {
+                        shell.trash_state.apply_loaded(None, libraries);
                         shell.last_error = Some(err);
                     }
                 }
@@ -3401,35 +3430,6 @@ impl AppShell {
                 ),
         )
     }
-}
-
-/// Build context-menu quick-jump candidates on a background worker thread.
-fn load_all_context_candidates(service: &FontService) -> Option<Vec<ContextSearchCandidate>> {
-    let filter = FamilyFilter {
-        scope: FamilyScope::All,
-        ..Default::default()
-    };
-    let mut out = Vec::new();
-    let mut offset = 0usize;
-    while let Ok(page) =
-        service.list_families(&filter, PageParams::new(Some(MAX_LIMIT), Some(offset)))
-    {
-        let has_more = page.has_more;
-        let next_offset = page.next_offset;
-        for fam in page.into_items() {
-            let is_active = fam.is_active();
-            out.push(ContextSearchCandidate {
-                family: fam.family,
-                localized_family: fam.localized_family,
-                is_active,
-            });
-        }
-        match next_offset {
-            Some(next) if has_more => offset = next,
-            _ => return Some(out),
-        }
-    }
-    None
 }
 
 /// Build an up-to-date [`TrayMenuSnapshot`] from the active opaque theme tokens & live counts.
@@ -4015,8 +4015,8 @@ mod tests {
     use wfm::FontService;
 
     use super::{
-        Nav, SnapshotLoadCoordinator, compute_next_cursor_index, load_snapshot,
-        load_snapshot_filtered,
+        INPUT_DEBOUNCE_DELAY, InputDebounceCoordinator, Nav, SnapshotLoadCoordinator,
+        compute_next_cursor_index, load_snapshot, load_snapshot_filtered,
     };
     use crate::views::filter_popover::FilterState;
 
@@ -4236,9 +4236,11 @@ mod tests {
             status: src.status.clone(),
             scope_counts: src.scope_counts,
             families: src.families.clone(),
+            jump_candidates: src.jump_candidates.clone(),
             collections: src.collections.clone(),
             tags: src.tags.clone(),
             snapshots: src.snapshots.clone(),
+            trash_items: src.trash_items.clone(),
             coverage: src.coverage,
         }
     }
@@ -4401,5 +4403,137 @@ mod tests {
         let end_batch = channel.wait_next_blocking().expect("finish event");
         assert_eq!(end_batch.finished, Some(Err("synthetic failure".into())));
         assert!(channel.wait_next_blocking().is_none());
+    }
+
+    #[test]
+    fn input_debounce_coalesces_rapid_edits_and_cancels_on_immediate_reload() {
+        assert_eq!(INPUT_DEBOUNCE_DELAY, std::time::Duration::from_millis(120));
+
+        let mut debounce = InputDebounceCoordinator::default();
+        assert!(!debounce.is_pending());
+
+        let t1 = debounce.schedule();
+        let t2 = debounce.schedule();
+        let t3 = debounce.schedule();
+        assert!(t1 < t2 && t2 < t3);
+        assert!(debounce.is_pending());
+
+        // Superseded keystrokes MUST NOT fire.
+        assert!(!debounce.should_fire(t1));
+        assert!(!debounce.should_fire(t2));
+        assert!(debounce.is_pending());
+
+        // Latest keystroke fires exactly once.
+        assert!(debounce.should_fire(t3));
+        assert!(!debounce.is_pending());
+        assert!(!debounce.should_fire(t3));
+
+        // Immediate reload (Nav switch / Clear All / Quick Jump) synchronously invalidates
+        // any in-flight debounce timer so a delayed wakeup never overwrites the newer state.
+        let t4 = debounce.schedule();
+        assert!(debounce.is_pending());
+        debounce.cancel_pending();
+        assert!(!debounce.is_pending());
+        assert!(!debounce.should_fire(t4));
+    }
+
+    #[test]
+    fn load_snapshot_filtered_populates_full_jump_candidates_across_scopes_and_over_200_families() {
+        use font_core::db::{ScannedFileRecord, StateDb};
+        use font_core::model::{Face, FaceId, FontFormat};
+        use font_core::paths::normalize_path_key;
+
+        let tmp = TempDir::new().unwrap();
+        let data_root = DataRoot::new(tmp.path().join("data"), true);
+        let lib_dir = tmp.path().join("lib");
+        fs::create_dir_all(&lib_dir).unwrap();
+
+        let svc = FontService::open_with_activator(
+            data_root.clone(),
+            Some(vec![ScanSourceDir {
+                source: Source::Library,
+                path: lib_dir.clone(),
+            }]),
+            Arc::new(InMemoryFontActivator::new()),
+        )
+        .unwrap();
+
+        {
+            let mut db = StateDb::open(&data_root.db_path()).unwrap();
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64;
+            for idx in 0..215usize {
+                let p = lib_dir.join(format!("fam_{idx:03}.ttf"));
+                let face = Face {
+                    id: FaceId {
+                        path: p.clone(),
+                        index: 0,
+                    },
+                    source: Source::Library,
+                    format: FontFormat::Ttf,
+                    family: format!("Shell Fam {idx:03}"),
+                    localized_family: Some(format!("桌面字族{idx:03}")),
+                    style: "Regular".into(),
+                    postscript_name: None,
+                    active: idx == 0,
+                    session_only: false,
+                    is_variable: false,
+                    weight_class: 400,
+                    is_italic: false,
+                    glyph_count: 16,
+                    char_count: 16,
+                    cjk_count: 0,
+                    scripts: vec!["Latin".into()],
+                    opentype_features: Vec::new(),
+                    copyright: None,
+                    license_text: None,
+                    license_url: None,
+                    version: None,
+                    designer: None,
+                    manufacturer: None,
+                    file_size: 512,
+                    file_hash: None,
+                    cmap_ranges: vec![(0x41, 0x5A)],
+                };
+                db.upsert_file_and_faces(
+                    &ScannedFileRecord {
+                        normalized_path: normalize_path_key(&p),
+                        original_path: p,
+                        source: Source::Library,
+                        format: FontFormat::Ttf,
+                        mtime_secs: now_secs,
+                        mtime_nanos: 0,
+                        file_size: 512,
+                        file_hash: None,
+                    },
+                    &[face],
+                )
+                .unwrap();
+            }
+        }
+        svc.set_favorite("Shell Fam 007", true).unwrap();
+
+        let default_filter = FilterState::default();
+        let all = load_snapshot(&svc, Nav::Library, "", &default_filter).unwrap();
+        assert_eq!(all.families.len(), 215);
+        assert_eq!(all.jump_candidates.len(), 215);
+
+        // Even while viewing Favorites (1 family) or Trash (0 families), jump_candidates
+        // retains all 215 families in memory for zero-DB context-menu quick search.
+        let fav =
+            load_snapshot_filtered(&svc, Nav::Favorites, "", &default_filter, None, None).unwrap();
+        assert_eq!(fav.families.len(), 1);
+        assert_eq!(fav.jump_candidates.len(), 215);
+        assert!(
+            fav.jump_candidates
+                .iter()
+                .any(|c| c.family == "Shell Fam 000" && c.is_active)
+        );
+
+        let trash = load_snapshot(&svc, Nav::Trash, "", &default_filter).unwrap();
+        assert!(trash.families.is_empty());
+        assert_eq!(trash.jump_candidates.len(), 215);
     }
 }

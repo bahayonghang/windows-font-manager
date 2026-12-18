@@ -2,15 +2,34 @@
 
 use std::ops::Deref;
 
-use font_core::db::{FaceFilter, FamilyFilter, StateDbPool};
+use font_core::curation::{CollectionRecord, TagRecord};
+use font_core::db::{DesktopSnapshotQuery, FaceFilter, FamilyFilter, StateDbPool};
 use font_core::license::LicenseAssessment;
-use font_core::model::{FaceSlim, FamilySummary, LicenseVerdict, Page};
+use font_core::model::{FaceSlim, FamilySummary, LicenseVerdict, Page, StatusSummary};
+use font_core::paths::DataRoot;
 use font_core::query::{
-    FamilyScope, LicenseCoverage, LicenseFilter, ScopeCounts, SortOrder, parse_format_strict,
+    FamilyJumpCandidate, FamilyScope, LicenseCoverage, LicenseFilter, ScopeCounts, SortOrder,
+    parse_format_strict,
 };
+use font_core::snapshot::SnapshotSummary;
+use font_core::trash::TrashItem;
 use serde::{Deserialize, Serialize};
 
 use crate::service::{PageParams, ServiceError};
+
+/// Consistent single-pass snapshot tailored for internal desktop UI refreshes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopSnapshot {
+    pub status: StatusSummary,
+    pub scope_counts: ScopeCounts,
+    pub coverage: LicenseCoverage,
+    pub families: Vec<FamilySummary>,
+    pub jump_candidates: Vec<FamilyJumpCandidate>,
+    pub collections: Vec<CollectionRecord>,
+    pub tags: Vec<TagRecord>,
+    pub snapshots: Vec<SnapshotSummary>,
+    pub trash_items: Vec<TrashItem>,
+}
 
 /// Paginated response envelope preserving all top-level [`Page`] JSON fields while adding
 /// face-level [`LicenseCoverage`] (`classified + unclassified == faces`).
@@ -162,6 +181,37 @@ pub(crate) fn list_faces(
 
 pub(crate) fn scope_counts(db: &StateDbPool) -> Result<ScopeCounts, ServiceError> {
     db.with_read(|conn| Ok(conn.scope_counts()?))
+}
+
+pub(crate) fn query_desktop_snapshot(
+    db: &StateDbPool,
+    data_root: &DataRoot,
+    query: &DesktopSnapshotQuery,
+) -> Result<DesktopSnapshot, ServiceError> {
+    let snap = db.with_read(|conn| Ok::<_, ServiceError>(conn.query_desktop_snapshot(query)?))?;
+    Ok(DesktopSnapshot {
+        status: StatusSummary {
+            data_root: data_root.root().to_path_buf(),
+            portable: data_root.is_portable(),
+            db_path: data_root.db_path(),
+            total_files: snap.counts.total_files,
+            total_faces: snap.counts.total_faces,
+            total_families: snap.counts.total_families,
+            active_families: snap.counts.active_families,
+            inactive_families: snap.counts.inactive_families,
+            system_families: snap.counts.system_families,
+            favorite_families: snap.counts.favorite_families,
+            trash_count: snap.counts.trash_count,
+        },
+        scope_counts: snap.scope_counts,
+        coverage: snap.coverage,
+        families: snap.families,
+        jump_candidates: snap.jump_candidates,
+        collections: snap.collections,
+        tags: snap.tags,
+        snapshots: snap.snapshots,
+        trash_items: snap.trash_items,
+    })
 }
 
 pub(crate) fn set_license_override(
