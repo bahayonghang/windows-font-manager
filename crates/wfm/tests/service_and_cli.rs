@@ -196,3 +196,68 @@ fn cli_json_end_to_end_status_scan_list_and_error_handling() {
     assert_eq!(err_json["ok"], false);
     assert_eq!(err_json["error"]["code"], "invalid_limit");
 }
+
+#[test]
+fn service_scan_with_progress_streams_batches_and_preserves_headless_scan_report_contract() {
+    let tmp = TempDir::new().unwrap();
+    let data_root = DataRoot::new(tmp.path().join("data"), true);
+    let lib_dir = tmp.path().join("library");
+    let sub_dir = lib_dir.join("ofl-pack");
+    fs::create_dir_all(&sub_dir).unwrap();
+
+    fs::write(
+        sub_dir.join("OFL.txt"),
+        "SIL Open Font License Version 1.1 - Free for commercial use.",
+    )
+    .unwrap();
+    for idx in 0..36 {
+        fs::write(
+            sub_dir.join(format!("pack_{idx:02}.ttf")),
+            build_ttf(&TestFontSpec::regular(format!("Pack Family {idx:02}"))),
+        )
+        .unwrap();
+    }
+
+    let svc = FontService::open_with_activator(
+        data_root,
+        Some(vec![ScanSourceDir {
+            source: Source::Library,
+            path: lib_dir,
+        }]),
+        Arc::new(InMemoryFontActivator::new()),
+    )
+    .unwrap();
+
+    let mut events = Vec::new();
+    let cold_report = svc.scan_with_progress(|prog| events.push(prog)).unwrap();
+    assert_eq!(cold_report.total_files, 36);
+    assert_eq!(cold_report.parsed_files, 36);
+    assert_eq!(cold_report.cached_files, 0);
+    assert_eq!(cold_report.removed_files, 0);
+    assert_eq!(cold_report.total_families, 36);
+    assert_eq!(cold_report.total_faces, 36);
+    assert!(cold_report.errors.is_empty());
+
+    assert!(!events.is_empty());
+    for pair in events.windows(2) {
+        assert!(pair[0].processed_files <= pair[1].processed_files);
+    }
+    assert_eq!(events.last().unwrap().processed_files, 36);
+    assert!(events.iter().filter(|e| e.batch_committed).count() >= 2);
+
+    // Detail schema and sibling license classification remain 100% compatible without file_hash.
+    let detail = svc.get_family_detail("Pack Family 00", true).unwrap();
+    assert_eq!(detail.family, "Pack Family 00");
+    assert_eq!(
+        detail.license_verdict,
+        font_core::model::LicenseVerdict::FreeCommercial
+    );
+
+    // Headless `svc.scan()` delegates to the same pipeline and hits 100% warm cache.
+    let warm_report = svc.scan().unwrap();
+    assert_eq!(warm_report.total_files, 36);
+    assert_eq!(warm_report.parsed_files, 0);
+    assert_eq!(warm_report.cached_files, 36);
+    assert_eq!(warm_report.removed_files, 0);
+    assert_eq!(warm_report.total_families, 36);
+}

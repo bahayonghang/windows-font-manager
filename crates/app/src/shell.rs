@@ -353,6 +353,7 @@ pub struct AppShell {
     shortcuts_return_focus: Option<FocusHandle>,
     preview_cache: PreviewCache,
     scanning: bool,
+    scan_progress: Option<font_core::scanner::ScanProgress>,
     last_notice: Option<String>,
     last_error: Option<String>,
     pub(crate) trash_state: TrashAndLibraryState,
@@ -778,6 +779,7 @@ impl AppShell {
             shortcuts_return_focus: None,
             preview_cache,
             scanning: false,
+            scan_progress: None,
             last_notice: None,
             last_error,
             trash_state,
@@ -2975,32 +2977,91 @@ impl AppShell {
         let Some(svc) = self.service.clone() else {
             return;
         };
+        let ui_had_families = !self.families.is_empty() || self.status.total_families > 0;
         self.scanning = true;
+        self.scan_progress = None;
         cx.notify();
 
-        cx.spawn(async move |this, cx| {
-            let scan_res = cx
-                .background_executor()
-                .spawn(async move {
-                    let _ = svc.reconcile_startup();
-                    svc.scan()
-                })
-                .await;
+        let channel = Arc::new(ScanEventChannel::new());
+        let channel_prod = Arc::clone(&channel);
 
-            let _ = this.update(cx, |shell, cx| {
-                shell.scanning = false;
-                match scan_res {
-                    Ok(_) => {
-                        shell.reload_cached(cx);
-                        shell.refresh_tray_snapshot(cx);
-                        shell.preview_cache.bump_generation();
+        cx.background_executor()
+            .spawn(async move {
+                let _close_guard = ScanChannelCloseGuard(Arc::clone(&channel_prod));
+                let db_was_empty = svc
+                    .status()
+                    .map(|s| s.total_families == 0 && s.total_files == 0)
+                    .unwrap_or(false);
+                channel_prod.record_initial_db_empty(db_was_empty);
+                let _ = svc.reconcile_startup();
+                let res = svc
+                    .scan_with_progress(|prog| {
+                        channel_prod.push_progress(prog);
+                    })
+                    .map_err(|e| e.to_string());
+                channel_prod.finish(res);
+            })
+            .detach();
+
+        cx.spawn(async move |this, cx| {
+            let mut coord = ScanRefreshCoordinator::new(false, COLD_START_PROGRESS_RELOAD_THROTTLE);
+            loop {
+                let ch = Arc::clone(&channel);
+                let batch = cx
+                    .background_executor()
+                    .spawn(async move { ch.wait_next_blocking() })
+                    .await;
+                let Some(batch) = batch else {
+                    let _ = this.update(cx, |shell, cx| {
+                        if shell.scanning {
+                            shell.scanning = false;
+                            shell.scan_progress = None;
+                            cx.notify();
+                        }
+                    });
+                    break;
+                };
+
+                let is_finished = batch.finished.is_some();
+                let updated = this.update(cx, |shell, cx| {
+                    if let Some(db_was_empty) = batch.db_was_empty {
+                        coord.set_cold_start(!ui_had_families && db_was_empty);
                     }
-                    Err(err) => {
-                        shell.last_error = Some(err.to_string());
+                    if let Some(prog) = batch.progress {
+                        shell.scan_progress = Some(prog);
+                        if batch.finished.is_none()
+                            && coord.on_progress(prog, std::time::Instant::now())
+                                == ScanProgressAction::ReloadSnapshot
+                        {
+                            shell.reload_cached(cx);
+                        }
                     }
+                    if let Some(scan_res) = batch.finished {
+                        shell.scanning = false;
+                        shell.scan_progress = None;
+                        match scan_res {
+                            Ok(report) => {
+                                let action = coord.on_finish(&report);
+                                if action.invalidate_preview_bitmaps {
+                                    shell.preview_cache.clear();
+                                }
+                                if action.reload_snapshot {
+                                    shell.reload_cached(cx);
+                                }
+                                shell.refresh_tray_snapshot(cx);
+                            }
+                            Err(err) => {
+                                shell.last_error = Some(err);
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+
+                if updated.is_err() || is_finished {
+                    break;
                 }
-                cx.notify();
-            });
+            }
         })
         .detach();
     }
@@ -3056,7 +3117,11 @@ impl AppShell {
         let lang = self.language;
         let material = ui.material.label_for(lang);
         let status_line = if self.scanning {
-            tr(lang, StrKey::SidebarScanning).to_owned()
+            let (processed, total) = self
+                .scan_progress
+                .map(|p| (p.processed_files, p.total_files))
+                .unwrap_or((0, 0));
+            crate::i18n::fmt_scan_progress(lang, processed, total)
         } else {
             fmt_status_summary(lang, self.status.total_families, self.status.total_faces)
         };
@@ -3113,6 +3178,7 @@ impl AppShell {
                     .child(
                         div()
                             .type_meta()
+                            .font_features(theme::tnum_features())
                             .text_color(t.muted.color())
                             .child(status_line),
                     )
@@ -3605,6 +3671,7 @@ impl Render for AppShell {
             self.preview_size,
             self.view_mode,
             self.scanning,
+            self.scan_progress,
             self.filter_state.active_filter_count(),
             self.filter_popover_anchor.is_some(),
             self.filter_state.sort,
@@ -3754,6 +3821,182 @@ impl Render for AppShell {
             .when_some(context_menu, |el, menu| el.child(menu))
             .when_some(command_palette_overlay, |el, pal| el.child(pal))
             .when_some(shortcuts_overlay, |el, dlg| el.child(dlg))
+    }
+}
+
+const COLD_START_PROGRESS_RELOAD_THROTTLE: std::time::Duration =
+    std::time::Duration::from_millis(180);
+
+/// UI action emitted for an in-flight [`font_core::scanner::ScanProgress`] event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScanProgressAction {
+    /// Refresh only the `扫描中 X/Y` / `Scanning X/Y` progress readout without reloading lists.
+    UpdateReadoutOnly,
+    /// Refresh readout and trigger an asynchronous progressive snapshot reload (`reload_cached`).
+    ReloadSnapshot,
+}
+
+/// UI action emitted when a background scan completes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ScanFinishAction {
+    pub reload_snapshot: bool,
+    pub invalidate_preview_bitmaps: bool,
+}
+
+/// Dual-mode state machine coordinating cold-start progressive list display vs. warm-start
+/// non-jittering background refresh.
+#[derive(Debug, Clone)]
+pub(crate) struct ScanRefreshCoordinator {
+    cold_start: bool,
+    throttle: std::time::Duration,
+    last_progressive_reload: Option<std::time::Instant>,
+}
+
+impl ScanRefreshCoordinator {
+    pub fn new(cold_start: bool, throttle: std::time::Duration) -> Self {
+        Self {
+            cold_start,
+            throttle,
+            last_progressive_reload: None,
+        }
+    }
+
+    pub fn set_cold_start(&mut self, cold_start: bool) {
+        self.cold_start = cold_start;
+    }
+
+    pub fn on_progress(
+        &mut self,
+        progress: font_core::scanner::ScanProgress,
+        now: std::time::Instant,
+    ) -> ScanProgressAction {
+        if !self.cold_start || !progress.batch_committed {
+            return ScanProgressAction::UpdateReadoutOnly;
+        }
+        match self.last_progressive_reload {
+            None => {
+                self.last_progressive_reload = Some(now);
+                ScanProgressAction::ReloadSnapshot
+            }
+            Some(prev) if now.saturating_duration_since(prev) >= self.throttle => {
+                self.last_progressive_reload = Some(now);
+                ScanProgressAction::ReloadSnapshot
+            }
+            Some(_) => ScanProgressAction::UpdateReadoutOnly,
+        }
+    }
+
+    pub fn on_finish(&mut self, report: &font_core::model::ScanReport) -> ScanFinishAction {
+        ScanFinishAction {
+            reload_snapshot: true,
+            invalidate_preview_bitmaps: !self.cold_start
+                && (report.parsed_files > 0 || report.removed_files > 0),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct ScanEventBatch {
+    pub db_was_empty: Option<bool>,
+    pub progress: Option<font_core::scanner::ScanProgress>,
+    pub finished: Option<Result<font_core::model::ScanReport, String>>,
+}
+
+struct ScanEventInner {
+    db_was_empty: Option<bool>,
+    latest_progress: Option<font_core::scanner::ScanProgress>,
+    pending_batch_committed: bool,
+    finished: Option<Result<font_core::model::ScanReport, String>>,
+    closed: bool,
+}
+
+/// Zero-polling event-driven channel bridging background `scan_with_progress` events to GPUI,
+/// coalescing intermediate file ticks without ever dropping `batch_committed`.
+pub(crate) struct ScanEventChannel {
+    state: std::sync::Mutex<ScanEventInner>,
+    ready: std::sync::Condvar,
+}
+
+impl ScanEventChannel {
+    pub fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(ScanEventInner {
+                db_was_empty: None,
+                latest_progress: None,
+                pending_batch_committed: false,
+                finished: None,
+                closed: false,
+            }),
+            ready: std::sync::Condvar::new(),
+        }
+    }
+
+    pub fn record_initial_db_empty(&self, empty: bool) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.db_was_empty = Some(empty);
+        }
+    }
+
+    pub fn push_progress(&self, progress: font_core::scanner::ScanProgress) {
+        if let Ok(mut guard) = self.state.lock() {
+            if guard.closed {
+                return;
+            }
+            guard.pending_batch_committed |= progress.batch_committed;
+            guard.latest_progress = Some(progress);
+            self.ready.notify_one();
+        }
+    }
+
+    pub fn finish(&self, result: Result<font_core::model::ScanReport, String>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.finished = Some(result);
+            guard.closed = true;
+            self.ready.notify_all();
+        }
+    }
+
+    pub fn close(&self) {
+        if let Ok(mut guard) = self.state.lock()
+            && !guard.closed
+        {
+            guard.closed = true;
+            self.ready.notify_all();
+        }
+    }
+
+    pub fn wait_next_blocking(&self) -> Option<ScanEventBatch> {
+        let mut guard = self.state.lock().ok()?;
+        loop {
+            if guard.latest_progress.is_some() || guard.finished.is_some() {
+                let db_was_empty = guard.db_was_empty.take();
+                let mut progress = guard.latest_progress.take();
+                let committed = std::mem::replace(&mut guard.pending_batch_committed, false);
+                if let Some(ref mut p) = progress
+                    && committed
+                {
+                    p.batch_committed = true;
+                }
+                let finished = guard.finished.take();
+                return Some(ScanEventBatch {
+                    db_was_empty,
+                    progress,
+                    finished,
+                });
+            }
+            if guard.closed {
+                return None;
+            }
+            guard = self.ready.wait(guard).ok()?;
+        }
+    }
+}
+
+struct ScanChannelCloseGuard(Arc<ScanEventChannel>);
+
+impl Drop for ScanChannelCloseGuard {
+    fn drop(&mut self) {
+        self.0.close();
     }
 }
 
@@ -3998,5 +4241,165 @@ mod tests {
             snapshots: src.snapshots.clone(),
             coverage: src.coverage,
         }
+    }
+
+    #[test]
+    fn cold_and_warm_scan_refresh_state_machine_throttles_cold_batches_and_protects_warm_view() {
+        use super::{ScanEventChannel, ScanProgressAction, ScanRefreshCoordinator};
+        use font_core::model::ScanReport;
+        use font_core::scanner::ScanProgress;
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let throttle = Duration::from_millis(180);
+
+        // 1. Empty-cache cold start: progressively reloads on `batch_committed` throttled to >= 180 ms.
+        let mut cold = ScanRefreshCoordinator::new(true, throttle);
+        assert_eq!(
+            cold.on_progress(
+                ScanProgress {
+                    processed_files: 0,
+                    total_files: 120,
+                    parsed_files: 0,
+                    cached_files: 0,
+                    batch_committed: false,
+                },
+                t0,
+            ),
+            ScanProgressAction::UpdateReadoutOnly
+        );
+        // First committed batch triggers immediate progressive reload.
+        assert_eq!(
+            cold.on_progress(
+                ScanProgress {
+                    processed_files: 32,
+                    total_files: 120,
+                    parsed_files: 32,
+                    cached_files: 0,
+                    batch_committed: true,
+                },
+                t0 + Duration::from_millis(40),
+            ),
+            ScanProgressAction::ReloadSnapshot
+        );
+        // Committed batch within < 180 ms window is throttled to readout-only.
+        assert_eq!(
+            cold.on_progress(
+                ScanProgress {
+                    processed_files: 64,
+                    total_files: 120,
+                    parsed_files: 64,
+                    cached_files: 0,
+                    batch_committed: true,
+                },
+                t0 + Duration::from_millis(219),
+            ),
+            ScanProgressAction::UpdateReadoutOnly
+        );
+        // Committed batch at >= 180 ms since last reload triggers progressive reload again.
+        assert_eq!(
+            cold.on_progress(
+                ScanProgress {
+                    processed_files: 96,
+                    total_files: 120,
+                    parsed_files: 96,
+                    cached_files: 0,
+                    batch_committed: true,
+                },
+                t0 + Duration::from_millis(220),
+            ),
+            ScanProgressAction::ReloadSnapshot
+        );
+        let cold_finish = cold.on_finish(&ScanReport {
+            total_files: 120,
+            parsed_files: 120,
+            cached_files: 0,
+            removed_files: 0,
+            total_faces: 120,
+            total_families: 120,
+            errors: Vec::new(),
+            duration_ms: 300,
+        });
+        assert!(cold_finish.reload_snapshot);
+        assert!(
+            !cold_finish.invalidate_preview_bitmaps,
+            "cold start completion must keep progressively rendered preview bitmaps"
+        );
+
+        // 2. Warm start / manual rescan: never reloads mid-scan (preserving scroll/selection stability),
+        //    and avoids clearing PreviewCache bitmaps when parsed_files == 0 && removed_files == 0.
+        let mut warm = ScanRefreshCoordinator::new(false, throttle);
+        assert_eq!(
+            warm.on_progress(
+                ScanProgress {
+                    processed_files: 32,
+                    total_files: 500,
+                    parsed_files: 32,
+                    cached_files: 400,
+                    batch_committed: true,
+                },
+                t0 + Duration::from_millis(50),
+            ),
+            ScanProgressAction::UpdateReadoutOnly
+        );
+        let warm_unchanged_finish = warm.on_finish(&ScanReport {
+            total_files: 500,
+            parsed_files: 0,
+            cached_files: 500,
+            removed_files: 0,
+            total_faces: 620,
+            total_families: 500,
+            errors: Vec::new(),
+            duration_ms: 12,
+        });
+        assert!(warm_unchanged_finish.reload_snapshot);
+        assert!(!warm_unchanged_finish.invalidate_preview_bitmaps);
+
+        let warm_mutated_finish = warm.on_finish(&ScanReport {
+            total_files: 499,
+            parsed_files: 0,
+            cached_files: 499,
+            removed_files: 1,
+            total_faces: 618,
+            total_families: 499,
+            errors: Vec::new(),
+            duration_ms: 15,
+        });
+        assert!(warm_mutated_finish.reload_snapshot);
+        assert!(warm_mutated_finish.invalidate_preview_bitmaps);
+
+        // 3. Coalescing event channel preserves `batch_committed = true` across rapid progress updates.
+        let channel = ScanEventChannel::new();
+        channel.record_initial_db_empty(true);
+        channel.push_progress(ScanProgress {
+            processed_files: 32,
+            total_files: 64,
+            parsed_files: 32,
+            cached_files: 0,
+            batch_committed: true,
+        });
+        channel.push_progress(ScanProgress {
+            processed_files: 35,
+            total_files: 64,
+            parsed_files: 35,
+            cached_files: 0,
+            batch_committed: false,
+        });
+        let batch = channel
+            .wait_next_blocking()
+            .expect("coalesced progress event");
+        assert_eq!(batch.db_was_empty, Some(true));
+        let p = batch.progress.expect("progress present");
+        assert_eq!(p.processed_files, 35);
+        assert!(
+            p.batch_committed,
+            "coalescing a non-commit tick after a committed batch must not drop batch_committed"
+        );
+        assert!(batch.finished.is_none());
+
+        channel.finish(Err("synthetic failure".into()));
+        let end_batch = channel.wait_next_blocking().expect("finish event");
+        assert_eq!(end_batch.finished, Some(Err("synthetic failure".into())));
+        assert!(channel.wait_next_blocking().is_none());
     }
 }

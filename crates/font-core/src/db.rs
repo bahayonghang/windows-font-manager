@@ -500,6 +500,43 @@ impl StateDb {
         )?;
         Ok(())
     }
+}
+
+/// Extended cached file snapshot loaded once on a read connection for zero-write incremental scanning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedScanFile {
+    pub normalized_path: String,
+    pub mtime_secs: i64,
+    pub mtime_nanos: u32,
+    pub file_size: u64,
+    pub source: Source,
+    pub file_hash: Option<String>,
+    pub face_count: usize,
+    pub all_active: bool,
+    pub any_active: bool,
+    pub all_faces_match_source: bool,
+    pub families: Vec<String>,
+}
+
+impl CachedScanFile {
+    /// Whether `font_files.source` and every indexed face's `(source, active)` already match `(source, active)`.
+    pub fn matches_source_and_active(&self, source: Source, active: bool) -> bool {
+        if self.source != source || !self.all_faces_match_source {
+            return false;
+        }
+        if active {
+            self.all_active
+        } else {
+            !self.any_active
+        }
+    }
+}
+
+impl StateDb {
+    /// Cumulative count of rows inserted, modified, or deleted on this SQLite connection.
+    pub fn total_changes(&self) -> u64 {
+        self.conn.total_changes()
+    }
 
     /// Fetch cached file stamps keyed by `normalized_path` for incremental scanning.
     pub fn get_cached_files(&self) -> Result<HashMap<String, CachedFileMeta>, DbError> {
@@ -524,6 +561,73 @@ impl StateDb {
         for row in rows {
             let meta = row?;
             out.insert(meta.normalized_path.clone(), meta);
+        }
+        Ok(out)
+    }
+
+    /// Fetch cached file stamps together with aggregated face activation state and family membership
+    /// in a single read-only pass so unchanged warm files require zero SQLite writes.
+    pub fn get_cached_scan_files(&self) -> Result<HashMap<String, CachedScanFile>, DbError> {
+        let mut out = HashMap::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT normalized_path, mtime_secs, mtime_nanos, file_size, source, file_hash FROM font_files",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let normalized_path: String = row.get(0)?;
+                let mtime_secs: i64 = row.get(1)?;
+                let mtime_nanos: i64 = row.get(2)?;
+                let file_size: i64 = row.get(3)?;
+                let source_str: String = row.get(4)?;
+                let file_hash: Option<String> = row.get(5)?;
+                Ok(CachedScanFile {
+                    normalized_path,
+                    mtime_secs,
+                    mtime_nanos: mtime_nanos.max(0) as u32,
+                    file_size: file_size.max(0) as u64,
+                    source: Source::parse(&source_str).unwrap_or(Source::Library),
+                    file_hash,
+                    face_count: 0,
+                    all_active: true,
+                    any_active: false,
+                    all_faces_match_source: true,
+                    families: Vec::new(),
+                })
+            })?;
+            for row in rows {
+                let entry = row?;
+                out.insert(entry.normalized_path.clone(), entry);
+            }
+        }
+
+        if !out.is_empty() {
+            let mut face_stmt = self
+                .conn
+                .prepare("SELECT normalized_path, source, active, family FROM faces")?;
+            let face_rows = face_stmt.query_map([], |row| {
+                let norm: String = row.get(0)?;
+                let src_str: String = row.get(1)?;
+                let active_int: i32 = row.get(2)?;
+                let family: String = row.get(3)?;
+                Ok((
+                    norm,
+                    Source::parse(&src_str).unwrap_or(Source::Library),
+                    active_int != 0,
+                    family,
+                ))
+            })?;
+            for row in face_rows {
+                let (norm, face_src, face_active, family) = row?;
+                if let Some(entry) = out.get_mut(&norm) {
+                    entry.face_count += 1;
+                    entry.all_active &= face_active;
+                    entry.any_active |= face_active;
+                    entry.all_faces_match_source &= face_src == entry.source;
+                    if !entry.families.contains(&family) {
+                        entry.families.push(family);
+                    }
+                }
+            }
         }
         Ok(out)
     }
@@ -672,6 +776,109 @@ impl StateDb {
         Ok(())
     }
 
+    /// Insert or replace a batch of scanned file records and their parsed faces inside a single
+    /// short transaction, preparing SQL statements once across the entire batch.
+    pub fn batch_upsert_files_and_faces(
+        &mut self,
+        batch: &[(ScannedFileRecord, Vec<Face>)],
+    ) -> Result<(), DbError> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let now = chrono::Utc::now().to_rfc3339();
+        let tx = self.conn.transaction()?;
+        {
+            let mut upsert_file = tx.prepare(
+                "INSERT INTO font_files (
+                    normalized_path, original_path, source, format,
+                    mtime_secs, mtime_nanos, file_size, file_hash, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                ON CONFLICT(normalized_path) DO UPDATE SET
+                    original_path = excluded.original_path,
+                    source = excluded.source,
+                    format = excluded.format,
+                    mtime_secs = excluded.mtime_secs,
+                    mtime_nanos = excluded.mtime_nanos,
+                    file_size = excluded.file_size,
+                    file_hash = excluded.file_hash,
+                    updated_at = excluded.updated_at",
+            )?;
+            let mut delete_faces = tx.prepare("DELETE FROM faces WHERE normalized_path = ?1")?;
+            let mut insert_face = tx.prepare(
+                "INSERT INTO faces (
+                    normalized_path, face_index, original_path, source, format,
+                    family, localized_family, style, postscript_name,
+                    active, session_only, is_variable, weight_class, is_italic,
+                    glyph_count, char_count, cjk_count,
+                    scripts_json, opentype_features_json,
+                    copyright, license_text, license_url, version, designer, manufacturer,
+                    file_size, file_hash, cmap_ranges_json
+                ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5,
+                    ?6, ?7, ?8, ?9,
+                    ?10, ?11, ?12, ?13, ?14,
+                    ?15, ?16, ?17,
+                    ?18, ?19,
+                    ?20, ?21, ?22, ?23, ?24, ?25,
+                    ?26, ?27, ?28
+                )",
+            )?;
+
+            for (file, faces) in batch {
+                upsert_file.execute(params![
+                    file.normalized_path,
+                    file.original_path.to_string_lossy().as_ref(),
+                    file.source.as_str(),
+                    file.format.as_str(),
+                    file.mtime_secs,
+                    i64::from(file.mtime_nanos),
+                    file.file_size as i64,
+                    file.file_hash,
+                    now,
+                ])?;
+                delete_faces.execute(params![file.normalized_path])?;
+
+                for face in faces {
+                    let scripts_json = serde_json::to_string(&face.scripts)?;
+                    let features_json = serde_json::to_string(&face.opentype_features)?;
+                    let cmap_json = serde_json::to_string(&face.cmap_ranges)?;
+                    insert_face.execute(params![
+                        file.normalized_path,
+                        i64::from(face.id.index),
+                        face.id.path.to_string_lossy().as_ref(),
+                        face.source.as_str(),
+                        face.format.as_str(),
+                        face.family,
+                        face.localized_family,
+                        face.style,
+                        face.postscript_name,
+                        i32::from(face.active),
+                        i32::from(face.session_only),
+                        i32::from(face.is_variable),
+                        i64::from(face.weight_class),
+                        i32::from(face.is_italic),
+                        i64::from(face.glyph_count),
+                        i64::from(face.char_count),
+                        i64::from(face.cjk_count),
+                        scripts_json,
+                        features_json,
+                        face.copyright,
+                        face.license_text,
+                        face.license_url,
+                        face.version,
+                        face.designer,
+                        face.manufacturer,
+                        face.file_size as i64,
+                        face.file_hash,
+                        cmap_json,
+                    ])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Delete any `font_files` rows not present in `keep_keys` (cascading to `faces`).
     /// Leaves `family_curation` untouched so user curation survives delete/re-import.
     pub fn remove_missing_files(&mut self, keep_keys: &HashSet<String>) -> Result<usize, DbError> {
@@ -704,6 +911,24 @@ impl StateDb {
         }
         tx.commit()?;
         Ok(to_remove.len())
+    }
+
+    /// Delete the specified `font_files` keys in a single batch transaction (cascading to `faces`),
+    /// leaving `family_curation` intact and performing zero SQLite operations when `keys` is empty.
+    pub fn remove_files_by_keys(&mut self, keys: &[String]) -> Result<usize, DbError> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        let mut removed = 0usize;
+        {
+            let mut stmt = tx.prepare("DELETE FROM font_files WHERE normalized_path = ?1")?;
+            for key in keys {
+                removed += stmt.execute(params![key])?;
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
     }
 
     /// Set or update curation fields for a **Family**.
@@ -1011,6 +1236,48 @@ impl StateDb {
         for r in rows {
             let (fam, input) = r?;
             out.entry(fam).or_default().push(input);
+        }
+        Ok(out)
+    }
+
+    /// Load per-family face metadata inputs ONLY for the specified affected `families` using
+    /// `idx_faces_family`, skipping untouched cached families on incremental scans.
+    pub fn load_family_license_inputs_for_families(
+        &self,
+        families: &BTreeSet<String>,
+    ) -> Result<HashMap<String, Vec<LicenseFaceInput>>, DbError> {
+        if families.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT original_path, copyright, license_text, license_url, manufacturer
+             FROM faces
+             WHERE family = ?1
+             ORDER BY original_path ASC, face_index ASC",
+        )?;
+        let mut out: HashMap<String, Vec<LicenseFaceInput>> = HashMap::new();
+        for family in families {
+            let rows = stmt.query_map(params![family], |row| {
+                let original_path: String = row.get(0)?;
+                let copyright: Option<String> = row.get(1)?;
+                let license_text: Option<String> = row.get(2)?;
+                let license_url: Option<String> = row.get(3)?;
+                let manufacturer: Option<String> = row.get(4)?;
+                Ok(LicenseFaceInput {
+                    path: PathBuf::from(original_path),
+                    copyright,
+                    license_text,
+                    license_url,
+                    manufacturer,
+                })
+            })?;
+            let mut inputs = Vec::new();
+            for r in rows {
+                inputs.push(r?);
+            }
+            if !inputs.is_empty() {
+                out.insert(family.clone(), inputs);
+            }
         }
         Ok(out)
     }

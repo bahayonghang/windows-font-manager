@@ -1,10 +1,15 @@
 use std::collections::HashSet;
 use std::fs;
 
-use font_core::db::{FamilyFilter, StateDb};
+use font_core::db::{DbError, FamilyFilter, StateDb, StateDbPool};
+use font_core::license::LicenseSource as DetailLicenseSource;
 use font_core::model::{FontFormat, LicenseSource, LicenseVerdict, Source};
 use font_core::parser::{ParseError, parse_font_bytes, parse_font_file};
-use font_core::scanner::{ScanSourceDir, scan_sources};
+use font_core::paths::normalize_path_key;
+use font_core::scanner::{
+    ScanProgress, ScanSourceDir, scan_sources, scan_sources_pooled,
+    scan_sources_pooled_with_progress,
+};
 use font_core::test_fixtures::{TestFontSpec, build_ttc, build_ttf, build_woff1};
 use tempfile::TempDir;
 
@@ -197,4 +202,363 @@ fn incremental_scanner_caches_hits_handles_corrupt_files_and_prunes_deleted() {
     let (families, _) = db.list_families(&FamilyFilter::default(), 50, 0).unwrap();
     let names: Vec<&str> = families.iter().map(|f| f.family.as_str()).collect();
     assert_eq!(names, vec!["SysUI", "WebFace Renamed"]);
+}
+
+#[test]
+fn warm_scan_performs_zero_sqlite_writes_and_incrementally_reconciles_active_removed_and_licenses()
+{
+    let tmp = TempDir::new().unwrap();
+    let lib_dir = tmp.path().join("lib");
+    let alpha_dir = lib_dir.join("alpha");
+    let beta_dir = lib_dir.join("beta");
+    let gamma_dir = lib_dir.join("gamma");
+    for d in [&alpha_dir, &beta_dir, &gamma_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+
+    let neutral = |family: &str, style: &str, weight: u16| {
+        let mut s = TestFontSpec::regular(family).with_style(style, weight, false);
+        s.copyright = None;
+        s.license_text = None;
+        s.license_url = None;
+        s.manufacturer = None;
+        s
+    };
+
+    let alpha_reg = alpha_dir.join("Alpha-Regular.ttf");
+    fs::write(
+        &alpha_reg,
+        build_ttf(&neutral("FamilyAlpha", "Regular", 400)),
+    )
+    .unwrap();
+    fs::write(
+        alpha_dir.join("OFL.txt"),
+        "SIL Open Font License Version 1.1 - Free for commercial use.",
+    )
+    .unwrap();
+
+    let beta_reg = beta_dir.join("Beta-Regular.ttf");
+    let beta_bold = beta_dir.join("Beta-Bold.ttf");
+    fs::write(&beta_reg, build_ttf(&neutral("FamilyBeta", "Regular", 400))).unwrap();
+    fs::write(&beta_bold, build_ttf(&neutral("FamilyBeta", "Bold", 700))).unwrap();
+
+    let gamma_reg = gamma_dir.join("Gamma-Regular.ttf");
+    fs::write(
+        &gamma_reg,
+        build_ttf(&neutral("FamilyGamma", "Regular", 400)),
+    )
+    .unwrap();
+
+    let pool = StateDbPool::open(&tmp.path().join("state.db")).unwrap();
+    let sources = vec![ScanSourceDir {
+        source: Source::Library,
+        path: lib_dir.clone(),
+    }];
+
+    // 1. Cold scan parses 4 files across 3 families and assesses automatic licenses.
+    let cold = scan_sources_pooled(&pool, &sources, &HashSet::new()).unwrap();
+    assert_eq!(cold.total_files, 4);
+    assert_eq!(cold.parsed_files, 4);
+    assert_eq!(cold.cached_files, 0);
+    assert_eq!(cold.total_families, 3);
+
+    let alpha_lic = pool
+        .with_read(|db| db.get_family_license_assessment("FamilyAlpha"))
+        .unwrap();
+    assert_eq!(alpha_lic.verdict, LicenseVerdict::FreeCommercial);
+    assert_eq!(alpha_lic.source, DetailLicenseSource::SiblingFile);
+
+    // Apply manual license override & curation on FamilyBeta and FamilyGamma.
+    pool.with_write(|db| {
+        db.set_family_curation(
+            "FamilyBeta",
+            true,
+            5,
+            Some("Brand serif"),
+            LicenseVerdict::Paid,
+            LicenseSource::Manual,
+        )?;
+        db.set_license_override(
+            "FamilyBeta",
+            Some(LicenseVerdict::Paid),
+            Some("Enterprise license"),
+        )?;
+        db.set_family_curation(
+            "FamilyGamma",
+            true,
+            4,
+            Some("Keep curation after delete"),
+            LicenseVerdict::FreePersonal,
+            LicenseSource::Manual,
+        )?;
+        Ok::<_, DbError>(())
+    })
+    .unwrap();
+
+    // 2. 100% warm cache scan (zero disk or activation changes): MUST execute ZERO SQLite writes!
+    let warm_before = pool
+        .with_write(|db| Ok::<_, DbError>(db.total_changes()))
+        .unwrap();
+    let warm = scan_sources_pooled(&pool, &sources, &HashSet::new()).unwrap();
+    let warm_after = pool
+        .with_write(|db| Ok::<_, DbError>(db.total_changes()))
+        .unwrap();
+    assert_eq!(warm.parsed_files, 0);
+    assert_eq!(warm.cached_files, 4);
+    assert_eq!(warm.removed_files, 0);
+    assert_eq!(
+        warm_after - warm_before,
+        0,
+        "100% warm scan with unchanged mtime/size/source/active must perform zero SQLite writes"
+    );
+
+    // 3. Toggle active state ONLY for Gamma-Regular.ttf: updates only that 1 file (1 faces row + 1 font_files row)
+    //    and performs ZERO family_curation rewrites.
+    let mut active_keys = HashSet::new();
+    active_keys.insert(normalize_path_key(&gamma_reg));
+    let act_before = pool
+        .with_write(|db| Ok::<_, DbError>(db.total_changes()))
+        .unwrap();
+    let act_scan = scan_sources_pooled(&pool, &sources, &active_keys).unwrap();
+    let act_after = pool
+        .with_write(|db| Ok::<_, DbError>(db.total_changes()))
+        .unwrap();
+    assert_eq!(act_scan.parsed_files, 0);
+    assert_eq!(act_scan.cached_files, 4);
+    assert_eq!(act_scan.removed_files, 0);
+    assert_eq!(
+        act_after - act_before,
+        2,
+        "only Gamma-Regular.ttf (1 faces row + 1 font_files row) should be updated; untouched files and family_curation must not be rewritten"
+    );
+    let (fams, _) = pool
+        .with_read(|db| db.list_families(&FamilyFilter::default(), 50, 0))
+        .unwrap();
+    let gamma_summary = fams.iter().find(|f| f.family == "FamilyGamma").unwrap();
+    assert!(gamma_summary.is_active());
+
+    // 4. Delete Gamma-Regular.ttf (all faces of FamilyGamma removed) and Beta-Bold.ttf (FamilyBeta retains Beta-Regular.ttf),
+    //    and drop a new MIT LICENSE.txt into beta_dir.
+    fs::remove_file(&gamma_reg).unwrap();
+    fs::remove_file(&beta_bold).unwrap();
+    fs::write(
+        beta_dir.join("LICENSE.txt"),
+        "MIT License\nPermission is hereby granted, free of charge...",
+    )
+    .unwrap();
+
+    let del_before = pool
+        .with_write(|db| Ok::<_, DbError>(db.total_changes()))
+        .unwrap();
+    let del_scan = scan_sources_pooled(&pool, &sources, &HashSet::new()).unwrap();
+    let del_after = pool
+        .with_write(|db| Ok::<_, DbError>(db.total_changes()))
+        .unwrap();
+    assert_eq!(del_scan.parsed_files, 0);
+    assert_eq!(del_scan.cached_files, 2);
+    assert_eq!(del_scan.removed_files, 2);
+    assert_eq!(del_scan.total_families, 2);
+    // 2 deleted font_files + 2 cascaded faces + 1 affected remaining family (FamilyBeta) license upsert = 5 changes.
+    // Untouched FamilyAlpha and deleted-all-faces FamilyGamma must NOT have family_curation rewritten!
+    assert_eq!(
+        del_after - del_before,
+        5,
+        "only removed files/faces (4 rows) and affected remaining FamilyBeta (1 row) should be written; untouched FamilyAlpha must not be re-assessed"
+    );
+
+    // FamilyGamma curation survived deletion of all its files.
+    assert!(
+        pool.with_read(|db| db.has_family_curation("FamilyGamma"))
+            .unwrap()
+    );
+
+    // FamilyBeta manual override (Paid) was NOT clobbered by incremental auto-license assessment,
+    // while its underlying auto verdict was updated to FreeCommercial from LICENSE.txt.
+    let beta_effective = pool
+        .with_read(|db| db.get_family_license_assessment("FamilyBeta"))
+        .unwrap();
+    assert_eq!(beta_effective.verdict, LicenseVerdict::Paid);
+    assert_eq!(beta_effective.source, DetailLicenseSource::ManualOverride);
+    assert_eq!(beta_effective.evidence, "Enterprise license");
+
+    let beta_reverted = pool
+        .with_write(|db| db.set_license_override("FamilyBeta", None, None))
+        .unwrap();
+    assert_eq!(beta_reverted.verdict, LicenseVerdict::FreeCommercial);
+    assert_eq!(beta_reverted.source, DetailLicenseSource::SiblingFile);
+    assert!(beta_reverted.evidence.contains("LICENSE.txt"));
+
+    // 5. Single-file modification + single-file addition: modify Beta-Regular.ttf in place with a new style/family
+    //    and embedded license metadata, and add Delta.ttf; untouched FamilyAlpha must NOT have family_curation rewritten.
+    let mut delta_spec = neutral("FamilyDelta", "Regular", 400);
+    delta_spec.license_text = Some("Free for personal use only, non-commercial.".into());
+    fs::write(lib_dir.join("Delta.ttf"), build_ttf(&delta_spec)).unwrap();
+
+    let mut beta_mod = neutral("FamilyBeta", "Medium", 500).with_variable(true);
+    beta_mod.version = Some("2.100".into());
+    fs::write(&beta_reg, build_ttf(&beta_mod)).unwrap();
+
+    let mod_scan = scan_sources_pooled(&pool, &sources, &HashSet::new()).unwrap();
+    assert_eq!(mod_scan.total_files, 3);
+    assert_eq!(mod_scan.cached_files, 1); // Alpha-Regular.ttf hit warm cache
+    assert_eq!(mod_scan.parsed_files, 2); // Beta-Regular.ttf modified + Delta.ttf added
+    assert_eq!(mod_scan.removed_files, 0);
+    assert_eq!(mod_scan.total_families, 3);
+
+    let delta_lic = pool
+        .with_read(|db| db.get_family_license_assessment("FamilyDelta"))
+        .unwrap();
+    assert_eq!(delta_lic.verdict, LicenseVerdict::FreePersonal);
+    assert_eq!(delta_lic.source, DetailLicenseSource::EmbeddedMetadata);
+}
+
+#[test]
+fn parallel_batched_scanner_skips_sha256_parses_diverse_formats_and_emits_monotonic_progress() {
+    let tmp = TempDir::new().unwrap();
+    let lib_dir = tmp.path().join("lib");
+    fs::create_dir_all(&lib_dir).unwrap();
+
+    // Seed 38 valid font files (> 32 batch threshold so >= 2 batch commits occur) across TTF, TTC, WOFF1, and GBK,
+    // plus 2 corrupt files = 40 total candidate font files.
+    for idx in 0..34 {
+        let mut cps: Vec<u16> = (b'A' as u16..=b'Z' as u16).collect();
+        cps.extend([0x4E2D, 0x6587]);
+        let spec = TestFontSpec::regular(format!("Batch Sans {idx:02}"))
+            .with_variable(idx % 2 == 0)
+            .with_codepoints(cps)
+            .with_gsub_features(vec![*b"liga", *b"tnum"]);
+        fs::write(
+            lib_dir.join(format!("batch_{idx:02}.ttf")),
+            build_ttf(&spec),
+        )
+        .unwrap();
+    }
+
+    // Multi-face TTC (2 faces)
+    fs::write(
+        lib_dir.join("multi_collection.ttc"),
+        build_ttc(&[
+            TestFontSpec::regular("Parallel TTC").with_style("Regular", 400, false),
+            TestFontSpec::regular("Parallel TTC").with_style("Bold", 700, false),
+        ]),
+    )
+    .unwrap();
+
+    // WOFF1 compressed font
+    fs::write(
+        lib_dir.join("compressed_web.woff"),
+        build_woff1(&TestFontSpec::regular("Parallel WOFF")),
+    )
+    .unwrap();
+
+    // Legacy Windows GBK + mislabelled Mac Roman GBK fonts
+    let (gbk_win_bytes, _, _) = encoding_rs::GBK.encode("并行方正体");
+    fs::write(
+        lib_dir.join("legacy_win_gbk.ttf"),
+        build_ttf(
+            &TestFontSpec::regular("Parallel Win GBK").with_gbk_win_family(gbk_win_bytes.to_vec()),
+        ),
+    )
+    .unwrap();
+
+    let (gbk_mac_bytes, _, _) = encoding_rs::GBK.encode("并行思源黑");
+    fs::write(
+        lib_dir.join("legacy_mac_gbk.ttf"),
+        build_ttf(
+            &TestFontSpec::regular("Parallel Mac GBK")
+                .with_gbk_mac_mislabelled_family(gbk_mac_bytes.to_vec()),
+        ),
+    )
+    .unwrap();
+
+    // 2 corrupt files
+    fs::write(lib_dir.join("corrupt_a.ttf"), b"not-a-font-a").unwrap();
+    fs::write(lib_dir.join("corrupt_b.otf"), b"not-a-font-b").unwrap();
+
+    let pool = StateDbPool::open(&tmp.path().join("state.db")).unwrap();
+    let sources = vec![ScanSourceDir {
+        source: Source::Library,
+        path: lib_dir.clone(),
+    }];
+
+    let mut progress_events: Vec<ScanProgress> = Vec::new();
+    let report = scan_sources_pooled_with_progress(&pool, &sources, &HashSet::new(), |prog| {
+        progress_events.push(prog);
+    })
+    .unwrap();
+
+    assert_eq!(report.total_files, 40);
+    assert_eq!(report.parsed_files, 38);
+    assert_eq!(report.cached_files, 0);
+    assert_eq!(report.removed_files, 0);
+    assert_eq!(report.total_families, 38);
+    assert_eq!(report.total_faces, 39); // 37 single-face + 1 two-face TTC
+    assert_eq!(report.errors.len(), 2);
+
+    // Progress contract: non-empty, constant total_files == 40, monotonically non-decreasing processed_files,
+    // final processed_files == total_files, and >= 2 batch_committed notifications for 38 parsed files.
+    assert!(!progress_events.is_empty());
+    for ev in &progress_events {
+        assert_eq!(ev.total_files, 40);
+        assert!(ev.processed_files <= ev.total_files);
+    }
+    for pair in progress_events.windows(2) {
+        assert!(
+            pair[0].processed_files <= pair[1].processed_files,
+            "processed_files must be monotonically non-decreasing: {:?} -> {:?}",
+            pair[0],
+            pair[1]
+        );
+        assert!(pair[0].parsed_files <= pair[1].parsed_files);
+    }
+    assert_eq!(progress_events.last().unwrap().processed_files, 40);
+    let committed_batches = progress_events.iter().filter(|p| p.batch_committed).count();
+    assert!(
+        committed_batches >= 2,
+        "expected >= 2 batch commits for 38 parsed files, got {committed_batches}"
+    );
+
+    // Whole-file SHA-256 must be skipped during scan (`file_hash` is None on all scanned files).
+    let cached_map = pool.with_read(|db| db.get_cached_scan_files()).unwrap();
+    assert_eq!(cached_map.len(), 38);
+    for meta in cached_map.values() {
+        assert!(
+            meta.file_hash.is_none(),
+            "scanner must skip whole-file SHA-256 computation for {}",
+            meta.normalized_path
+        );
+    }
+
+    // Verify TTC, WOFF1, GBK localized names, OpenType features, and CJK cmap_ranges all parsed accurately.
+    let (all_fams, total) = pool
+        .with_read(|db| db.list_families(&FamilyFilter::default(), 200, 0))
+        .unwrap();
+    assert_eq!(total, 38);
+    let ttc_fam = all_fams
+        .iter()
+        .find(|f| f.family == "Parallel TTC")
+        .unwrap();
+    assert_eq!(ttc_fam.face_count, 2);
+
+    let win_gbk = all_fams
+        .iter()
+        .find(|f| f.family == "Parallel Win GBK")
+        .unwrap();
+    assert_eq!(win_gbk.localized_family.as_deref(), Some("并行方正体"));
+
+    let mac_gbk = all_fams
+        .iter()
+        .find(|f| f.family == "Parallel Mac GBK")
+        .unwrap();
+    assert_eq!(mac_gbk.localized_family.as_deref(), Some("并行思源黑"));
+
+    let feat_filter = FamilyFilter {
+        contains_chars: Some("中文".into()),
+        opentype_feature: Some("tnum".into()),
+        ..Default::default()
+    };
+    let (_, feat_total) = pool
+        .with_read(|db| db.list_families(&feat_filter, 200, 0))
+        .unwrap();
+    assert_eq!(feat_total, 34);
 }

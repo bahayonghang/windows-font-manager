@@ -5,13 +5,16 @@ use std::sync::Arc;
 
 use font_core::model::LanguagePref;
 use font_core::query::SortOrder;
+use font_core::scanner::ScanProgress;
 use gpui_kit::component::h_flex;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::slider::{Slider, SliderState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::i18n::{StrKey, fmt_compare_button, fmt_filter_button, fmt_sort_button, tr};
+use crate::i18n::{
+    StrKey, fmt_compare_button, fmt_filter_button, fmt_scan_progress, fmt_sort_button, tr,
+};
 use crate::shell::AppShell;
 use crate::theme::{self, SPACE_MD, SPACE_SM, SPACE_XL, TypeScale, UiTheme};
 use crate::views::ViewMode;
@@ -28,6 +31,7 @@ pub fn render_toolbar(
     preview_size: f32,
     view_mode: ViewMode,
     scanning: bool,
+    scan_progress: Option<ScanProgress>,
     active_filter_count: usize,
     filter_open: bool,
     sort_order: SortOrder,
@@ -99,7 +103,7 @@ pub fn render_toolbar(
             lang,
             cx,
         ))
-        .child(render_rescan_button(scanning, lang, cx))
+        .child(render_rescan_button(scanning, scan_progress, lang, cx))
         .child(render_view_switch(view_mode, lang, cx))
 }
 
@@ -251,21 +255,26 @@ fn render_sort_button(
 
 fn render_rescan_button(
     scanning: bool,
+    scan_progress: Option<ScanProgress>,
     lang: LanguagePref,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
     let t = cx.global::<UiTheme>().tokens;
     let hover = t.hover.color();
+    let tnum = theme::tnum_features();
     let label = if scanning {
-        tr(lang, StrKey::ToolbarScanning)
+        let (processed, total) = scan_progress
+            .map(|p| (p.processed_files, p.total_files))
+            .unwrap_or((0, 0));
+        fmt_scan_progress(lang, processed, total)
     } else {
-        tr(lang, StrKey::ToolbarRescan)
+        tr(lang, StrKey::ToolbarRescan).to_owned()
     };
 
     div()
         .id("btn-rescan")
         .accessibility_id("btn-rescan")
-        .aria_label(label)
+        .aria_label(label.clone())
         .h(px(30.))
         .px(px(SPACE_MD))
         .flex()
@@ -275,7 +284,9 @@ fn render_rescan_button(
         .bg(t.tile_bg.color())
         .border_1()
         .border_color(t.border.color())
+        .shadow_none()
         .type_body()
+        .font_features(tnum)
         .text_color(if scanning {
             t.muted.color()
         } else {

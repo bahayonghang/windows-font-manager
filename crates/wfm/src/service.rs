@@ -26,7 +26,9 @@ use font_core::model::{
 use font_core::paths::{DataRoot, PathError, normalize_path_key};
 use font_core::query::{QueryParseError, ScopeCounts};
 use font_core::raster::RasterError;
-use font_core::scanner::{ScanFailure, ScanSourceDir, scan_sources_pooled};
+use font_core::scanner::{
+    ScanFailure, ScanProgress, ScanSourceDir, scan_sources_pooled_with_progress,
+};
 use font_core::snapshot::{
     ApplySnapshotResult, CollectionApplyResult, SnapshotApplyMode, SnapshotError, SnapshotList,
     SnapshotSummary, TakeSnapshotResult,
@@ -369,6 +371,15 @@ impl FontService {
 
     /// Run an incremental scan across configured sources and persist changes to SQLite.
     pub fn scan(&self) -> Result<ScanReport, ServiceError> {
+        self.scan_with_progress(|_| {})
+    }
+
+    /// Run an incremental scan across configured sources while streaming real-time [`ScanProgress`]
+    /// notifications (`processed_files` monotonically non-decreasing to `total_files`).
+    pub fn scan_with_progress(
+        &self,
+        on_progress: impl FnMut(ScanProgress),
+    ) -> Result<ScanReport, ServiceError> {
         let sources = match &self.custom_sources {
             Some(custom) => custom.clone(),
             None => {
@@ -377,7 +388,12 @@ impl FontService {
             }
         };
         let active_keys = self.activator.active_face_keys()?;
-        Ok(scan_sources_pooled(&self.db, &sources, &active_keys)?)
+        Ok(scan_sources_pooled_with_progress(
+            &self.db,
+            &sources,
+            &active_keys,
+            on_progress,
+        )?)
     }
 
     /// Return a paginated, slim listing of **Families** with face-level **LicenseCoverage**.
