@@ -5,7 +5,7 @@
 //! supports per-column Remove, a quick Add picker when `< 4` families are pinned, and 1-click
 //! "返回列表".
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use font_core::activator::ActivationMode;
 use font_core::curation::normalize_family_key;
@@ -15,7 +15,6 @@ use font_core::raster::{DEFAULT_CJK_PREVIEW_TEXT, DEFAULT_LATIN_PREVIEW_TEXT};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use wfm::FontService;
 
 use crate::i18n::{
     StrKey, fmt_compare_faces_active, fmt_compare_header, fmt_compare_subtitle,
@@ -46,6 +45,8 @@ pub struct CompareState {
     pub active: bool,
     pub families: Vec<String>,
     cached_details: HashMap<String, FamilyDetail>,
+    in_flight: HashSet<String>,
+    cache_gen: u64,
 }
 
 impl CompareState {
@@ -67,6 +68,7 @@ impl CompareState {
         {
             self.families.remove(pos);
             self.cached_details.remove(&key);
+            self.in_flight.remove(&key);
             return CompareToggleOutcome::Removed;
         }
         if self.families.len() >= MAX_COMPARE_FAMILIES {
@@ -96,6 +98,7 @@ impl CompareState {
         {
             self.families.remove(pos);
             self.cached_details.remove(&key);
+            self.in_flight.remove(&key);
             true
         } else {
             false
@@ -105,30 +108,58 @@ impl CompareState {
     pub fn clear(&mut self) {
         self.families.clear();
         self.cached_details.clear();
+        self.in_flight.clear();
     }
 
     pub fn invalidate_cache(&mut self) {
+        self.cache_gen = self.cache_gen.wrapping_add(1);
         self.cached_details.clear();
+        self.in_flight.clear();
     }
 
-    /// Resolve cached [`FamilyDetail`] for each pinned family via `FontService`.
-    pub fn resolve_details(&mut self, service: Option<&FontService>) -> Vec<FamilyDetail> {
-        let Some(svc) = service else {
-            return Vec::new();
-        };
+    /// Return already-cached [`FamilyDetail`] items in pinned order without querying SQLite.
+    pub fn cached_details_snapshot(&self) -> Vec<FamilyDetail> {
         let mut resolved = Vec::with_capacity(self.families.len());
         for fam in &self.families {
             let key = normalize_family_key(fam);
-            if !self.cached_details.contains_key(&key)
-                && let Ok(detail) = svc.get_family_detail(fam, false)
-            {
-                self.cached_details.insert(key.clone(), detail);
-            }
             if let Some(detail) = self.cached_details.get(&key) {
                 resolved.push(detail.clone());
             }
         }
         resolved
+    }
+
+    /// Claim asynchronous background detail fetches for any pinned families not yet cached.
+    pub fn take_missing_fetches(&mut self) -> Vec<(u64, String)> {
+        let mut missing = Vec::new();
+        for fam in &self.families {
+            let key = normalize_family_key(fam);
+            if !self.cached_details.contains_key(&key) && self.in_flight.insert(key) {
+                missing.push((self.cache_gen, fam.clone()));
+            }
+        }
+        missing
+    }
+
+    /// Apply asynchronously loaded [`FamilyDetail`] entries if `req_gen` matches `cache_gen`.
+    pub fn apply_loaded_detail(
+        &mut self,
+        req_gen: u64,
+        family_name: &str,
+        detail: Option<FamilyDetail>,
+    ) -> bool {
+        if req_gen != self.cache_gen {
+            return false;
+        }
+        let key = normalize_family_key(family_name);
+        self.in_flight.remove(&key);
+        if let Some(d) = detail
+            && self.contains(family_name)
+        {
+            self.cached_details.insert(key, d);
+            return true;
+        }
+        false
     }
 }
 
@@ -138,8 +169,38 @@ pub fn render_compare_view(
     window: &Window,
     cx: &mut Context<AppShell>,
 ) -> AnyElement {
-    let svc = shell.service_arc();
-    let details = shell.compare_state.resolve_details(svc.as_deref());
+    if let Some(svc) = shell.service_arc() {
+        let pending = shell.compare_state.take_missing_fetches();
+        if !pending.is_empty() {
+            cx.spawn(async move |this, cx| {
+                let loaded = cx
+                    .background_executor()
+                    .spawn(async move {
+                        pending
+                            .into_iter()
+                            .map(|(req_gen, fam)| {
+                                let detail = svc.get_family_detail(&fam, false).ok();
+                                (req_gen, fam, detail)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .await;
+                let _ = this.update(cx, |shell, cx| {
+                    let mut changed = false;
+                    for (req_gen, fam, detail) in loaded {
+                        changed |= shell
+                            .compare_state
+                            .apply_loaded_detail(req_gen, &fam, detail);
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+    let details = shell.compare_state.cached_details_snapshot();
     let pinned_count = shell.compare_state.count();
     let preview_size = shell.preview_size();
     let dpi = window.scale_factor();

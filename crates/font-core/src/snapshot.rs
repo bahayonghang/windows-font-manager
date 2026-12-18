@@ -171,6 +171,46 @@ pub fn normalize_snapshot_id(name: &str) -> Result<(String, String), SnapshotErr
     Ok((trimmed.to_lowercase(), trimmed.to_owned()))
 }
 
+/// Serialize a [`SnapshotSummary`] to a portable JSON file on disk without holding any DB lock.
+pub fn write_snapshot_export_file(
+    snap: &SnapshotSummary,
+    path: &Path,
+) -> Result<(), SnapshotError> {
+    let export = SnapshotExportFile {
+        schema_version: SNAPSHOT_EXPORT_SCHEMA_VERSION,
+        name: snap.name.clone(),
+        is_safety: snap.is_safety,
+        created_at: snap.created_at.clone(),
+        description: snap.description.clone(),
+        faces: snap.faces.clone().unwrap_or_default(),
+    };
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|source| SnapshotError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    let json = serde_json::to_string_pretty(&export)
+        .map_err(|e| SnapshotError::InvalidFormat(e.to_string()))?;
+    fs::write(path, json).map_err(|source| SnapshotError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(())
+}
+
+/// Read and parse a [`SnapshotExportFile`] from disk without holding any DB lock.
+pub fn read_snapshot_export_file(path: &Path) -> Result<SnapshotExportFile, SnapshotError> {
+    let raw = fs::read_to_string(path).map_err(|source| SnapshotError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    serde_json::from_str(&raw)
+        .map_err(|e| SnapshotError::InvalidFormat(format!("malformed snapshot JSON: {e}")))
+}
+
 impl StateDb {
     fn snapshot_not_found_error(&self, requested: &str) -> Result<SnapshotError, SnapshotError> {
         let mut stmt = self.conn.prepare(
@@ -539,28 +579,7 @@ impl StateDb {
         path: &Path,
     ) -> Result<SnapshotSummary, SnapshotError> {
         let snap = self.get_snapshot(name)?;
-        let export = SnapshotExportFile {
-            schema_version: SNAPSHOT_EXPORT_SCHEMA_VERSION,
-            name: snap.name.clone(),
-            is_safety: snap.is_safety,
-            created_at: snap.created_at.clone(),
-            description: snap.description.clone(),
-            faces: snap.faces.clone().unwrap_or_default(),
-        };
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).map_err(|source| SnapshotError::Io {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-        }
-        let json = serde_json::to_string_pretty(&export)
-            .map_err(|e| SnapshotError::InvalidFormat(e.to_string()))?;
-        fs::write(path, json).map_err(|source| SnapshotError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        write_snapshot_export_file(&snap, path)?;
         Ok(snap)
     }
 
@@ -569,12 +588,7 @@ impl StateDb {
         &mut self,
         path: &Path,
     ) -> Result<TakeSnapshotResult, SnapshotError> {
-        let raw = fs::read_to_string(path).map_err(|source| SnapshotError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        let parsed: SnapshotExportFile = serde_json::from_str(&raw)
-            .map_err(|e| SnapshotError::InvalidFormat(format!("malformed snapshot JSON: {e}")))?;
+        let parsed = read_snapshot_export_file(path)?;
         self.save_snapshot_entries(
             &parsed.name,
             &parsed.faces,

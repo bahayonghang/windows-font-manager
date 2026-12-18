@@ -3,7 +3,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use font_core::activator::{
     ActivationMode, ActivationTarget, FontActivator, is_protected_target, is_system_font_path,
@@ -11,12 +10,13 @@ use font_core::activator::{
 use font_core::curation::{
     CollectionRecord, CurationError, CurationList, FamilyCuration, TagRecord,
 };
-use font_core::db::{FaceFilter, StateDb};
+use font_core::db::{FaceFilter, StateDbPool};
 use font_core::model::{FaceId, FontFormat, Source, TagColorKey};
 use font_core::paths::normalize_path_key;
 use font_core::snapshot::{
     ApplySnapshotResult, CollectionApplyResult, SAFETY_DEACTIVATE_THRESHOLD, SnapshotApplyMode,
     SnapshotFaceEntry, SnapshotList, SnapshotSummary, TakeSnapshotResult,
+    read_snapshot_export_file, write_snapshot_export_file,
 };
 use serde::{Deserialize, Serialize};
 
@@ -68,7 +68,7 @@ impl LiveActiveFace {
 
 /// Inspect live activator paths + DB `faces` to enumerate all currently active non-system faces.
 fn collect_live_active_non_system_faces(
-    db: &StateDb,
+    db_pool: &StateDbPool,
     activator: &dyn FontActivator,
 ) -> Result<Vec<LiveActiveFace>, ServiceError> {
     let persistent_paths = activator.list_active_persistent_paths()?;
@@ -90,7 +90,9 @@ fn collect_live_active_non_system_faces(
         }
     }
 
-    let (all_faces, _) = db.list_faces(&FaceFilter::default(), usize::MAX, 0)?;
+    let (all_faces, _) = db_pool.with_read(|db| {
+        Ok::<_, ServiceError>(db.list_faces(&FaceFilter::default(), usize::MAX, 0)?)
+    })?;
     let mut active_faces = Vec::new();
     let mut matched_paths: HashSet<String> = HashSet::new();
 
@@ -160,7 +162,7 @@ fn collect_live_active_non_system_faces(
 
 /// Apply a batched [`CurationSetRequest`] atomically across tags, collections, and family curation.
 pub(crate) fn apply_curation_set(
-    db_mutex: &Mutex<StateDb>,
+    db_pool: &StateDbPool,
     req: &CurationSetRequest,
 ) -> Result<CurationSetResult, ServiceError> {
     let needs_family = req.favorite.is_some()
@@ -184,127 +186,128 @@ pub(crate) fn apply_curation_set(
         )));
     }
 
-    let mut db = db_mutex.lock().map_err(|_| ServiceError::LockPoisoned)?;
+    db_pool.with_write(|db| {
+        let mut created_tags = Vec::new();
+        for (tag_name, color_key) in &req.create_tags {
+            created_tags.push(db.create_tag(tag_name, *color_key)?);
+        }
 
-    let mut created_tags = Vec::new();
-    for (tag_name, color_key) in &req.create_tags {
-        created_tags.push(db.create_tag(tag_name, *color_key)?);
-    }
+        let mut created_collections = Vec::new();
+        for col_name in &req.create_collections {
+            created_collections.push(db.create_collection(col_name, None)?);
+        }
 
-    let mut created_collections = Vec::new();
-    for col_name in &req.create_collections {
-        created_collections.push(db.create_collection(col_name, None)?);
-    }
+        let family_result = if let Some(ref fam) = req.family {
+            if let Some(fav) = req.favorite {
+                db.set_favorite(fam, fav)?;
+            }
+            if let Some(rating) = req.rating {
+                db.set_rating(fam, rating)?;
+            }
+            if let Some(ref note) = req.note {
+                db.set_note(fam, note)?;
+            }
+            for tag in &req.add_tags {
+                db.attach_tag(fam, tag)?;
+            }
+            for tag in &req.remove_tags {
+                db.detach_tag(fam, tag)?;
+            }
+            for col in &req.add_collections {
+                db.add_to_collection(col, fam)?;
+            }
+            for col in &req.remove_collections {
+                db.remove_from_collection(col, fam)?;
+            }
+            Some(db.get_family_curation(fam)?)
+        } else {
+            None
+        };
 
-    let family_result = if let Some(ref fam) = req.family {
-        if let Some(fav) = req.favorite {
-            db.set_favorite(fam, fav)?;
-        }
-        if let Some(rating) = req.rating {
-            db.set_rating(fam, rating)?;
-        }
-        if let Some(ref note) = req.note {
-            db.set_note(fam, note)?;
-        }
-        for tag in &req.add_tags {
-            db.attach_tag(fam, tag)?;
-        }
-        for tag in &req.remove_tags {
-            db.detach_tag(fam, tag)?;
-        }
-        for col in &req.add_collections {
-            db.add_to_collection(col, fam)?;
-        }
-        for col in &req.remove_collections {
-            db.remove_from_collection(col, fam)?;
-        }
-        Some(db.get_family_curation(fam)?)
-    } else {
-        None
-    };
-
-    Ok(CurationSetResult {
-        family: family_result,
-        created_tags,
-        created_collections,
+        Ok(CurationSetResult {
+            family: family_result,
+            created_tags,
+            created_collections,
+        })
     })
 }
 
 /// Read slim (`full == false`) or expanded (`full == true`) curation overview.
 pub(crate) fn list_curation(
-    db_mutex: &Mutex<StateDb>,
+    db_pool: &StateDbPool,
     full: bool,
 ) -> Result<CurationList, ServiceError> {
-    let db = db_mutex.lock().map_err(|_| ServiceError::LockPoisoned)?;
-    Ok(db.list_curation(full)?)
+    db_pool.with_read(|db| Ok(db.list_curation(full)?))
 }
 
 /// Take a full (live active non-system faces) or partial (`families == Some(list)`) **Snapshot**.
 pub(crate) fn take_snapshot(
-    db_mutex: &Mutex<StateDb>,
+    db_pool: &StateDbPool,
     activator: &dyn FontActivator,
     name: &str,
     families: Option<&[String]>,
     description: Option<&str>,
 ) -> Result<TakeSnapshotResult, ServiceError> {
-    if let Some(list) = families {
-        let mut db = db_mutex.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        return Ok(db.take_snapshot(name, Some(list), description)?);
-    }
-
-    let entries: Vec<SnapshotFaceEntry> = {
-        let db = db_mutex.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        collect_live_active_non_system_faces(&db, activator)?
+    let entries: Vec<SnapshotFaceEntry> = match families {
+        Some(list) => db_pool.with_read(|db| {
+            Ok::<_, ServiceError>(db.collect_non_system_faces_for_families(list)?)
+        })?,
+        None => collect_live_active_non_system_faces(db_pool, activator)?
             .into_iter()
             .map(|f| f.to_snapshot_entry())
-            .collect()
+            .collect(),
     };
-    let mut db = db_mutex.lock().map_err(|_| ServiceError::LockPoisoned)?;
-    Ok(db.save_snapshot_entries(name, &entries, description, false)?)
+    db_pool.with_write(|db| Ok(db.save_snapshot_entries(name, &entries, description, false)?))
 }
 
 /// List stored **Snapshots** (`full == false` omits `faces`; `full == true` includes exact `FaceId`s).
 pub(crate) fn list_snapshots(
-    db_mutex: &Mutex<StateDb>,
+    db_pool: &StateDbPool,
     full: bool,
 ) -> Result<SnapshotList, ServiceError> {
-    let db = db_mutex.lock().map_err(|_| ServiceError::LockPoisoned)?;
-    Ok(db.list_snapshots(full)?)
+    db_pool.with_read(|db| Ok(db.list_snapshots(full)?))
 }
 
 /// Delete a **Snapshot** by name.
 pub(crate) fn delete_snapshot(
-    db_mutex: &Mutex<StateDb>,
+    db_pool: &StateDbPool,
     name: &str,
 ) -> Result<SnapshotSummary, ServiceError> {
-    let mut db = db_mutex.lock().map_err(|_| ServiceError::LockPoisoned)?;
-    Ok(db.delete_snapshot(name)?)
+    db_pool.with_write(|db| Ok(db.delete_snapshot(name)?))
 }
 
-/// Export a **Snapshot** to a JSON file.
+/// Export a **Snapshot** to a JSON file without holding any DB lock during disk I/O.
 pub(crate) fn export_snapshot_json(
-    db_mutex: &Mutex<StateDb>,
+    db_pool: &StateDbPool,
     name: &str,
     path: &Path,
 ) -> Result<SnapshotSummary, ServiceError> {
-    let db = db_mutex.lock().map_err(|_| ServiceError::LockPoisoned)?;
-    Ok(db.export_snapshot_json(name, path)?)
+    let snap = db_pool.with_read(|db| Ok::<_, ServiceError>(db.get_snapshot(name)?))?;
+    write_snapshot_export_file(&snap, path)?;
+    Ok(snap)
 }
 
-/// Import a **Snapshot** from a JSON file.
+/// Import a **Snapshot** from a JSON file, parsing disk JSON outside the writer lock.
 pub(crate) fn import_snapshot_json(
-    db_mutex: &Mutex<StateDb>,
+    db_pool: &StateDbPool,
     path: &Path,
 ) -> Result<TakeSnapshotResult, ServiceError> {
-    let mut db = db_mutex.lock().map_err(|_| ServiceError::LockPoisoned)?;
-    Ok(db.import_snapshot_json(path)?)
+    let parsed = read_snapshot_export_file(path)?;
+    db_pool.with_write(|db| {
+        Ok(db.save_snapshot_entries(
+            &parsed.name,
+            &parsed.faces,
+            parsed.description.as_deref(),
+            parsed.is_safety,
+        )?)
+    })
 }
 
 /// Estimate how many currently active non-system faces a Snapshot application would deactivate.
 ///
 /// Used for L2 bulk-deactivation gating (`>= 5` faces in `Switch` mode) prior to mutating state.
 pub(crate) fn estimate_snapshot_deactivation_count(
-    db_mutex: &Mutex<StateDb>,
+    db_pool: &StateDbPool,
     activator: &dyn FontActivator,
     name: &str,
     mode: SnapshotApplyMode,
@@ -312,12 +315,8 @@ pub(crate) fn estimate_snapshot_deactivation_count(
     if mode != SnapshotApplyMode::Switch {
         return Ok(0);
     }
-    let (snapshot, live_active) = {
-        let db = db_mutex.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        let snapshot = db.get_snapshot(name)?;
-        let live_active = collect_live_active_non_system_faces(&db, activator)?;
-        (snapshot, live_active)
-    };
+    let snapshot = db_pool.with_read(|db| Ok::<_, ServiceError>(db.get_snapshot(name)?))?;
+    let live_active = collect_live_active_non_system_faces(db_pool, activator)?;
     let snap_faces = snapshot.faces.unwrap_or_default();
     let mut target_face_keys: HashSet<(String, u32)> = HashSet::new();
     let mut target_path_keys: HashSet<String> = HashSet::new();
@@ -345,16 +344,15 @@ pub(crate) fn estimate_snapshot_deactivation_count(
 ///   any currently active non-system face will be deactivated.
 /// - Records missing files on disk under `missing_files` without aborting the rest.
 pub(crate) fn apply_snapshot(
-    db_mutex: &Mutex<StateDb>,
+    db_pool: &StateDbPool,
     activator: &dyn FontActivator,
     name: &str,
     mode: SnapshotApplyMode,
     auto_safety_snapshot: bool,
 ) -> Result<ApplySnapshotResult, ServiceError> {
-    let (snapshot, live_active, indexed_by_key) = {
-        let db = db_mutex.lock().map_err(|_| ServiceError::LockPoisoned)?;
+    let live_active = collect_live_active_non_system_faces(db_pool, activator)?;
+    let (snapshot, indexed_by_key) = db_pool.with_read(|db| {
         let snapshot = db.get_snapshot(name)?;
-        let live_active = collect_live_active_non_system_faces(&db, activator)?;
         let (all_faces, _) = db.list_faces(&FaceFilter::default(), usize::MAX, 0)?;
         let mut by_key: HashMap<(String, u32), (FontFormat, Source)> = HashMap::new();
         for f in all_faces {
@@ -363,8 +361,8 @@ pub(crate) fn apply_snapshot(
                 (f.format, f.source),
             );
         }
-        (snapshot, live_active, by_key)
-    };
+        Ok::<_, ServiceError>((snapshot, by_key))
+    })?;
 
     let snap_faces = snapshot.faces.unwrap_or_default();
     let live_path_keys: HashSet<String> = live_active.iter().map(|f| f.norm_path.clone()).collect();
@@ -443,14 +441,15 @@ pub(crate) fn apply_snapshot(
             .iter()
             .map(LiveActiveFace::to_snapshot_entry)
             .collect();
-        let mut db = db_mutex.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        let safety = db.take_safety_snapshot(
-            &prior_entries,
-            Some(&format!(
-                "Automatic safety snapshot before switching to snapshot '{}'",
-                snapshot.name
-            )),
-        )?;
+        let safety = db_pool.with_write(|db| {
+            Ok::<_, ServiceError>(db.take_safety_snapshot(
+                &prior_entries,
+                Some(&format!(
+                    "Automatic safety snapshot before switching to snapshot '{}'",
+                    snapshot.name
+                )),
+            )?)
+        })?;
         safety_snapshot = Some(safety.name);
     }
 
@@ -479,8 +478,10 @@ pub(crate) fn apply_snapshot(
         result.errors.extend(r.errors);
     }
     if !result.deactivated.is_empty() {
-        let mut db = db_mutex.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        db.mark_faces_inactive(&result.deactivated)?;
+        db_pool.with_write(|db| {
+            db.mark_faces_inactive(&result.deactivated)?;
+            Ok::<_, ServiceError>(())
+        })?;
     }
 
     if !to_activate.is_empty() {
@@ -490,8 +491,10 @@ pub(crate) fn apply_snapshot(
         result.already_active.extend(r.already_active);
         result.errors.extend(r.errors);
         if !result.activated.is_empty() {
-            let mut db = db_mutex.lock().map_err(|_| ServiceError::LockPoisoned)?;
-            db.mark_faces_active(&result.activated, ActivationMode::Persistent)?;
+            db_pool.with_write(|db| {
+                db.mark_faces_active(&result.activated, ActivationMode::Persistent)?;
+                Ok::<_, ServiceError>(())
+            })?;
         }
     }
 
@@ -505,16 +508,15 @@ pub(crate) fn apply_snapshot(
 ///   currently active non-system face will be deactivated).
 /// - `Merge`: activates non-system library faces in the collection without deactivating others.
 pub(crate) fn apply_collection(
-    db_mutex: &Mutex<StateDb>,
+    db_pool: &StateDbPool,
     activator: &dyn FontActivator,
     collection_name: &str,
     mode: SnapshotApplyMode,
     auto_safety_snapshot: bool,
 ) -> Result<CollectionApplyResult, ServiceError> {
-    let (collection, resolved_targets, missing_families, live_active) = {
-        let db = db_mutex.lock().map_err(|_| ServiceError::LockPoisoned)?;
+    let live_active = collect_live_active_non_system_faces(db_pool, activator)?;
+    let (collection, resolved_targets, missing_families) = db_pool.with_read(|db| {
         let collection = db.get_collection(collection_name)?;
-        let live_active = collect_live_active_non_system_faces(&db, activator)?;
 
         let mut seen_faces: HashSet<(String, u32)> = HashSet::new();
         let mut resolved_targets = Vec::new();
@@ -536,8 +538,8 @@ pub(crate) fn apply_collection(
                 }
             }
         }
-        (collection, resolved_targets, missing_families, live_active)
-    };
+        Ok::<_, ServiceError>((collection, resolved_targets, missing_families))
+    })?;
 
     let live_path_keys: HashSet<String> = live_active.iter().map(|f| f.norm_path.clone()).collect();
     let mut target_path_keys: HashSet<String> = HashSet::new();
@@ -582,14 +584,15 @@ pub(crate) fn apply_collection(
             .iter()
             .map(LiveActiveFace::to_snapshot_entry)
             .collect();
-        let mut db = db_mutex.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        let safety = db.take_safety_snapshot(
-            &prior_entries,
-            Some(&format!(
-                "Automatic safety snapshot before switching to collection '{}'",
-                collection.name
-            )),
-        )?;
+        let safety = db_pool.with_write(|db| {
+            Ok::<_, ServiceError>(db.take_safety_snapshot(
+                &prior_entries,
+                Some(&format!(
+                    "Automatic safety snapshot before switching to collection '{}'",
+                    collection.name
+                )),
+            )?)
+        })?;
         safety_snapshot = Some(safety.name);
     }
 
@@ -619,8 +622,10 @@ pub(crate) fn apply_collection(
         result.errors.extend(r.errors);
     }
     if !result.deactivated.is_empty() {
-        let mut db = db_mutex.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        db.mark_faces_inactive(&result.deactivated)?;
+        db_pool.with_write(|db| {
+            db.mark_faces_inactive(&result.deactivated)?;
+            Ok::<_, ServiceError>(())
+        })?;
     }
 
     if !to_activate.is_empty() {
@@ -631,8 +636,10 @@ pub(crate) fn apply_collection(
         result.skipped_system.extend(r.skipped_system);
         result.errors.extend(r.errors);
         if !result.activated.is_empty() {
-            let mut db = db_mutex.lock().map_err(|_| ServiceError::LockPoisoned)?;
-            db.mark_faces_active(&result.activated, ActivationMode::Persistent)?;
+            db_pool.with_write(|db| {
+                db.mark_faces_active(&result.activated, ActivationMode::Persistent)?;
+                Ok::<_, ServiceError>(())
+            })?;
         }
     }
 
@@ -642,18 +649,14 @@ pub(crate) fn apply_collection(
 /// Capture an automatic **Safety snapshot** before a bulk deactivation of
 /// `>= SAFETY_DEACTIVATE_THRESHOLD` (5) currently-active non-system faces.
 pub(crate) fn maybe_capture_bulk_deactivate_safety_snapshot(
-    db_mutex: &Mutex<StateDb>,
+    db_pool: &StateDbPool,
     activator: &dyn FontActivator,
     targets: &[String],
 ) -> Result<Option<String>, ServiceError> {
-    let (resolved, live_active) = {
-        let db = db_mutex.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        let Ok(resolved) = resolve_targets(&db, targets) else {
-            return Ok(None);
-        };
-        let live_active = collect_live_active_non_system_faces(&db, activator)?;
-        (resolved, live_active)
+    let Ok(resolved) = resolve_targets(db_pool, targets) else {
+        return Ok(None);
     };
+    let live_active = collect_live_active_non_system_faces(db_pool, activator)?;
 
     let live_path_keys: HashSet<&str> = live_active.iter().map(|f| f.norm_path.as_str()).collect();
     let active_target_count = resolved
@@ -672,12 +675,13 @@ pub(crate) fn maybe_capture_bulk_deactivate_safety_snapshot(
         .iter()
         .map(LiveActiveFace::to_snapshot_entry)
         .collect();
-    let mut db = db_mutex.lock().map_err(|_| ServiceError::LockPoisoned)?;
-    let safety = db.take_safety_snapshot(
-        &prior_entries,
-        Some(&format!(
-            "Automatic safety snapshot before bulk deactivating {active_target_count} faces"
-        )),
-    )?;
+    let safety = db_pool.with_write(|db| {
+        Ok::<_, ServiceError>(db.take_safety_snapshot(
+            &prior_entries,
+            Some(&format!(
+                "Automatic safety snapshot before bulk deactivating {active_target_count} faces"
+            )),
+        )?)
+    })?;
     Ok(Some(safety.name))
 }

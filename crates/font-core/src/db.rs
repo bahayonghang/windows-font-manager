@@ -5,10 +5,12 @@
 //! `collection_families`), `snapshots`/`snapshot_faces`, `trash_items`, and `audit_log`.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use chrono::{DateTime, Duration, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use thiserror::Error;
 
 use crate::license::{LicenseAssessment, LicenseFaceInput, LicenseSource as DetailLicenseSource};
@@ -32,6 +34,10 @@ pub enum DbError {
     Sqlite(#[from] rusqlite::Error),
     #[error("json serialization error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("database state lock poisoned")]
+    LockPoisoned,
+    #[error("cannot write through a read-only database pool")]
+    ReadOnlyPool,
 }
 
 /// Cached file stamp used for incremental scan skips.
@@ -101,8 +107,156 @@ pub struct DbCounts {
     pub trash_count: usize,
 }
 
+const DEFAULT_MAX_IDLE_READERS: usize = 8;
+
 pub struct StateDb {
     pub(crate) conn: Connection,
+    pub(crate) readonly: bool,
+}
+
+/// RAII guard for an explicit `BEGIN IMMEDIATE` write transaction on [`StateDb`].
+///
+/// Automatically executes `ROLLBACK` on drop unless [`Self::commit`] succeeds.
+pub struct ImmediateWriteGuard<'a> {
+    db: &'a mut StateDb,
+    committed: bool,
+}
+
+impl ImmediateWriteGuard<'_> {
+    pub fn commit(mut self) -> Result<(), DbError> {
+        self.db.conn.execute_batch("COMMIT;")?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Deref for ImmediateWriteGuard<'_> {
+    type Target = StateDb;
+
+    fn deref(&self) -> &Self::Target {
+        self.db
+    }
+}
+
+impl DerefMut for ImmediateWriteGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.db
+    }
+}
+
+impl Drop for ImmediateWriteGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.db.conn.execute_batch("ROLLBACK;");
+        }
+    }
+}
+
+/// WAL-backed single-writer + concurrent read-only connection pool (`ADR-0007`, Issue #16).
+///
+/// Serializes all SQLite mutations through one exclusive writer [`StateDb`] while allowing
+/// concurrent readers (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`) to query consistent
+/// WAL snapshots without ever waiting on the writer mutex.
+pub struct StateDbPool {
+    db_path: PathBuf,
+    writer: Option<Mutex<StateDb>>,
+    readers: Mutex<Vec<StateDb>>,
+    max_idle_readers: usize,
+}
+
+/// Checked-out read-only [`StateDb`] returned to [`StateDbPool`] on drop.
+pub struct ReadDbGuard<'a> {
+    pool: &'a StateDbPool,
+    db: Option<StateDb>,
+}
+
+impl Deref for ReadDbGuard<'_> {
+    type Target = StateDb;
+
+    fn deref(&self) -> &Self::Target {
+        self.db
+            .as_ref()
+            .expect("ReadDbGuard holds an active StateDb")
+    }
+}
+
+impl Drop for ReadDbGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(db) = self.db.take()
+            && let Ok(mut idle) = self.pool.readers.lock()
+            && idle.len() < self.pool.max_idle_readers
+        {
+            idle.push(db);
+        }
+    }
+}
+
+impl StateDbPool {
+    /// Open or initialize `state.db` in WAL mode with one writer and a pre-warmed read pool.
+    pub fn open(path: &Path) -> Result<Self, DbError> {
+        let writer = StateDb::open(path)?;
+        let initial_reader = StateDb::open_readonly(path)?;
+        Ok(Self {
+            db_path: path.to_path_buf(),
+            writer: Some(Mutex::new(writer)),
+            readers: Mutex::new(vec![initial_reader]),
+            max_idle_readers: DEFAULT_MAX_IDLE_READERS,
+        })
+    }
+
+    /// Open an existing WAL-initialized `state.db` with read-only connections only (`writer: None`).
+    ///
+    /// Never opens a writable handle or runs DDL/DML migrations, so cross-process CLI and stdio MCP
+    /// read queries return immediately even while another process holds an active WAL write lock.
+    pub fn open_readonly(path: &Path) -> Result<Self, DbError> {
+        let initial_reader = StateDb::open_readonly(path)?;
+        Ok(Self {
+            db_path: path.to_path_buf(),
+            writer: None,
+            readers: Mutex::new(vec![initial_reader]),
+            max_idle_readers: DEFAULT_MAX_IDLE_READERS,
+        })
+    }
+
+    /// Check out a concurrent read-only [`StateDb`] without acquiring the writer lock.
+    pub fn read(&self) -> Result<ReadDbGuard<'_>, DbError> {
+        let cached = {
+            let mut idle = self.readers.lock().map_err(|_| DbError::LockPoisoned)?;
+            idle.pop()
+        };
+        let db = match cached {
+            Some(conn) => conn,
+            None => StateDb::open_readonly(&self.db_path)?,
+        };
+        Ok(ReadDbGuard {
+            pool: self,
+            db: Some(db),
+        })
+    }
+
+    /// Acquire exclusive access to the single writer [`StateDb`].
+    pub fn write(&self) -> Result<MutexGuard<'_, StateDb>, DbError> {
+        let writer = self.writer.as_ref().ok_or(DbError::ReadOnlyPool)?;
+        writer.lock().map_err(|_| DbError::LockPoisoned)
+    }
+
+    /// Run a read-only query closure on a concurrent WAL reader connection.
+    pub fn with_read<T, E>(&self, f: impl FnOnce(&StateDb) -> Result<T, E>) -> Result<T, E>
+    where
+        E: From<DbError>,
+    {
+        let guard = self.read()?;
+        f(&guard)
+    }
+
+    /// Run a short mutating closure on the exclusive writer connection.
+    pub fn with_write<T, E>(&self, f: impl FnOnce(&mut StateDb) -> Result<T, E>) -> Result<T, E>
+    where
+        E: From<DbError>,
+    {
+        let mut guard = self.write()?;
+        f(&mut guard)
+    }
 }
 
 impl StateDb {
@@ -110,14 +264,89 @@ impl StateDb {
     pub fn open(path: &Path) -> Result<Self, DbError> {
         let conn = Connection::open(path)?;
         conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
+            "PRAGMA synchronous = NORMAL;
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
-        let db = Self { conn };
-        db.migrate()?;
+        let mode: String = conn.query_row("PRAGMA journal_mode;", [], |row| row.get(0))?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            let _: String = conn.query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))?;
+        }
+        let db = Self {
+            conn,
+            readonly: false,
+        };
+        if !db.is_full_schema_ready() {
+            db.migrate()?;
+            db.ensure_trash_schema()?;
+            db.ensure_audit_schema()?;
+            db.mark_full_schema_ready()?;
+        }
         Ok(db)
+    }
+
+    fn is_full_schema_ready(&self) -> bool {
+        let has_meta: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(false);
+        if !has_meta {
+            return false;
+        }
+        let expected = format!("v{SCHEMA_VERSION}-full");
+        self.conn
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key = 'full_schema_ready'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some_and(|v| v == expected)
+    }
+
+    fn mark_full_schema_ready(&self) -> Result<(), DbError> {
+        let expected = format!("v{SCHEMA_VERSION}-full");
+        self.conn.execute(
+            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('full_schema_ready', ?1)",
+            params![expected],
+        )?;
+        Ok(())
+    }
+
+    /// Open an existing WAL-initialized `state.db` in strict read-only mode
+    /// (`SQLITE_OPEN_READ_ONLY` + `PRAGMA busy_timeout = 5000` + `PRAGMA query_only = ON`).
+    pub fn open_readonly(path: &Path) -> Result<Self, DbError> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)?;
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA query_only = ON;",
+        )?;
+        Ok(Self {
+            conn,
+            readonly: true,
+        })
+    }
+
+    /// Whether this handle was opened in strict read-only mode.
+    pub fn is_readonly(&self) -> bool {
+        self.readonly
+    }
+
+    /// Acquire SQLite's WAL writer lock immediately (`BEGIN IMMEDIATE`), rolling back on drop
+    /// unless [`ImmediateWriteGuard::commit`] is called.
+    pub fn begin_immediate(&mut self) -> Result<ImmediateWriteGuard<'_>, DbError> {
+        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+        Ok(ImmediateWriteGuard {
+            db: self,
+            committed: false,
+        })
     }
 
     /// Return the active SQLite `journal_mode` pragma value (expected `"wal"`).
@@ -328,6 +557,43 @@ impl StateDb {
         )?;
         Ok(())
     }
+}
+
+/// Extended cached file snapshot loaded once on a read connection for zero-write incremental scanning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedScanFile {
+    pub normalized_path: String,
+    pub mtime_secs: i64,
+    pub mtime_nanos: u32,
+    pub file_size: u64,
+    pub source: Source,
+    pub file_hash: Option<String>,
+    pub face_count: usize,
+    pub all_active: bool,
+    pub any_active: bool,
+    pub all_faces_match_source: bool,
+    pub families: Vec<String>,
+}
+
+impl CachedScanFile {
+    /// Whether `font_files.source` and every indexed face's `(source, active)` already match `(source, active)`.
+    pub fn matches_source_and_active(&self, source: Source, active: bool) -> bool {
+        if self.source != source || !self.all_faces_match_source {
+            return false;
+        }
+        if active {
+            self.all_active
+        } else {
+            !self.any_active
+        }
+    }
+}
+
+impl StateDb {
+    /// Cumulative count of rows inserted, modified, or deleted on this SQLite connection.
+    pub fn total_changes(&self) -> u64 {
+        self.conn.total_changes()
+    }
 
     /// Fetch cached file stamps keyed by `normalized_path` for incremental scanning.
     pub fn get_cached_files(&self) -> Result<HashMap<String, CachedFileMeta>, DbError> {
@@ -356,6 +622,73 @@ impl StateDb {
         Ok(out)
     }
 
+    /// Fetch cached file stamps together with aggregated face activation state and family membership
+    /// in a single read-only pass so unchanged warm files require zero SQLite writes.
+    pub fn get_cached_scan_files(&self) -> Result<HashMap<String, CachedScanFile>, DbError> {
+        let mut out = HashMap::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT normalized_path, mtime_secs, mtime_nanos, file_size, source, file_hash FROM font_files",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let normalized_path: String = row.get(0)?;
+                let mtime_secs: i64 = row.get(1)?;
+                let mtime_nanos: i64 = row.get(2)?;
+                let file_size: i64 = row.get(3)?;
+                let source_str: String = row.get(4)?;
+                let file_hash: Option<String> = row.get(5)?;
+                Ok(CachedScanFile {
+                    normalized_path,
+                    mtime_secs,
+                    mtime_nanos: mtime_nanos.max(0) as u32,
+                    file_size: file_size.max(0) as u64,
+                    source: Source::parse(&source_str).unwrap_or(Source::Library),
+                    file_hash,
+                    face_count: 0,
+                    all_active: true,
+                    any_active: false,
+                    all_faces_match_source: true,
+                    families: Vec::new(),
+                })
+            })?;
+            for row in rows {
+                let entry = row?;
+                out.insert(entry.normalized_path.clone(), entry);
+            }
+        }
+
+        if !out.is_empty() {
+            let mut face_stmt = self
+                .conn
+                .prepare("SELECT normalized_path, source, active, family FROM faces")?;
+            let face_rows = face_stmt.query_map([], |row| {
+                let norm: String = row.get(0)?;
+                let src_str: String = row.get(1)?;
+                let active_int: i32 = row.get(2)?;
+                let family: String = row.get(3)?;
+                Ok((
+                    norm,
+                    Source::parse(&src_str).unwrap_or(Source::Library),
+                    active_int != 0,
+                    family,
+                ))
+            })?;
+            for row in face_rows {
+                let (norm, face_src, face_active, family) = row?;
+                if let Some(entry) = out.get_mut(&norm) {
+                    entry.face_count += 1;
+                    entry.all_active &= face_active;
+                    entry.any_active |= face_active;
+                    entry.all_faces_match_source &= face_src == entry.source;
+                    if !entry.families.contains(&family) {
+                        entry.families.push(family);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Update active flag for all cached faces of a file when cache hits without re-parsing.
     pub fn update_file_active_state(
         &mut self,
@@ -374,47 +707,74 @@ impl StateDb {
         Ok(())
     }
 
+    /// Batch-update active flags and sources for cached files inside a single short transaction.
+    pub fn batch_update_file_active_states(
+        &mut self,
+        updates: &[(String, Source, bool)],
+    ) -> Result<(), DbError> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut upd_faces =
+                tx.prepare("UPDATE faces SET active = ?1, source = ?2 WHERE normalized_path = ?3")?;
+            let mut upd_files =
+                tx.prepare("UPDATE font_files SET source = ?1 WHERE normalized_path = ?2")?;
+            for (normalized_path, source, active) in updates {
+                let src = source.as_str();
+                upd_faces.execute(params![i32::from(*active), src, normalized_path])?;
+                upd_files.execute(params![src, normalized_path])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Insert or replace a scanned file record and all its parsed faces atomically.
     pub fn upsert_file_and_faces(
         &mut self,
         file: &ScannedFileRecord,
         faces: &[Face],
     ) -> Result<(), DbError> {
+        self.upsert_files_and_faces_iter(std::iter::once((file, faces)))
+    }
+
+    /// Insert or replace a batch of scanned file records and their parsed faces inside a single
+    /// short transaction, preparing SQL statements once across the entire batch.
+    pub fn batch_upsert_files_and_faces(
+        &mut self,
+        batch: &[(ScannedFileRecord, Vec<Face>)],
+    ) -> Result<(), DbError> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        self.upsert_files_and_faces_iter(batch.iter().map(|(file, faces)| (file, faces.as_slice())))
+    }
+
+    fn upsert_files_and_faces_iter<'a>(
+        &mut self,
+        items: impl IntoIterator<Item = (&'a ScannedFileRecord, &'a [Face])>,
+    ) -> Result<(), DbError> {
         let now = chrono::Utc::now().to_rfc3339();
         let tx = self.conn.transaction()?;
-        tx.execute(
-            "INSERT INTO font_files (
-                normalized_path, original_path, source, format,
-                mtime_secs, mtime_nanos, file_size, file_hash, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-            ON CONFLICT(normalized_path) DO UPDATE SET
-                original_path = excluded.original_path,
-                source = excluded.source,
-                format = excluded.format,
-                mtime_secs = excluded.mtime_secs,
-                mtime_nanos = excluded.mtime_nanos,
-                file_size = excluded.file_size,
-                file_hash = excluded.file_hash,
-                updated_at = excluded.updated_at",
-            params![
-                file.normalized_path,
-                file.original_path.to_string_lossy().as_ref(),
-                file.source.as_str(),
-                file.format.as_str(),
-                file.mtime_secs,
-                i64::from(file.mtime_nanos),
-                file.file_size as i64,
-                file.file_hash,
-                now,
-            ],
-        )?;
-
-        tx.execute(
-            "DELETE FROM faces WHERE normalized_path = ?1",
-            params![file.normalized_path],
-        )?;
-
         {
+            let mut upsert_file = tx.prepare(
+                "INSERT INTO font_files (
+                    normalized_path, original_path, source, format,
+                    mtime_secs, mtime_nanos, file_size, file_hash, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                ON CONFLICT(normalized_path) DO UPDATE SET
+                    original_path = excluded.original_path,
+                    source = excluded.source,
+                    format = excluded.format,
+                    mtime_secs = excluded.mtime_secs,
+                    mtime_nanos = excluded.mtime_nanos,
+                    file_size = excluded.file_size,
+                    file_hash = excluded.file_hash,
+                    updated_at = excluded.updated_at",
+            )?;
+            let mut delete_faces = tx.prepare("DELETE FROM faces WHERE normalized_path = ?1")?;
             let mut insert_face = tx.prepare(
                 "INSERT INTO faces (
                     normalized_path, face_index, original_path, source, format,
@@ -435,43 +795,57 @@ impl StateDb {
                 )",
             )?;
 
-            for face in faces {
-                let scripts_json = serde_json::to_string(&face.scripts)?;
-                let features_json = serde_json::to_string(&face.opentype_features)?;
-                let cmap_json = serde_json::to_string(&face.cmap_ranges)?;
-                insert_face.execute(params![
+            for (file, faces) in items {
+                upsert_file.execute(params![
                     file.normalized_path,
-                    i64::from(face.id.index),
-                    face.id.path.to_string_lossy().as_ref(),
-                    face.source.as_str(),
-                    face.format.as_str(),
-                    face.family,
-                    face.localized_family,
-                    face.style,
-                    face.postscript_name,
-                    i32::from(face.active),
-                    i32::from(face.session_only),
-                    i32::from(face.is_variable),
-                    i64::from(face.weight_class),
-                    i32::from(face.is_italic),
-                    i64::from(face.glyph_count),
-                    i64::from(face.char_count),
-                    i64::from(face.cjk_count),
-                    scripts_json,
-                    features_json,
-                    face.copyright,
-                    face.license_text,
-                    face.license_url,
-                    face.version,
-                    face.designer,
-                    face.manufacturer,
-                    face.file_size as i64,
-                    face.file_hash,
-                    cmap_json,
+                    file.original_path.to_string_lossy().as_ref(),
+                    file.source.as_str(),
+                    file.format.as_str(),
+                    file.mtime_secs,
+                    i64::from(file.mtime_nanos),
+                    file.file_size as i64,
+                    file.file_hash,
+                    now,
                 ])?;
+                delete_faces.execute(params![file.normalized_path])?;
+
+                for face in faces {
+                    let scripts_json = serde_json::to_string(&face.scripts)?;
+                    let features_json = serde_json::to_string(&face.opentype_features)?;
+                    let cmap_json = serde_json::to_string(&face.cmap_ranges)?;
+                    insert_face.execute(params![
+                        file.normalized_path,
+                        i64::from(face.id.index),
+                        face.id.path.to_string_lossy().as_ref(),
+                        face.source.as_str(),
+                        face.format.as_str(),
+                        face.family,
+                        face.localized_family,
+                        face.style,
+                        face.postscript_name,
+                        i32::from(face.active),
+                        i32::from(face.session_only),
+                        i32::from(face.is_variable),
+                        i64::from(face.weight_class),
+                        i32::from(face.is_italic),
+                        i64::from(face.glyph_count),
+                        i64::from(face.char_count),
+                        i64::from(face.cjk_count),
+                        scripts_json,
+                        features_json,
+                        face.copyright,
+                        face.license_text,
+                        face.license_url,
+                        face.version,
+                        face.designer,
+                        face.manufacturer,
+                        face.file_size as i64,
+                        face.file_hash,
+                        cmap_json,
+                    ])?;
+                }
             }
         }
-
         tx.commit()?;
         Ok(())
     }
@@ -508,6 +882,24 @@ impl StateDb {
         }
         tx.commit()?;
         Ok(to_remove.len())
+    }
+
+    /// Delete the specified `font_files` keys in a single batch transaction (cascading to `faces`),
+    /// leaving `family_curation` intact and performing zero SQLite operations when `keys` is empty.
+    pub fn remove_files_by_keys(&mut self, keys: &[String]) -> Result<usize, DbError> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.conn.transaction()?;
+        let mut removed = 0usize;
+        {
+            let mut stmt = tx.prepare("DELETE FROM font_files WHERE normalized_path = ?1")?;
+            for key in keys {
+                removed += stmt.execute(params![key])?;
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
     }
 
     /// Set or update curation fields for a **Family**.
@@ -819,15 +1211,91 @@ impl StateDb {
         Ok(out)
     }
 
+    /// Load per-family face metadata inputs ONLY for the specified affected `families` using
+    /// `idx_faces_family`, skipping untouched cached families on incremental scans.
+    pub fn load_family_license_inputs_for_families(
+        &self,
+        families: &BTreeSet<String>,
+    ) -> Result<HashMap<String, Vec<LicenseFaceInput>>, DbError> {
+        if families.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT original_path, copyright, license_text, license_url, manufacturer
+             FROM faces
+             WHERE family = ?1
+             ORDER BY original_path ASC, face_index ASC",
+        )?;
+        let mut out: HashMap<String, Vec<LicenseFaceInput>> = HashMap::new();
+        for family in families {
+            let rows = stmt.query_map(params![family], |row| {
+                let original_path: String = row.get(0)?;
+                let copyright: Option<String> = row.get(1)?;
+                let license_text: Option<String> = row.get(2)?;
+                let license_url: Option<String> = row.get(3)?;
+                let manufacturer: Option<String> = row.get(4)?;
+                Ok(LicenseFaceInput {
+                    path: PathBuf::from(original_path),
+                    copyright,
+                    license_text,
+                    license_url,
+                    manufacturer,
+                })
+            })?;
+            let mut inputs = Vec::new();
+            for r in rows {
+                inputs.push(r?);
+            }
+            if !inputs.is_empty() {
+                out.insert(family.clone(), inputs);
+            }
+        }
+        Ok(out)
+    }
+
     /// Aggregate all indexed faces into **FamilySummary** records, apply multi-dimensional
     /// filters, compute **LicenseCoverage**, sort, and paginate.
+    ///
+    /// Lazily projects `scripts_json`, `opentype_features_json`, and `cmap_ranges_json` ONLY
+    /// when the corresponding filter criterion is active.
     pub fn query_families(
         &self,
         filter: &FamilyFilter,
         limit: usize,
         offset: usize,
     ) -> Result<FamilyQueryResult, DbError> {
-        let all = self.load_all_family_records()?;
+        let script_q = filter
+            .script
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let feature_q = filter
+            .opentype_feature
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let all = self.load_family_records(script_q.is_some(), feature_q.is_some())?;
+        let (filtered, coverage) = self.filter_and_sort_family_records(all, filter)?;
+
+        let total = filtered.len();
+        let items = filtered
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(|r| r.summary)
+            .collect();
+        Ok(FamilyQueryResult {
+            items,
+            total,
+            coverage,
+        })
+    }
+
+    fn filter_and_sort_family_records(
+        &self,
+        all: Vec<FamilyRecord>,
+        filter: &FamilyFilter,
+    ) -> Result<(Vec<FamilyRecord>, LicenseCoverage), DbError> {
         let search_lc = filter
             .search
             .as_deref()
@@ -882,10 +1350,6 @@ impl StateDb {
                 Some(fmt) => rec.summary.formats.contains(&fmt),
             })
             .filter(|rec| !filter.variable_only || rec.summary.has_variable)
-            .filter(|rec| match contains_chars {
-                None => true,
-                Some(chars) => ranges_contain_all_chars(&rec.cmap_ranges, chars),
-            })
             .filter(|rec| match script_q {
                 None => true,
                 Some(s) => matches_script(&rec.scripts, s),
@@ -900,25 +1364,71 @@ impl StateDb {
             })
             .collect();
 
+        if let Some(chars) = contains_chars {
+            self.retain_families_matching_chars(&mut filtered, chars)?;
+        }
+
         let mut coverage = LicenseCoverage::default();
         for rec in &filtered {
             coverage.record(rec.summary.face_count, rec.summary.license_verdict);
         }
 
         sort_family_records(&mut filtered, filter.sort);
+        Ok((filtered, coverage))
+    }
 
-        let total = filtered.len();
-        let items = filtered
-            .into_iter()
-            .skip(offset)
-            .take(limit)
-            .map(|r| r.summary)
-            .collect();
-        Ok(FamilyQueryResult {
-            items,
-            total,
-            coverage,
-        })
+    fn retain_families_matching_chars(
+        &self,
+        candidates: &mut Vec<FamilyRecord>,
+        chars: &str,
+    ) -> Result<(), DbError> {
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        if candidates.len() <= 64 {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT cmap_ranges_json FROM faces WHERE family = ?1")?;
+            let mut kept = Vec::with_capacity(candidates.len());
+            for rec in candidates.drain(..) {
+                let mut rows = stmt.query(params![rec.summary.family])?;
+                let mut union_ranges: Vec<(u32, u32)> = Vec::new();
+                while let Some(row) = rows.next()? {
+                    let cmap_json: String = row.get(0)?;
+                    let ranges: Vec<(u32, u32)> = parse_json_vec_or_empty(&cmap_json)?;
+                    union_ranges.extend(ranges);
+                }
+                let merged = merge_cmap_ranges(union_ranges);
+                if ranges_contain_all_chars(&merged, chars) {
+                    kept.push(rec);
+                }
+            }
+            *candidates = kept;
+        } else {
+            let mut by_family: HashMap<String, Vec<(u32, u32)>> =
+                HashMap::with_capacity(candidates.len());
+            for rec in candidates.iter() {
+                by_family.insert(rec.summary.family.clone(), Vec::new());
+            }
+            let mut stmt = self
+                .conn
+                .prepare("SELECT family, cmap_ranges_json FROM faces")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let family: String = row.get(0)?;
+                if let Some(acc) = by_family.get_mut(&family) {
+                    let cmap_json: String = row.get(1)?;
+                    let ranges: Vec<(u32, u32)> = parse_json_vec_or_empty(&cmap_json)?;
+                    acc.extend(ranges);
+                }
+            }
+            candidates.retain(|rec| {
+                by_family.remove(&rec.summary.family).is_some_and(|ranges| {
+                    ranges_contain_all_chars(&merge_cmap_ranges(ranges), chars)
+                })
+            });
+        }
+        Ok(())
     }
 
     /// Aggregate all indexed faces into **FamilySummary** records, apply filters, and paginate.
@@ -933,18 +1443,16 @@ impl StateDb {
     }
 
     /// Query slim **Face** records with full multi-dimensional filters, coverage, sort, and pagination.
+    ///
+    /// Lazily projects `cmap_ranges_json` and `opentype_features_json` ONLY when their corresponding
+    /// filter is active; when `script` filter is absent, `scripts_json` is fetched only for the
+    /// paginated output window (`<= limit` faces).
     pub fn query_faces(
         &self,
         filter: &FaceFilter,
         limit: usize,
         offset: usize,
     ) -> Result<FaceQueryResult, DbError> {
-        let families = self.load_all_family_records()?;
-        let family_map: HashMap<String, &FamilyRecord> = families
-            .iter()
-            .map(|r| (r.summary.family.clone(), r))
-            .collect();
-
         let search_lc = filter
             .search
             .as_deref()
@@ -967,7 +1475,93 @@ impl StateDb {
             .filter(|s| !s.is_empty());
         let recent_cutoff = Utc::now() - Duration::days(RECENT_IMPORT_WINDOW_DAYS);
 
+        let curation = self.load_curation_lookup_map()?;
+        let scope_allowlist: Option<HashSet<String>> = match filter.scope {
+            FamilyScope::Collection(col_id) => {
+                let mut stmt = self
+                    .conn
+                    .prepare("SELECT family FROM collection_families WHERE collection_id = ?1")?;
+                let rows = stmt.query_map(params![col_id], |r| r.get::<_, String>(0))?;
+                let mut set = HashSet::new();
+                for r in rows {
+                    set.insert(r?.trim().to_lowercase());
+                }
+                Some(set)
+            }
+            FamilyScope::Tag(tag_id) => {
+                let mut stmt = self
+                    .conn
+                    .prepare("SELECT family FROM family_tags WHERE tag_id = ?1")?;
+                let rows = stmt.query_map(params![tag_id], |r| r.get::<_, String>(0))?;
+                let mut set = HashSet::new();
+                for r in rows {
+                    set.insert(r?.trim().to_lowercase());
+                }
+                Some(set)
+            }
+            _ => None,
+        };
+        let family_face_counts: Option<HashMap<String, usize>> =
+            if filter.sort == SortOrder::FacesDesc {
+                let mut stmt = self
+                    .conn
+                    .prepare("SELECT family, COUNT(*) FROM faces GROUP BY family")?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as usize))
+                })?;
+                let mut counts = HashMap::new();
+                for r in rows {
+                    let (fam, cnt) = r?;
+                    counts.insert(fam, cnt);
+                }
+                Some(counts)
+            } else {
+                None
+            };
+
+        let need_scripts = script_q.is_some();
+        let need_features = feature_q.is_some();
+        let need_cmap = contains_chars.is_some();
+
+        let mut sql = String::from(
+            "SELECT
+                f.normalized_path, f.original_path, f.face_index, f.source, f.format,
+                f.family, f.localized_family, f.style, f.postscript_name,
+                f.active, f.session_only, f.is_variable, f.weight_class, f.is_italic,
+                f.glyph_count, f.char_count, f.cjk_count,
+                ff.mtime_secs, ff.mtime_nanos, ff.updated_at",
+        );
+        let mut next_col = 20usize;
+        let scripts_col = if need_scripts {
+            sql.push_str(", f.scripts_json");
+            let idx = next_col;
+            next_col += 1;
+            Some(idx)
+        } else {
+            None
+        };
+        let features_col = if need_features {
+            sql.push_str(", f.opentype_features_json");
+            let idx = next_col;
+            next_col += 1;
+            Some(idx)
+        } else {
+            None
+        };
+        let cmap_col = if need_cmap {
+            sql.push_str(", f.cmap_ranges_json");
+            let idx = next_col;
+            Some(idx)
+        } else {
+            None
+        };
+        sql.push_str(
+            " FROM faces f
+              JOIN font_files ff ON ff.normalized_path = f.normalized_path",
+        );
+
         struct FaceRow {
+            norm_path: String,
             slim: FaceSlim,
             verdict: LicenseVerdict,
             family_face_count: usize,
@@ -975,168 +1569,161 @@ impl StateDb {
             updated_at: String,
         }
 
-        let mut stmt = self.conn.prepare(
-            "SELECT
-                f.original_path, f.face_index, f.source, f.format,
-                f.family, f.localized_family, f.style, f.postscript_name,
-                f.active, f.session_only, f.is_variable, f.weight_class, f.is_italic,
-                f.glyph_count, f.char_count, f.cjk_count,
-                f.scripts_json, f.opentype_features_json, f.cmap_ranges_json,
-                ff.mtime_secs, ff.mtime_nanos, ff.updated_at
-             FROM faces f
-             JOIN font_files ff ON ff.normalized_path = f.normalized_path",
-        )?;
-
-        let rows = stmt.query_map([], |row| {
-            let path: String = row.get(0)?;
-            let index: i64 = row.get(1)?;
-            let source_s: String = row.get(2)?;
-            let format_s: String = row.get(3)?;
-            let family: String = row.get(4)?;
-            let localized_family: Option<String> = row.get(5)?;
-            let style: String = row.get(6)?;
-            let postscript_name: Option<String> = row.get(7)?;
-            let active: i32 = row.get(8)?;
-            let session_only: i32 = row.get(9)?;
-            let is_variable: i32 = row.get(10)?;
-            let weight_class: i64 = row.get(11)?;
-            let is_italic: i32 = row.get(12)?;
-            let glyph_count: i64 = row.get(13)?;
-            let char_count: i64 = row.get(14)?;
-            let cjk_count: i64 = row.get(15)?;
-            let scripts_json: String = row.get(16)?;
-            let features_json: String = row.get(17)?;
-            let cmap_json: String = row.get(18)?;
-            let mtime_secs: i64 = row.get(19)?;
-            let mtime_nanos: i64 = row.get(20)?;
-            let updated_at: String = row.get(21)?;
-            Ok((
-                FaceSlim {
-                    id: FaceId {
-                        path: PathBuf::from(path),
-                        index: index.max(0) as u32,
-                    },
-                    source: Source::parse(&source_s).unwrap_or(Source::Library),
-                    format: FontFormat::parse(&format_s).unwrap_or(FontFormat::Ttf),
-                    family,
-                    localized_family,
-                    style,
-                    postscript_name,
-                    active: active != 0,
-                    session_only: session_only != 0,
-                    is_variable: is_variable != 0,
-                    weight_class: weight_class.clamp(0, u16::MAX as i64) as u16,
-                    is_italic: is_italic != 0,
-                    glyph_count: glyph_count.max(0) as u32,
-                    char_count: char_count.max(0) as u32,
-                    cjk_count: cjk_count.max(0) as u32,
-                    scripts: Vec::new(),
-                },
-                scripts_json,
-                features_json,
-                cmap_json,
-                (mtime_secs, mtime_nanos.max(0) as u32),
-                updated_at,
-            ))
-        })?;
-
         let mut matched: Vec<FaceRow> = Vec::new();
-        for item in rows {
-            let (mut face, scripts_json, features_json, cmap_json, mtime, updated_at) = item?;
-            face.scripts = serde_json::from_str(&scripts_json).unwrap_or_default();
-            let features: Vec<String> = serde_json::from_str(&features_json).unwrap_or_default();
-            let cmap: Vec<(u32, u32)> = serde_json::from_str(&cmap_json).unwrap_or_default();
+        {
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let norm_path: String = row.get(0)?;
+                let path: String = row.get(1)?;
+                let index: i64 = row.get(2)?;
+                let source_s: String = row.get(3)?;
+                let format_s: String = row.get(4)?;
+                let family: String = row.get(5)?;
+                let localized_family: Option<String> = row.get(6)?;
+                let style: String = row.get(7)?;
+                let postscript_name: Option<String> = row.get(8)?;
+                let active_i: i32 = row.get(9)?;
+                let session_only_i: i32 = row.get(10)?;
+                let is_variable_i: i32 = row.get(11)?;
+                let weight_class_i: i64 = row.get(12)?;
+                let is_italic_i: i32 = row.get(13)?;
+                let glyph_count_i: i64 = row.get(14)?;
+                let char_count_i: i64 = row.get(15)?;
+                let cjk_count_i: i64 = row.get(16)?;
+                let mtime_secs: i64 = row.get(17)?;
+                let mtime_nanos: i64 = row.get(18)?;
+                let updated_at: String = row.get(19)?;
 
-            let fam_rec = family_map.get(&face.family).copied();
-            let verdict = fam_rec
-                .map(|r| r.summary.license_verdict)
-                .unwrap_or(LicenseVerdict::Unknown);
-            let family_face_count = fam_rec.map(|r| r.summary.face_count).unwrap_or(1);
+                let source = Source::parse(&source_s).unwrap_or(Source::Library);
+                let format = FontFormat::parse(&format_s).unwrap_or(FontFormat::Ttf);
+                let active = active_i != 0;
+                let session_only = session_only_i != 0;
+                let is_variable = is_variable_i != 0;
+                let mtime = (mtime_secs, mtime_nanos.max(0) as u32);
 
-            if let Some(ref fam) = filter.family
-                && !face.family.eq_ignore_ascii_case(fam)
-            {
-                continue;
-            }
-            if let Some(src) = filter.source
-                && face.source != src
-            {
-                continue;
-            }
-            if let Some(act) = filter.active
-                && face.active != act
-            {
-                continue;
-            }
-            let scope_ok = match filter.scope {
-                FamilyScope::All => true,
-                FamilyScope::Favorites => fam_rec.is_some_and(|r| r.summary.favorite),
-                FamilyScope::RecentImports => {
-                    face.source == Source::Library
-                        && is_recent_timestamp(&updated_at, mtime.0, recent_cutoff)
-                }
-                FamilyScope::Active => face.active,
-                FamilyScope::SessionActive => face.active && face.session_only,
-                FamilyScope::Inactive => !face.active,
-                FamilyScope::System => face.source == Source::System,
-                FamilyScope::Collection(id) => {
-                    fam_rec.is_some_and(|r| r.collection_ids.contains(&id))
-                }
-                FamilyScope::Tag(id) => fam_rec.is_some_and(|r| r.tag_ids.contains(&id)),
-            };
-            if !scope_ok {
-                continue;
-            }
-            if let Some(ref q) = search_lc {
-                let hit = face.family.to_lowercase().contains(q)
-                    || face
-                        .localized_family
-                        .as_deref()
-                        .is_some_and(|loc| loc.to_lowercase().contains(q))
-                    || face
-                        .postscript_name
-                        .as_deref()
-                        .is_some_and(|ps| ps.to_lowercase().contains(q));
-                if !hit {
+                if let Some(ref fam) = filter.family
+                    && !family.eq_ignore_ascii_case(fam)
+                {
                     continue;
                 }
-            }
-            if let Some(fmt) = filter.format
-                && face.format != fmt
-            {
-                continue;
-            }
-            if filter.variable_only && !face.is_variable {
-                continue;
-            }
-            if let Some(chars) = contains_chars
-                && !ranges_contain_all_chars(&cmap, chars)
-            {
-                continue;
-            }
-            if let Some(s) = script_q
-                && !matches_script(&face.scripts, s)
-            {
-                continue;
-            }
-            if let Some(feat) = feature_q
-                && !matches_opentype_feature(&features, feat)
-            {
-                continue;
-            }
-            if let Some(lic) = filter.license
-                && !lic.matches(verdict)
-            {
-                continue;
-            }
+                if let Some(src) = filter.source
+                    && source != src
+                {
+                    continue;
+                }
+                if let Some(act) = filter.active
+                    && active != act
+                {
+                    continue;
+                }
 
-            matched.push(FaceRow {
-                slim: face,
-                verdict,
-                family_face_count,
-                mtime,
-                updated_at,
-            });
+                let norm_family = family.trim().to_lowercase();
+                let cur = curation.get(&norm_family).copied().unwrap_or_default();
+                let is_fav = cur.favorite;
+                let verdict = cur.verdict;
+
+                let scope_ok = match filter.scope {
+                    FamilyScope::All => true,
+                    FamilyScope::Favorites => is_fav,
+                    FamilyScope::RecentImports => {
+                        source == Source::Library
+                            && is_recent_timestamp(&updated_at, mtime.0, recent_cutoff)
+                    }
+                    FamilyScope::Active => active,
+                    FamilyScope::SessionActive => active && session_only,
+                    FamilyScope::Inactive => !active,
+                    FamilyScope::System => source == Source::System,
+                    FamilyScope::Collection(_) | FamilyScope::Tag(_) => scope_allowlist
+                        .as_ref()
+                        .is_some_and(|set| set.contains(&norm_family)),
+                };
+                if !scope_ok {
+                    continue;
+                }
+                if let Some(ref q) = search_lc {
+                    let hit = family.to_lowercase().contains(q)
+                        || localized_family
+                            .as_deref()
+                            .is_some_and(|loc| loc.to_lowercase().contains(q))
+                        || postscript_name
+                            .as_deref()
+                            .is_some_and(|ps| ps.to_lowercase().contains(q));
+                    if !hit {
+                        continue;
+                    }
+                }
+                if let Some(fmt) = filter.format
+                    && format != fmt
+                {
+                    continue;
+                }
+                if filter.variable_only && !is_variable {
+                    continue;
+                }
+                if let Some(lic) = filter.license
+                    && !lic.matches(verdict)
+                {
+                    continue;
+                }
+
+                let mut scripts: Vec<String> = Vec::new();
+                if let (Some(s_q), Some(col)) = (script_q, scripts_col) {
+                    let raw_s: String = row.get(col)?;
+                    scripts = parse_json_vec_or_empty(&raw_s)?;
+                    if !matches_script(&scripts, s_q) {
+                        continue;
+                    }
+                }
+                if let (Some(f_q), Some(col)) = (feature_q, features_col) {
+                    let raw_f: String = row.get(col)?;
+                    let features: Vec<String> = parse_json_vec_or_empty(&raw_f)?;
+                    if !matches_opentype_feature(&features, f_q) {
+                        continue;
+                    }
+                }
+                if let (Some(chars), Some(col)) = (contains_chars, cmap_col) {
+                    let raw_c: String = row.get(col)?;
+                    let cmap: Vec<(u32, u32)> = parse_json_vec_or_empty(&raw_c)?;
+                    if !ranges_contain_all_chars(&cmap, chars) {
+                        continue;
+                    }
+                }
+
+                let family_face_count = family_face_counts
+                    .as_ref()
+                    .and_then(|m| m.get(&family).copied())
+                    .unwrap_or(1);
+
+                matched.push(FaceRow {
+                    norm_path,
+                    slim: FaceSlim {
+                        id: FaceId {
+                            path: PathBuf::from(path),
+                            index: index.max(0) as u32,
+                        },
+                        source,
+                        format,
+                        family,
+                        localized_family,
+                        style,
+                        postscript_name,
+                        active,
+                        session_only,
+                        is_variable,
+                        weight_class: weight_class_i.clamp(0, u16::MAX as i64) as u16,
+                        is_italic: is_italic_i != 0,
+                        glyph_count: glyph_count_i.max(0) as u32,
+                        char_count: char_count_i.max(0) as u32,
+                        cjk_count: cjk_count_i.max(0) as u32,
+                        scripts,
+                    },
+                    verdict,
+                    family_face_count,
+                    mtime,
+                    updated_at,
+                });
+            }
         }
 
         let mut coverage = LicenseCoverage::default();
@@ -1187,12 +1774,22 @@ impl StateDb {
         });
 
         let total = matched.len();
-        let items = matched
-            .into_iter()
-            .skip(offset)
-            .take(limit)
-            .map(|r| r.slim)
-            .collect();
+        let mut page_rows: Vec<FaceRow> = matched.into_iter().skip(offset).take(limit).collect();
+
+        if !need_scripts && !page_rows.is_empty() {
+            let mut scripts_stmt = self.conn.prepare(
+                "SELECT scripts_json FROM faces WHERE normalized_path = ?1 AND face_index = ?2",
+            )?;
+            for item in &mut page_rows {
+                let raw_s: String = scripts_stmt.query_row(
+                    params![item.norm_path, i64::from(item.slim.id.index)],
+                    |r| r.get(0),
+                )?;
+                item.slim.scripts = parse_json_vec_or_empty(&raw_s)?;
+            }
+        }
+
+        let items = page_rows.into_iter().map(|r| r.slim).collect();
         Ok(FaceQueryResult {
             items,
             total,
@@ -1211,53 +1808,88 @@ impl StateDb {
         Ok((res.items, res.total))
     }
 
-    /// Compute aggregate counts for `status` and the sidebar badges.
+    /// Compute aggregate counts for `status` and the sidebar badges via scalar SQL aggregation.
     pub fn status_counts(&self) -> Result<DbCounts, DbError> {
-        let total_files: i64 =
-            self.conn
-                .query_row("SELECT COUNT(*) FROM font_files", [], |row| row.get(0))?;
-        let total_faces: i64 = self
-            .conn
-            .query_row("SELECT COUNT(*) FROM faces", [], |row| row.get(0))?;
-        let scopes = self.scope_counts()?;
-
-        Ok(DbCounts {
-            total_files: total_files.max(0) as usize,
-            total_faces: total_faces.max(0) as usize,
-            total_families: scopes.all,
-            active_families: scopes.active,
-            inactive_families: scopes.inactive,
-            system_families: scopes.system,
-            favorite_families: scopes.favorites,
-            trash_count: scopes.trash,
-        })
+        let (counts, _) = self.query_counts_and_scopes()?;
+        Ok(counts)
     }
 
-    /// Compute live counts for all GUI browse scopes (including `RecentImports` & `SessionActive`).
+    /// Compute live counts for all GUI browse scopes (including `RecentImports` & `SessionActive`)
+    /// directly in SQLite without reading or deserializing any JSON columns.
     pub fn scope_counts(&self) -> Result<ScopeCounts, DbError> {
-        let trash_count: i64 =
-            self.conn
-                .query_row("SELECT COUNT(*) FROM trash_items", [], |row| row.get(0))?;
-        let families = self.load_all_family_records()?;
+        let (_, scopes) = self.query_counts_and_scopes()?;
+        Ok(scopes)
+    }
 
-        let all = families.len();
-        let favorites = families.iter().filter(|f| f.summary.favorite).count();
-        let recent_imports = families.iter().filter(|f| f.is_recent_import).count();
-        let active = families
-            .iter()
-            .filter(|f| f.summary.active_face_count > 0)
-            .count();
-        let session_active = families
-            .iter()
-            .filter(|f| f.session_active_face_count > 0)
-            .count();
+    fn query_counts_and_scopes(&self) -> Result<(DbCounts, ScopeCounts), DbError> {
+        let recent_cutoff = Utc::now() - Duration::days(RECENT_IMPORT_WINDOW_DAYS);
+        let cutoff_secs = recent_cutoff.timestamp();
+        let cutoff_subsec = cutoff_secs as f64
+            + f64::from(recent_cutoff.timestamp_subsec_nanos()) / 1_000_000_000.0;
+
+        let (
+            total_files,
+            total_faces,
+            all,
+            favorites,
+            recent_imports,
+            active,
+            session_active,
+            system,
+            trash,
+        ) = self.conn.query_row(
+            "WITH fav_keys AS (
+                 SELECT DISTINCT LOWER(TRIM(family)) AS norm_family
+                 FROM family_curation
+                 WHERE favorite != 0
+             ),
+             per_family AS (
+                 SELECT
+                     f.family AS family,
+                     MAX(CASE WHEN f.active != 0 THEN 1 ELSE 0 END) AS is_active,
+                     MAX(CASE WHEN f.active != 0 AND f.session_only != 0 THEN 1 ELSE 0 END) AS is_session_active,
+                     MAX(CASE WHEN f.source = 'system' THEN 1 ELSE 0 END) AS is_system,
+                     MAX(CASE
+                         WHEN f.source = 'library' AND (
+                             ff.mtime_secs >= ?1
+                             OR unixepoch(ff.updated_at, 'subsec') >= ?2
+                         ) THEN 1
+                         ELSE 0
+                     END) AS is_recent_import
+                 FROM faces f
+                 JOIN font_files ff ON ff.normalized_path = f.normalized_path
+                 GROUP BY f.family
+             )
+             SELECT
+                 (SELECT COUNT(*) FROM font_files) AS total_files,
+                 (SELECT COUNT(*) FROM faces) AS total_faces,
+                 COUNT(*) AS all_count,
+                 COALESCE(SUM(CASE WHEN fk.norm_family IS NOT NULL THEN 1 ELSE 0 END), 0) AS favorites_count,
+                 COALESCE(SUM(pf.is_recent_import), 0) AS recent_imports_count,
+                 COALESCE(SUM(pf.is_active), 0) AS active_count,
+                 COALESCE(SUM(pf.is_session_active), 0) AS session_active_count,
+                 COALESCE(SUM(pf.is_system), 0) AS system_count,
+                 (SELECT COUNT(*) FROM trash_items) AS trash_count
+             FROM per_family pf
+             LEFT JOIN fav_keys fk ON fk.norm_family = LOWER(TRIM(pf.family))",
+            params![cutoff_secs, cutoff_subsec],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?.max(0) as usize,
+                    row.get::<_, i64>(1)?.max(0) as usize,
+                    row.get::<_, i64>(2)?.max(0) as usize,
+                    row.get::<_, i64>(3)?.max(0) as usize,
+                    row.get::<_, i64>(4)?.max(0) as usize,
+                    row.get::<_, i64>(5)?.max(0) as usize,
+                    row.get::<_, i64>(6)?.max(0) as usize,
+                    row.get::<_, i64>(7)?.max(0) as usize,
+                    row.get::<_, i64>(8)?.max(0) as usize,
+                ))
+            },
+        )?;
+
         let inactive = all.saturating_sub(active);
-        let system = families
-            .iter()
-            .filter(|f| f.summary.sources.contains(&Source::System))
-            .count();
-
-        Ok(ScopeCounts {
+        let scopes = ScopeCounts {
             all,
             favorites,
             recent_imports,
@@ -1265,8 +1897,19 @@ impl StateDb {
             session_active,
             inactive,
             system,
-            trash: trash_count.max(0) as usize,
-        })
+            trash,
+        };
+        let counts = DbCounts {
+            total_files,
+            total_faces,
+            total_families: all,
+            active_families: active,
+            inactive_families: inactive,
+            system_families: system,
+            favorite_families: favorites,
+            trash_count: trash,
+        };
+        Ok((counts, scopes))
     }
 
     /// Read a stored curation row if present.
@@ -1282,44 +1925,49 @@ impl StateDb {
         Ok(found.is_some())
     }
 
-    fn load_all_family_records(&self) -> Result<Vec<FamilyRecord>, DbError> {
-        // Load curation map (manual override always wins over auto verdict).
-        let mut curation: HashMap<String, (bool, u8, LicenseVerdict, LicenseSource)> =
-            HashMap::new();
-        {
-            let mut stmt = self.conn.prepare(
-                "SELECT family, favorite, rating, license_verdict, license_source, license_override
-                 FROM family_curation",
-            )?;
-            let rows = stmt.query_map([], |row| {
-                let family: String = row.get(0)?;
-                let favorite: i32 = row.get(1)?;
-                let rating: i64 = row.get(2)?;
-                let verdict: String = row.get(3)?;
-                let source: String = row.get(4)?;
-                let override_v: Option<String> = row.get(5)?;
-                let (eff_verdict, eff_source) = match override_v {
-                    Some(ov) => (LicenseVerdict::parse(&ov), LicenseSource::Manual),
-                    None => (
-                        LicenseVerdict::parse(&verdict),
-                        LicenseSource::parse(&source),
-                    ),
-                };
-                Ok((
-                    family,
-                    (
-                        favorite != 0,
-                        rating.clamp(0, 5) as u8,
-                        eff_verdict,
-                        eff_source,
-                    ),
-                ))
-            })?;
-            for r in rows {
-                let (k, v) = r?;
-                curation.insert(k.trim().to_lowercase(), v);
-            }
+    fn load_curation_lookup_map(&self) -> Result<HashMap<String, CurationLookupEntry>, DbError> {
+        let mut curation: HashMap<String, CurationLookupEntry> = HashMap::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT family, favorite, rating, license_verdict, license_source, license_override
+             FROM family_curation",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let family: String = row.get(0)?;
+            let favorite: i32 = row.get(1)?;
+            let rating: i64 = row.get(2)?;
+            let verdict: String = row.get(3)?;
+            let source: String = row.get(4)?;
+            let override_v: Option<String> = row.get(5)?;
+            let (eff_verdict, eff_source) = match override_v {
+                Some(ov) => (LicenseVerdict::parse(&ov), LicenseSource::Manual),
+                None => (
+                    LicenseVerdict::parse(&verdict),
+                    LicenseSource::parse(&source),
+                ),
+            };
+            Ok((
+                family,
+                CurationLookupEntry {
+                    favorite: favorite != 0,
+                    rating: rating.clamp(0, 5) as u8,
+                    verdict: eff_verdict,
+                    source: eff_source,
+                },
+            ))
+        })?;
+        for r in rows {
+            let (k, v) = r?;
+            curation.insert(k.trim().to_lowercase(), v);
         }
+        Ok(curation)
+    }
+
+    fn load_family_records(
+        &self,
+        load_scripts: bool,
+        load_features: bool,
+    ) -> Result<Vec<FamilyRecord>, DbError> {
+        let curation = self.load_curation_lookup_map()?;
 
         // Load tags map (names and tag IDs).
         let mut family_tags: HashMap<String, Vec<String>> = HashMap::new();
@@ -1383,85 +2031,67 @@ impl StateDb {
             postscript_names: BTreeSet<String>,
             scripts: BTreeSet<String>,
             opentype_features: BTreeSet<String>,
-            cmap_ranges: Vec<(u32, u32)>,
             max_mtime: (i64, u32),
             max_updated_at: String,
             is_recent_import: bool,
         }
 
+        let mut sql = String::from(
+            "SELECT
+                f.family, f.localized_family, f.original_path, f.face_index,
+                f.source, f.format, f.active, f.session_only, f.is_variable,
+                f.weight_class, f.is_italic, f.postscript_name,
+                ff.mtime_secs, ff.mtime_nanos, ff.updated_at",
+        );
+        let mut next_col = 15usize;
+        let scripts_col = if load_scripts {
+            sql.push_str(", f.scripts_json");
+            let idx = next_col;
+            next_col += 1;
+            Some(idx)
+        } else {
+            None
+        };
+        let features_col = if load_features {
+            sql.push_str(", f.opentype_features_json");
+            let idx = next_col;
+            Some(idx)
+        } else {
+            None
+        };
+        sql.push_str(
+            " FROM faces f
+              JOIN font_files ff ON ff.normalized_path = f.normalized_path",
+        );
+
         let mut grouped: HashMap<String, Acc> = HashMap::new();
         {
-            let mut stmt = self.conn.prepare(
-                "SELECT
-                    f.family, f.localized_family, f.original_path, f.face_index,
-                    f.source, f.format, f.active, f.session_only, f.is_variable,
-                    f.weight_class, f.is_italic, f.postscript_name,
-                    f.scripts_json, f.opentype_features_json, f.cmap_ranges_json,
-                    ff.mtime_secs, ff.mtime_nanos, ff.updated_at
-                 FROM faces f
-                 JOIN font_files ff ON ff.normalized_path = f.normalized_path",
-            )?;
-            let rows = stmt.query_map([], |row| {
+            let mut stmt = self.conn.prepare(&sql)?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
                 let family: String = row.get(0)?;
                 let localized_family: Option<String> = row.get(1)?;
                 let original_path: String = row.get(2)?;
                 let face_index: i64 = row.get(3)?;
                 let source_s: String = row.get(4)?;
                 let format_s: String = row.get(5)?;
-                let active: i32 = row.get(6)?;
-                let session_only: i32 = row.get(7)?;
-                let is_variable: i32 = row.get(8)?;
-                let weight_class: i64 = row.get(9)?;
-                let is_italic: i32 = row.get(10)?;
+                let active: bool = row.get::<_, i32>(6)? != 0;
+                let session_only: bool = row.get::<_, i32>(7)? != 0;
+                let is_variable: bool = row.get::<_, i32>(8)? != 0;
+                let weight_class: i32 = row.get::<_, i64>(9)? as i32;
+                let is_italic: bool = row.get::<_, i32>(10)? != 0;
                 let postscript_name: Option<String> = row.get(11)?;
-                let scripts_json: String = row.get(12)?;
-                let features_json: String = row.get(13)?;
-                let cmap_json: String = row.get(14)?;
-                let mtime_secs: i64 = row.get(15)?;
-                let mtime_nanos: i64 = row.get(16)?;
-                let updated_at: String = row.get(17)?;
-                Ok((
-                    family,
-                    localized_family,
-                    FaceId {
-                        path: PathBuf::from(original_path),
-                        index: face_index.max(0) as u32,
-                    },
-                    Source::parse(&source_s).unwrap_or(Source::Library),
-                    FontFormat::parse(&format_s).unwrap_or(FontFormat::Ttf),
-                    active != 0,
-                    session_only != 0,
-                    is_variable != 0,
-                    weight_class as i32,
-                    is_italic != 0,
-                    postscript_name,
-                    scripts_json,
-                    features_json,
-                    cmap_json,
-                    (mtime_secs, mtime_nanos.max(0) as u32),
-                    updated_at,
-                ))
-            })?;
+                let mtime_secs: i64 = row.get(12)?;
+                let mtime_nanos: i64 = row.get(13)?;
+                let updated_at: String = row.get(14)?;
 
-            for r in rows {
-                let (
-                    family,
-                    localized_family,
-                    face_id,
-                    source,
-                    format,
-                    active,
-                    session_only,
-                    is_variable,
-                    weight_class,
-                    is_italic,
-                    postscript_name,
-                    scripts_json,
-                    features_json,
-                    cmap_json,
-                    mtime,
-                    updated_at,
-                ) = r?;
+                let face_id = FaceId {
+                    path: PathBuf::from(original_path),
+                    index: face_index.max(0) as u32,
+                };
+                let source = Source::parse(&source_s).unwrap_or(Source::Library);
+                let format = FontFormat::parse(&format_s).unwrap_or(FontFormat::Ttf);
+                let mtime = (mtime_secs, mtime_nanos.max(0) as u32);
 
                 let score = (weight_class - 400).abs() + if is_italic { 1000 } else { 0 };
                 let entry = grouped.entry(family.clone()).or_insert_with(|| Acc {
@@ -1478,7 +2108,6 @@ impl StateDb {
                     postscript_names: BTreeSet::new(),
                     scripts: BTreeSet::new(),
                     opentype_features: BTreeSet::new(),
-                    cmap_ranges: Vec::new(),
                     max_mtime: mtime,
                     max_updated_at: updated_at.clone(),
                     is_recent_import: false,
@@ -1506,14 +2135,15 @@ impl StateDb {
                 {
                     entry.postscript_names.insert(ps);
                 }
-                if let Ok(scripts) = serde_json::from_str::<Vec<String>>(&scripts_json) {
+                if let Some(col) = scripts_col {
+                    let scripts_json: String = row.get(col)?;
+                    let scripts: Vec<String> = parse_json_vec_or_empty(&scripts_json)?;
                     entry.scripts.extend(scripts);
                 }
-                if let Ok(features) = serde_json::from_str::<Vec<String>>(&features_json) {
+                if let Some(col) = features_col {
+                    let features_json: String = row.get(col)?;
+                    let features: Vec<String> = parse_json_vec_or_empty(&features_json)?;
                     entry.opentype_features.extend(features);
-                }
-                if let Ok(ranges) = serde_json::from_str::<Vec<(u32, u32)>>(&cmap_json) {
-                    entry.cmap_ranges.extend(ranges);
                 }
                 if mtime > entry.max_mtime {
                     entry.max_mtime = mtime;
@@ -1533,10 +2163,7 @@ impl StateDb {
             .into_values()
             .map(|acc| {
                 let norm_family = acc.family.trim().to_lowercase();
-                let (favorite, rating, license_verdict, license_source) = curation
-                    .get(&norm_family)
-                    .copied()
-                    .unwrap_or((false, 0, LicenseVerdict::Unknown, LicenseSource::Auto));
+                let cur = curation.get(&norm_family).copied().unwrap_or_default();
                 let tags = family_tags.remove(&norm_family).unwrap_or_default();
                 let tag_ids = family_tag_ids.remove(&norm_family).unwrap_or_default();
                 let collection_ids = family_collections.remove(&norm_family).unwrap_or_default();
@@ -1549,10 +2176,10 @@ impl StateDb {
                         sources: acc.sources.into_iter().collect(),
                         formats: acc.formats.into_iter().collect(),
                         has_variable: acc.has_variable,
-                        favorite,
-                        rating,
-                        license_verdict,
-                        license_source,
+                        favorite: cur.favorite,
+                        rating: cur.rating,
+                        license_verdict: cur.verdict,
+                        license_source: cur.source,
                         tags,
                         sample_face_id: acc.sample_face_id,
                     },
@@ -1560,7 +2187,6 @@ impl StateDb {
                     postscript_names: acc.postscript_names.into_iter().collect(),
                     scripts: acc.scripts.into_iter().collect(),
                     opentype_features: acc.opentype_features.into_iter().collect(),
-                    cmap_ranges: merge_cmap_ranges(acc.cmap_ranges),
                     max_mtime: acc.max_mtime,
                     max_updated_at: acc.max_updated_at,
                     is_recent_import: acc.is_recent_import,
@@ -1573,6 +2199,231 @@ impl StateDb {
         sort_family_records(&mut records, SortOrder::NameAsc);
         Ok(records)
     }
+
+    /// Execute a consistent single-connection desktop UI catalog query inside one WAL read mark.
+    ///
+    /// Computes `DbCounts`, all 8 `ScopeCounts`, `LicenseCoverage`, the complete filtered/sorted
+    /// `Vec<FamilySummary>` (including Collection/Tag narrowing without 200-item pagination loops),
+    /// full `Vec<FamilyJumpCandidate>` across all indexed families, plus `collections`, `tags`,
+    /// `snapshots`, and `trash_items` in a single scalar-only pass over `faces JOIN font_files`
+    /// (`cmap_ranges_json` is read only when `contains_chars` is active).
+    ///
+    /// Note: unlike standalone `scope_counts()`, this derives `counts` and `scope_counts` directly
+    /// from the already-loaded `all_records` slice to avoid a second SQL pass over `faces`.
+    pub fn query_desktop_catalog(
+        &self,
+        query: &DesktopCatalogQuery,
+    ) -> Result<DbDesktopCatalog, DbError> {
+        let _read_tx = self.conn.unchecked_transaction()?;
+
+        let total_files: usize =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM font_files", [], |row| {
+                    Ok(row.get::<_, i64>(0)?.max(0) as usize)
+                })?;
+        let trash_items = self.list_trash_items()?;
+        let trash_count = trash_items.len();
+
+        let collections = self.list_collections().map_err(curation_err_to_db)?;
+        let tags = self.list_tags().map_err(curation_err_to_db)?;
+        let snapshots = self
+            .list_snapshots(false)
+            .map(|s| s.snapshots)
+            .map_err(snapshot_err_to_db)?;
+
+        let (load_scripts, load_features) = match &query.family_filter {
+            Some(f) => (
+                f.script
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty()),
+                f.opentype_feature
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty()),
+            ),
+            None => (false, false),
+        };
+
+        let all_records = self.load_family_records(load_scripts, load_features)?;
+
+        let all_count = all_records.len();
+        let mut total_faces = 0usize;
+        let mut favorites = 0usize;
+        let mut recent_imports = 0usize;
+        let mut active = 0usize;
+        let mut session_active = 0usize;
+        let mut system = 0usize;
+        let mut jump_candidates = Vec::with_capacity(all_count);
+
+        for rec in &all_records {
+            total_faces += rec.summary.face_count;
+            if rec.summary.favorite {
+                favorites += 1;
+            }
+            if rec.is_recent_import {
+                recent_imports += 1;
+            }
+            let is_active = rec.summary.active_face_count > 0;
+            if is_active {
+                active += 1;
+            }
+            if rec.session_active_face_count > 0 {
+                session_active += 1;
+            }
+            if rec.summary.sources.contains(&Source::System) {
+                system += 1;
+            }
+            jump_candidates.push(crate::query::FamilyJumpCandidate {
+                family: rec.summary.family.clone(),
+                localized_family: rec.summary.localized_family.clone(),
+                is_active,
+            });
+        }
+
+        let inactive = all_count.saturating_sub(active);
+        let scope_counts = ScopeCounts {
+            all: all_count,
+            favorites,
+            recent_imports,
+            active,
+            session_active,
+            inactive,
+            system,
+            trash: trash_count,
+        };
+        let counts = DbCounts {
+            total_files,
+            total_faces,
+            total_families: all_count,
+            active_families: active,
+            inactive_families: inactive,
+            system_families: system,
+            favorite_families: favorites,
+            trash_count,
+        };
+
+        let (families, coverage) = match &query.family_filter {
+            None => (Vec::new(), LicenseCoverage::default()),
+            Some(filter) => {
+                let mut candidates = all_records;
+
+                if let Some(col_name) = query
+                    .collection_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && let Some(col) = collections
+                        .iter()
+                        .find(|c| c.name.eq_ignore_ascii_case(col_name))
+                {
+                    let allowed: HashSet<String> = col
+                        .families
+                        .iter()
+                        .map(|f| crate::curation::normalize_family_key(f))
+                        .collect();
+                    candidates.retain(|r| {
+                        allowed.contains(&crate::curation::normalize_family_key(&r.summary.family))
+                    });
+                }
+
+                if let Some(tag_name) = query
+                    .tag_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    candidates.retain(|r| {
+                        r.summary
+                            .tags
+                            .iter()
+                            .any(|t| t.eq_ignore_ascii_case(tag_name))
+                    });
+                }
+
+                let (filtered, cov) = self.filter_and_sort_family_records(candidates, filter)?;
+                let summaries = filtered.into_iter().map(|r| r.summary).collect();
+                (summaries, cov)
+            }
+        };
+
+        Ok(DbDesktopCatalog {
+            counts,
+            scope_counts,
+            coverage,
+            families,
+            jump_candidates,
+            collections,
+            tags,
+            snapshots,
+            trash_items,
+        })
+    }
+}
+
+/// Query parameters for [`StateDb::query_desktop_catalog`] and `FontService::query_desktop_catalog`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DesktopCatalogQuery {
+    /// Active **Family** filter (`None` for non-family views such as `Trash`).
+    pub family_filter: Option<FamilyFilter>,
+    /// Optional case-insensitive **Collection** name filter applied on top of `family_filter`.
+    pub collection_name: Option<String>,
+    /// Optional case-insensitive **Tag** name filter applied on top of `family_filter`.
+    pub tag_name: Option<String>,
+}
+
+/// Consistent single-connection desktop UI catalog state produced in one read pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbDesktopCatalog {
+    pub counts: DbCounts,
+    pub scope_counts: ScopeCounts,
+    pub coverage: LicenseCoverage,
+    pub families: Vec<FamilySummary>,
+    pub jump_candidates: Vec<crate::query::FamilyJumpCandidate>,
+    pub collections: Vec<crate::curation::CollectionRecord>,
+    pub tags: Vec<crate::curation::TagRecord>,
+    pub snapshots: Vec<crate::snapshot::SnapshotSummary>,
+    pub trash_items: Vec<crate::trash::TrashItem>,
+}
+
+fn wrap_subquery_error<E: std::error::Error + Send + Sync + 'static>(err: E) -> DbError {
+    DbError::Sqlite(rusqlite::Error::FromSqlConversionFailure(
+        0,
+        rusqlite::types::Type::Text,
+        Box::new(err),
+    ))
+}
+
+fn curation_err_to_db(err: crate::curation::CurationError) -> DbError {
+    match err {
+        crate::curation::CurationError::Db(db_err) => db_err,
+        crate::curation::CurationError::Sqlite(sq_err) => DbError::Sqlite(sq_err),
+        other => wrap_subquery_error(other),
+    }
+}
+
+fn snapshot_err_to_db(err: crate::snapshot::SnapshotError) -> DbError {
+    match err {
+        crate::snapshot::SnapshotError::Db(db_err) => db_err,
+        crate::snapshot::SnapshotError::Sqlite(sq_err) => DbError::Sqlite(sq_err),
+        other => wrap_subquery_error(other),
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct CurationLookupEntry {
+    favorite: bool,
+    rating: u8,
+    verdict: LicenseVerdict,
+    source: LicenseSource,
+}
+
+fn parse_json_vec_or_empty<T: serde::de::DeserializeOwned>(raw: &str) -> Result<Vec<T>, DbError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(serde_json::from_str(trimmed)?)
 }
 
 struct FamilyRecord {
@@ -1581,7 +2432,6 @@ struct FamilyRecord {
     postscript_names: Vec<String>,
     scripts: Vec<String>,
     opentype_features: Vec<String>,
-    cmap_ranges: Vec<(u32, u32)>,
     max_mtime: (i64, u32),
     max_updated_at: String,
     is_recent_import: bool,

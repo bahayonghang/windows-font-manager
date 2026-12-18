@@ -22,6 +22,7 @@ pub mod test_fixtures;
 pub mod trash;
 
 pub use audit::{AuditEntry, AuditFilter, NewAuditEntry};
+pub use db::{DbDesktopCatalog, DesktopCatalogQuery};
 pub use export::{
     DuplicateConflict, DuplicateConflictKind, ExportError, ExportFamilyResult, FaceDetail,
     FamilyCurationDetail, FamilyDetail, GlyphEntry, GlyphPage, SLIM_OPENTYPE_FEATURE_LIMIT,
@@ -36,8 +37,8 @@ pub use model::{
 };
 pub use paths::DataRoot;
 pub use query::{
-    FaceQueryResult, FamilyQueryResult, FamilyScope, LicenseCoverage, LicenseFilter,
-    QueryParseError, ScopeCounts, SortOrder,
+    FaceQueryResult, FamilyJumpCandidate, FamilyQueryResult, FamilyScope, LicenseCoverage,
+    LicenseFilter, QueryParseError, ScopeCounts, SortOrder,
 };
 pub use trash::{
     MoveToTrashResult, PurgeTrashResult, RestoreFromTrashResult, RestoredTrashItem, TrashItem,

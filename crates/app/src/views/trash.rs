@@ -6,12 +6,12 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 
-use font_core::model::{LanguagePref, LibraryConfig};
+use font_core::model::{Config, LanguagePref, LibraryConfig};
 use font_core::trash::TrashItem;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use wfm::{DEFAULT_WATCH_DEBOUNCE, FontService, ImportFontsResult, LibraryWatchManager};
+use wfm::{DEFAULT_WATCH_DEBOUNCE, ImportFontsResult, LibraryListResult, LibraryWatchManager};
 
 use crate::i18n::{
     StrKey, fmt_trash_confirm_delete_body, fmt_trash_confirm_empty_body,
@@ -84,7 +84,7 @@ pub struct TrashAndLibraryState {
 }
 
 impl TrashAndLibraryState {
-    pub fn new(service: Option<&FontService>, cx: &mut Context<AppShell>) -> Self {
+    pub fn new(initial_config: Option<&Config>, cx: &mut Context<AppShell>) -> Self {
         let watch_signal = Arc::new(WatchSignal::default());
 
         // Event-driven watcher bridge: parks on Condvar when idle (zero polling timers).
@@ -113,10 +113,18 @@ impl TrashAndLibraryState {
         })
         .detach();
 
+        let (libraries, active_library_id) = match initial_config {
+            Some(cfg) => (
+                cfg.libraries.clone(),
+                cfg.active_library_id().map(ToOwned::to_owned),
+            ),
+            None => (Vec::new(), None),
+        };
+
         let mut state = Self {
             trash_items: Vec::new(),
-            libraries: Vec::new(),
-            active_library_id: None,
+            libraries,
+            active_library_id,
             library_picker_open: false,
             pending_confirm: None,
             dialog_focus: cx.focus_handle(),
@@ -124,19 +132,21 @@ impl TrashAndLibraryState {
             watch_manager: LibraryWatchManager::new(),
             watch_signal,
         };
-        if let Some(svc) = service {
-            state.refresh_from_service(svc);
-        }
+        state.sync_active_watcher();
         state
     }
 
-    /// Reload Trash entries and Library configuration from [`FontService`], syncing the live
+    /// Apply asynchronously loaded Trash entries and Library configuration, syncing the live
     /// recursive directory watcher whenever the active Library directory changes.
-    pub fn refresh_from_service(&mut self, service: &FontService) {
-        if let Ok(items) = service.list_trash() {
+    pub fn apply_loaded(
+        &mut self,
+        trash_items: Option<Vec<TrashItem>>,
+        libraries: Option<LibraryListResult>,
+    ) {
+        if let Some(items) = trash_items {
             self.trash_items = items;
         }
-        if let Ok(libs) = service.list_libraries() {
+        if let Some(libs) = libraries {
             self.active_library_id = libs.active_library_id;
             self.libraries = libs.libraries;
             self.sync_active_watcher();
@@ -268,7 +278,7 @@ pub fn start_import_paths(shell: &mut AppShell, paths: Vec<PathBuf>, cx: &mut Co
                         shell.language(),
                     )));
                     shell.set_error(None);
-                    shell.reload_cached();
+                    shell.reload_cached(cx);
                     shell.bump_preview_generation();
                 }
                 Err(err) => {
@@ -334,7 +344,7 @@ pub fn trigger_add_library_picker(shell: &mut AppShell, cx: &mut Context<AppShel
                     };
                     shell.set_notice(Some(msg));
                     shell.set_error(None);
-                    shell.reload_cached();
+                    shell.reload_cached(cx);
                     shell.bump_preview_generation();
                 }
                 Err(err) => {
@@ -383,7 +393,7 @@ pub fn switch_active_library(shell: &mut AppShell, id: String, cx: &mut Context<
                     };
                     shell.set_notice(Some(msg));
                     shell.set_error(None);
-                    shell.reload_cached();
+                    shell.reload_cached(cx);
                     shell.bump_preview_generation();
                 }
                 Err(err) => {
@@ -418,7 +428,7 @@ pub fn detach_library(shell: &mut AppShell, id: String, cx: &mut Context<AppShel
             };
             shell.set_notice(Some(msg));
             shell.set_error(None);
-            shell.reload_cached();
+            shell.reload_cached(cx);
             shell.bump_preview_generation();
         }
         Err(err) => {
@@ -428,7 +438,8 @@ pub fn detach_library(shell: &mut AppShell, id: String, cx: &mut Context<AppShel
     cx.notify();
 }
 
-/// Move target Family names into **Trash** (deactivates first; strictly refuses System fonts).
+/// Move target Family names into **Trash** off the UI thread (deactivates first; refuses System fonts)
+/// and evicts cached preview bitmaps + raw font bytes for every moved file path.
 pub fn move_families_to_trash(
     shell: &mut AppShell,
     targets: Vec<String>,
@@ -440,86 +451,118 @@ pub fn move_families_to_trash(
     if targets.is_empty() {
         return;
     }
-    let lang = shell.language();
-    match svc.move_to_trash(&targets) {
-        Ok(res) => {
-            let msg = match lang {
-                LanguagePref::ZhCn => {
-                    let mut m = format!("已将 {} 个字体文件移入回收站", res.moved.len());
-                    if !res.skipped_system.is_empty() {
-                        m.push_str(&format!(
-                            "，跳过 {} 个系统字体（只读保护）",
-                            res.skipped_system.len()
-                        ));
+    cx.spawn(async move |this, cx| {
+        let res = cx
+            .background_executor()
+            .spawn(async move { svc.move_to_trash(&targets) })
+            .await;
+        let _ = this.update(cx, |shell, cx| {
+            let lang = shell.language();
+            match res {
+                Ok(res) => {
+                    for item in &res.moved {
+                        shell.evict_preview_path(&item.original_path);
                     }
-                    m
+                    let msg = match lang {
+                        LanguagePref::ZhCn => {
+                            let mut m = format!("已将 {} 个字体文件移入回收站", res.moved.len());
+                            if !res.skipped_system.is_empty() {
+                                m.push_str(&format!(
+                                    "，跳过 {} 个系统字体（只读保护）",
+                                    res.skipped_system.len()
+                                ));
+                            }
+                            m
+                        }
+                        LanguagePref::En => {
+                            let mut m = format!("Moved {} font file(s) to Trash", res.moved.len());
+                            if !res.skipped_system.is_empty() {
+                                m.push_str(&format!(
+                                    ", skipped {} System font(s) (read-only)",
+                                    res.skipped_system.len()
+                                ));
+                            }
+                            m
+                        }
+                    };
+                    shell.set_notice(Some(msg));
+                    shell.set_error(None);
+                    shell.specimen_state.invalidate_face_cache();
+                    shell.compare_state.invalidate_cache();
+                    shell.reload_cached(cx);
+                    shell.bump_preview_generation();
                 }
-                LanguagePref::En => {
-                    let mut m = format!("Moved {} font file(s) to Trash", res.moved.len());
-                    if !res.skipped_system.is_empty() {
-                        m.push_str(&format!(
-                            ", skipped {} System font(s) (read-only)",
-                            res.skipped_system.len()
-                        ));
-                    }
-                    m
+                Err(err) => {
+                    shell.set_error(Some(err.to_string()));
                 }
-            };
-            shell.set_notice(Some(msg));
-            shell.set_error(None);
-            shell.reload_cached();
-            shell.bump_preview_generation();
-        }
-        Err(err) => {
-            shell.set_error(Some(err.to_string()));
-        }
-    }
-    cx.notify();
+            }
+            cx.notify();
+        });
+    })
+    .detach();
 }
 
-/// 1-click restore one **Trash** item back to its original path (or collision-safe renamed path).
+/// 1-click restore one **Trash** item back to its original path (or collision-safe renamed path)
+/// off the UI thread, evicting any stale preview cache entry at the destination path.
 pub fn restore_trash_item(shell: &mut AppShell, id: String, cx: &mut Context<AppShell>) {
     let Some(svc) = shell.service_arc() else {
         return;
     };
-    let lang = shell.language();
-    match svc.restore_from_trash(&[id]) {
-        Ok(res) => {
-            if let Some(item) = res.restored.first() {
-                let msg = if item.renamed {
-                    let fallback = crate::i18n::pick(lang, "新文件", "renamed file");
-                    let name = item
-                        .restored_path
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or(fallback);
-                    match lang {
-                        LanguagePref::ZhCn => {
-                            format!("已恢复「{}」并重命名为 {name}", item.family_name)
-                        }
-                        LanguagePref::En => {
-                            format!("Restored \"{}\" as {name}", item.family_name)
-                        }
+    cx.spawn(async move |this, cx| {
+        let res = cx
+            .background_executor()
+            .spawn(async move { svc.restore_from_trash(&[id]) })
+            .await;
+        let _ = this.update(cx, |shell, cx| {
+            let lang = shell.language();
+            match res {
+                Ok(res) => {
+                    for item in &res.restored {
+                        shell.evict_preview_path(&item.restored_path);
                     }
-                } else {
-                    match lang {
-                        LanguagePref::ZhCn => format!("已恢复「{}」至原目录", item.family_name),
-                        LanguagePref::En => {
-                            format!("Restored \"{}\" to its original folder", item.family_name)
-                        }
+                    if let Some(item) = res.restored.first() {
+                        let msg = if item.renamed {
+                            let fallback = crate::i18n::pick(lang, "新文件", "renamed file");
+                            let name = item
+                                .restored_path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or(fallback);
+                            match lang {
+                                LanguagePref::ZhCn => {
+                                    format!("已恢复「{}」并重命名为 {name}", item.family_name)
+                                }
+                                LanguagePref::En => {
+                                    format!("Restored \"{}\" as {name}", item.family_name)
+                                }
+                            }
+                        } else {
+                            match lang {
+                                LanguagePref::ZhCn => {
+                                    format!("已恢复「{}」至原目录", item.family_name)
+                                }
+                                LanguagePref::En => format!(
+                                    "Restored \"{}\" to its original folder",
+                                    item.family_name
+                                ),
+                            }
+                        };
+                        shell.set_notice(Some(msg));
                     }
-                };
-                shell.set_notice(Some(msg));
+                    shell.set_error(None);
+                    shell.specimen_state.invalidate_face_cache();
+                    shell.compare_state.invalidate_cache();
+                    shell.reload_cached(cx);
+                    shell.bump_preview_generation();
+                }
+                Err(err) => {
+                    shell.set_error(Some(err.to_string()));
+                }
             }
-            shell.set_error(None);
-            shell.reload_cached();
-            shell.bump_preview_generation();
-        }
-        Err(err) => {
-            shell.set_error(Some(err.to_string()));
-        }
-    }
-    cx.notify();
+            cx.notify();
+        });
+    })
+    .detach();
 }
 
 /// Execute the pending permanent delete, move-to-trash, or empty-trash action confirmed in [`ConfirmDialog`].
@@ -535,35 +578,45 @@ fn execute_confirmed_trash_action(
     let Some(svc) = shell.service_arc() else {
         return;
     };
-    let lang = shell.language();
-    let result = match action {
-        TrashConfirmAction::PermanentDelete { id, .. } => svc.delete_from_trash_permanently(&[id]),
-        TrashConfirmAction::EmptyAll { .. } => svc.empty_trash(),
-        TrashConfirmAction::MoveFamiliesToTrash { .. } => unreachable!(),
-    };
-    match result {
-        Ok(res) => {
-            let freed = format_bytes(res.freed_bytes);
-            let msg = match lang {
-                LanguagePref::ZhCn => {
-                    format!("已永久删除 {} 个文件，释放 {freed}", res.removed_count)
+    cx.spawn(async move |this, cx| {
+        let result = cx
+            .background_executor()
+            .spawn(async move {
+                match action {
+                    TrashConfirmAction::PermanentDelete { id, .. } => {
+                        svc.delete_from_trash_permanently(&[id])
+                    }
+                    TrashConfirmAction::EmptyAll { .. } => svc.empty_trash(),
+                    TrashConfirmAction::MoveFamiliesToTrash { .. } => unreachable!(),
                 }
-                LanguagePref::En => {
-                    format!(
-                        "Permanently deleted {} file(s), freed {freed}",
-                        res.removed_count
-                    )
+            })
+            .await;
+        let _ = this.update(cx, |shell, cx| {
+            let lang = shell.language();
+            match result {
+                Ok(res) => {
+                    let freed = format_bytes(res.freed_bytes);
+                    let msg = match lang {
+                        LanguagePref::ZhCn => {
+                            format!("已永久删除 {} 个文件，释放 {freed}", res.removed_count)
+                        }
+                        LanguagePref::En => format!(
+                            "Permanently deleted {} file(s), freed {freed}",
+                            res.removed_count
+                        ),
+                    };
+                    shell.set_notice(Some(msg));
+                    shell.set_error(None);
+                    shell.reload_cached(cx);
                 }
-            };
-            shell.set_notice(Some(msg));
-            shell.set_error(None);
-            shell.reload_cached();
-        }
-        Err(err) => {
-            shell.set_error(Some(err.to_string()));
-        }
-    }
-    cx.notify();
+                Err(err) => {
+                    shell.set_error(Some(err.to_string()));
+                }
+            }
+            cx.notify();
+        });
+    })
+    .detach();
 }
 
 // ---------------------------------------------------------------------------

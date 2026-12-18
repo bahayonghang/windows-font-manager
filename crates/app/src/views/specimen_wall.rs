@@ -5,15 +5,16 @@
 //! compare toggle) plus per-card **Face** selection and independent font size — both
 //! remembered per family in [`SpecimenWallState`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use font_core::curation::normalize_family_key;
+use font_core::db::FaceFilter;
 use font_core::model::{FaceId, FamilySummary, LanguagePref};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use wfm::FontService;
+use wfm::{MAX_LIMIT, PageParams};
 
 use crate::i18n::{StrKey, tr};
 use crate::preview_cache::{PreviewLookup, PreviewRequest, ink_channels_from_tint};
@@ -46,12 +47,16 @@ pub struct SpecimenWallState {
     face_index_by_family: HashMap<String, usize>,
     size_by_family: HashMap<String, f32>,
     cached_faces: HashMap<String, Vec<SpecimenFaceChoice>>,
+    in_flight: HashSet<String>,
+    cache_gen: u64,
 }
 
 impl SpecimenWallState {
-    /// Drop cached face metadata (e.g. after rescan) while keeping per-family user preferences.
+    /// Drop cached face metadata (e.g. after rescan/trash/import) while keeping user preferences.
     pub fn invalidate_face_cache(&mut self) {
+        self.cache_gen = self.cache_gen.wrapping_add(1);
         self.cached_faces.clear();
+        self.in_flight.clear();
     }
 
     /// Resolve the current per-card font size for `family`, falling back to `default_size`.
@@ -122,48 +127,73 @@ impl SpecimenWallState {
             .min(face_count - 1)
     }
 
-    /// Lazily load and cache the ordered Face list for `family` from `FontService`.
-    pub fn faces_for(
-        &mut self,
-        family: &FamilySummary,
-        service: Option<&FontService>,
-    ) -> &[SpecimenFaceChoice] {
+    /// Return cached Face choices for `family` without ever querying SQLite on the UI thread.
+    ///
+    /// Single-face families resolve directly from `FamilySummary::sample_face_id`; multi-face
+    /// families return a fallback slice immediately on cache miss while [`Self::take_missing_fetch`]
+    /// schedules an asynchronous background load.
+    pub fn cached_or_fallback_faces(&mut self, family: &FamilySummary) -> Vec<SpecimenFaceChoice> {
         let key = normalize_family_key(&family.family);
-        if !self.cached_faces.contains_key(&key) {
-            let loaded = service
-                .and_then(|svc| svc.get_family_detail(&family.family, false).ok())
-                .map(|detail| {
-                    detail
-                        .faces
-                        .into_iter()
-                        .map(|f| SpecimenFaceChoice {
-                            id: f.id,
-                            style: f.style,
-                            weight_class: f.weight_class,
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| {
-                    vec![SpecimenFaceChoice {
-                        id: family.sample_face_id.clone(),
-                        style: "Regular".to_owned(),
-                        weight_class: 400,
-                    }]
-                });
-
-            // Initialize default remembered face index to the family's sample_face_id when unset.
-            if !self.face_index_by_family.contains_key(&key)
-                && let Some(pos) = loaded.iter().position(|f| f.id == family.sample_face_id)
-            {
-                self.face_index_by_family.insert(key.clone(), pos);
-            }
-            self.cached_faces.insert(key.clone(), loaded);
+        if let Some(cached) = self.cached_faces.get(&key) {
+            return cached.clone();
         }
-        self.cached_faces
-            .get(&key)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+        let fallback = vec![SpecimenFaceChoice {
+            id: family.sample_face_id.clone(),
+            style: "Regular".to_owned(),
+            weight_class: 400,
+        }];
+        if family.face_count <= 1 {
+            self.cached_faces.insert(key, fallback.clone());
+        }
+        fallback
+    }
+
+    /// Claim one asynchronous background Face-list fetch if `family` has multiple faces and is not
+    /// yet cached or in-flight.
+    pub fn take_missing_fetch(&mut self, family: &FamilySummary) -> Option<(u64, String, FaceId)> {
+        if family.face_count <= 1 {
+            return None;
+        }
+        let key = normalize_family_key(&family.family);
+        if self.cached_faces.contains_key(&key) || !self.in_flight.insert(key) {
+            return None;
+        }
+        Some((
+            self.cache_gen,
+            family.family.clone(),
+            family.sample_face_id.clone(),
+        ))
+    }
+
+    /// Apply asynchronously loaded Face choices if `req_gen` still matches `cache_gen`.
+    pub fn apply_loaded_faces(
+        &mut self,
+        req_gen: u64,
+        family_name: &str,
+        sample_face_id: &FaceId,
+        loaded: Vec<SpecimenFaceChoice>,
+    ) -> bool {
+        if req_gen != self.cache_gen {
+            return false;
+        }
+        let key = normalize_family_key(family_name);
+        self.in_flight.remove(&key);
+        let choices = if loaded.is_empty() {
+            vec![SpecimenFaceChoice {
+                id: sample_face_id.clone(),
+                style: "Regular".to_owned(),
+                weight_class: 400,
+            }]
+        } else {
+            loaded
+        };
+        if !self.face_index_by_family.contains_key(&key)
+            && let Some(pos) = choices.iter().position(|f| &f.id == sample_face_id)
+        {
+            self.face_index_by_family.insert(key.clone(), pos);
+        }
+        self.cached_faces.insert(key, choices);
+        true
     }
 }
 
@@ -184,73 +214,143 @@ pub fn render_specimen_wall(
             let ink_channels = ink_channels_from_tint(t.ink);
             let svc = this.service_arc();
             let lang = this.language();
+            let mut pending_fetches: Vec<(u64, String, FaceId)> = Vec::new();
 
-            range
-                .map(|row_ix| {
-                    let start = row_ix * SPECIMEN_WALL_COLS;
-                    let mut row = h_flex()
-                        .w_full()
-                        .px(px(SPACE_XL))
-                        .py(px(SPACE_XS))
-                        .gap(px(SPACE_MD));
+            let rows: Vec<_> =
+                range
+                    .map(|row_ix| {
+                        let start = row_ix * SPECIMEN_WALL_COLS;
+                        let mut row = h_flex()
+                            .w_full()
+                            .px(px(SPACE_XL))
+                            .py(px(SPACE_XS))
+                            .gap(px(SPACE_MD));
 
-                    for col in 0..SPECIMEN_WALL_COLS {
-                        let ix = start + col;
-                        if let Some(family) = this.families().get(ix).cloned() {
-                            let (face_id, face_style, face_idx, face_count, card_size, custom_size) = {
-                                let faces: Vec<SpecimenFaceChoice> = this
-                                    .specimen_state
-                                    .faces_for(&family, svc.as_deref())
-                                    .to_vec();
-                                let face_count = faces.len().max(1);
-                                let face_idx =
-                                    this.specimen_state.face_index_for(&family.family, face_count);
-                                let chosen = faces.get(face_idx);
-                                let fid = chosen
-                                    .map(|f| f.id.clone())
-                                    .unwrap_or_else(|| family.sample_face_id.clone());
-                                let style = chosen
-                                    .map(|f| f.style.clone())
-                                    .unwrap_or_else(|| "Regular".to_owned());
-                                let sz =
-                                    this.specimen_state.font_size_for(&family.family, global_size);
-                                let is_custom = this.specimen_state.has_custom_size(&family.family);
-                                (fid, style, face_idx, face_count, sz, is_custom)
-                            };
+                        for col in 0..SPECIMEN_WALL_COLS {
+                            let ix = start + col;
+                            if let Some(family) = this.families().get(ix).cloned() {
+                                if svc.is_some()
+                                    && let Some(req) =
+                                        this.specimen_state.take_missing_fetch(&family)
+                                {
+                                    pending_fetches.push(req);
+                                }
+                                let (
+                                    face_id,
+                                    face_style,
+                                    face_idx,
+                                    face_count,
+                                    card_size,
+                                    custom_size,
+                                ) = {
+                                    let faces =
+                                        this.specimen_state.cached_or_fallback_faces(&family);
+                                    let face_count = family.face_count.max(faces.len()).max(1);
+                                    let face_idx = this
+                                        .specimen_state
+                                        .face_index_for(&family.family, faces.len().max(1));
+                                    let chosen = faces.get(face_idx);
+                                    let fid = chosen
+                                        .map(|f| f.id.clone())
+                                        .unwrap_or_else(|| family.sample_face_id.clone());
+                                    let style = chosen
+                                        .map(|f| f.style.clone())
+                                        .unwrap_or_else(|| "Regular".to_owned());
+                                    let sz = this
+                                        .specimen_state
+                                        .font_size_for(&family.family, global_size);
+                                    let is_custom =
+                                        this.specimen_state.has_custom_size(&family.family);
+                                    (fid, style, face_idx, face_count, sz, is_custom)
+                                };
 
-                            let text = this.effective_preview_text(&family);
-                            let lookup = this.preview_cache_mut().request_or_get(PreviewRequest {
-                                face_id,
-                                text,
-                                size_px: card_size,
-                                dpi_scale: dpi,
-                                ink_channels,
-                                max_width_px: 520,
-                                max_lines: 3,
-                            });
-                            let selected = this.is_family_selected(&family.family);
-                            let in_compare = this.is_in_compare(&family.family);
-                            row = row.child(render_specimen_card(
-                                &family,
-                                ix,
-                                selected,
-                                in_compare,
-                                &face_style,
-                                face_idx,
-                                face_count,
-                                card_size,
-                                custom_size,
-                                lookup,
-                                lang,
-                                cx,
-                            ));
-                        } else {
-                            row = row.child(div().flex_1().min_w_0());
+                                let text = this.effective_preview_text(&family);
+                                let lookup =
+                                    this.preview_cache_mut().request_or_get(PreviewRequest {
+                                        face_id,
+                                        text,
+                                        size_px: card_size,
+                                        dpi_scale: dpi,
+                                        ink_channels,
+                                        max_width_px: 520,
+                                        max_lines: 3,
+                                    });
+                                let selected = this.is_family_selected(&family.family);
+                                let in_compare = this.is_in_compare(&family.family);
+                                row = row.child(render_specimen_card(
+                                    &family,
+                                    ix,
+                                    selected,
+                                    in_compare,
+                                    &face_style,
+                                    face_idx,
+                                    face_count,
+                                    card_size,
+                                    custom_size,
+                                    lookup,
+                                    lang,
+                                    cx,
+                                ));
+                            } else {
+                                row = row.child(div().flex_1().min_w_0());
+                            }
                         }
-                    }
-                    row
+                        row
+                    })
+                    .collect();
+
+            if !pending_fetches.is_empty()
+                && let Some(svc) = svc
+            {
+                cx.spawn(async move |this, cx| {
+                    let loaded_batch = cx
+                        .background_executor()
+                        .spawn(async move {
+                            pending_fetches
+                                .into_iter()
+                                .map(|(req_gen, fam_name, sample_id)| {
+                                    let filter = FaceFilter {
+                                        family: Some(fam_name.clone()),
+                                        ..Default::default()
+                                    };
+                                    let choices = svc
+                                        .list_faces(
+                                            &filter,
+                                            PageParams::new(Some(MAX_LIMIT), Some(0)),
+                                        )
+                                        .map(|page| {
+                                            page.into_items()
+                                                .into_iter()
+                                                .map(|f| SpecimenFaceChoice {
+                                                    id: f.id,
+                                                    style: f.style,
+                                                    weight_class: f.weight_class,
+                                                })
+                                                .collect::<Vec<_>>()
+                                        })
+                                        .unwrap_or_default();
+                                    (req_gen, fam_name, sample_id, choices)
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .await;
+
+                    let _ = this.update(cx, |shell, cx| {
+                        let mut changed = false;
+                        for (req_gen, fam_name, sample_id, choices) in loaded_batch {
+                            changed |= shell
+                                .specimen_state
+                                .apply_loaded_faces(req_gen, &fam_name, &sample_id, choices);
+                        }
+                        if changed {
+                            cx.notify();
+                        }
+                    });
                 })
-                .collect()
+                .detach();
+            }
+
+            rows
         }),
     )
     .track_scroll(scroll_handle)

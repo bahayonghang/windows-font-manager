@@ -746,3 +746,680 @@ fn recent_desc_sort_orders_by_newest_mtime_and_unknown_enums_list_valid_values()
         assert!(verdict_msg.contains(v), "missing {v} in {verdict_msg}");
     }
 }
+
+#[test]
+fn status_and_scope_counts_aggregate_via_sql_without_reading_json_columns() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("state.db");
+    let mut db = StateDb::open(&db_path).unwrap();
+
+    let make_face = |path: &PathBuf,
+                     index: u32,
+                     family: &str,
+                     source: Source,
+                     active: bool,
+                     session_only: bool| Face {
+        id: FaceId {
+            path: path.clone(),
+            index,
+        },
+        source,
+        format: FontFormat::Ttf,
+        family: family.into(),
+        localized_family: None,
+        style: if index == 0 {
+            "Regular".into()
+        } else {
+            "Bold".into()
+        },
+        postscript_name: None,
+        active,
+        session_only,
+        is_variable: false,
+        weight_class: if index == 0 { 400 } else { 700 },
+        is_italic: false,
+        glyph_count: 16,
+        char_count: 16,
+        cjk_count: 0,
+        scripts: vec!["Latin".into()],
+        opentype_features: vec!["liga".into()],
+        copyright: None,
+        license_text: None,
+        license_url: None,
+        version: None,
+        designer: None,
+        manufacturer: None,
+        file_size: 1024,
+        file_hash: None,
+        cmap_ranges: vec![(0x41, 0x5A)],
+    };
+
+    let upsert =
+        |db: &mut StateDb, rel: &str, source: Source, mtime_secs: i64, faces: Vec<Face>| {
+            let p = PathBuf::from(rel);
+            let key = normalize_path_key(&p);
+            db.upsert_file_and_faces(
+                &ScannedFileRecord {
+                    normalized_path: key,
+                    original_path: p,
+                    source,
+                    format: FontFormat::Ttf,
+                    mtime_secs,
+                    mtime_nanos: 0,
+                    file_size: 1024,
+                    file_hash: None,
+                },
+                &faces,
+            )
+            .unwrap();
+        };
+
+    let now_secs = chrono::Utc::now().timestamp();
+
+    // 1. Library family recent ONLY via RFC3339 updated_at (old mtime_secs = 1_000), inactive.
+    let p1 = PathBuf::from("library/recent_updated_at.ttf");
+    upsert(
+        &mut db,
+        "library/recent_updated_at.ttf",
+        Source::Library,
+        1_000,
+        vec![make_face(
+            &p1,
+            0,
+            "Lib Recent By UpdatedAt",
+            Source::Library,
+            false,
+            false,
+        )],
+    );
+
+    // 2. Library family recent ONLY via mtime_secs (updated_at backdated to 2000), active persistent.
+    let p2 = PathBuf::from("library/recent_mtime.ttf");
+    let k2 = normalize_path_key(&p2);
+    upsert(
+        &mut db,
+        "library/recent_mtime.ttf",
+        Source::Library,
+        now_secs,
+        vec![make_face(
+            &p2,
+            0,
+            "Lib Recent By Mtime",
+            Source::Library,
+            true,
+            false,
+        )],
+    );
+
+    // 3. Library family stale on both updated_at & mtime_secs, 2 faces (1 session-active, 1 inactive).
+    let p3 = PathBuf::from("library/stale_session.ttc");
+    let k3 = normalize_path_key(&p3);
+    upsert(
+        &mut db,
+        "library/stale_session.ttc",
+        Source::Library,
+        1_000,
+        vec![
+            make_face(&p3, 0, "Lib Stale Session", Source::Library, true, true),
+            make_face(&p3, 1, "Lib Stale Session", Source::Library, false, false),
+        ],
+    );
+
+    // 4. Library family stale, inactive even though session_only bit is 1 (must NOT count as session_active).
+    let p4 = PathBuf::from("library/inactive_session_flag.ttf");
+    let k4 = normalize_path_key(&p4);
+    upsert(
+        &mut db,
+        "library/inactive_session_flag.ttf",
+        Source::Library,
+        1_000,
+        vec![make_face(
+            &p4,
+            0,
+            "Lib Inactive SessionFlagOnly",
+            Source::Library,
+            false,
+            true,
+        )],
+    );
+
+    // 5. User family marked favorite (with case/whitespace variation), inactive (must NOT count as recent_imports).
+    let p5 = PathBuf::from("user/user_fav.ttf");
+    upsert(
+        &mut db,
+        "user/user_fav.ttf",
+        Source::User,
+        now_secs,
+        vec![make_face(
+            &p5,
+            0,
+            "User Favorite",
+            Source::User,
+            false,
+            false,
+        )],
+    );
+    db.set_favorite("  user favorite  ", true).unwrap();
+    // Orphan favorite without any indexed face MUST NOT inflate favorite counts.
+    db.set_favorite("Deleted Ghost Family", true).unwrap();
+
+    // 6. System family, active (must count in system & active, NEVER in recent_imports).
+    let p6 = PathBuf::from("system/sys_core.ttf");
+    upsert(
+        &mut db,
+        "system/sys_core.ttf",
+        Source::System,
+        now_secs,
+        vec![make_face(
+            &p6,
+            0,
+            "System Core",
+            Source::System,
+            true,
+            false,
+        )],
+    );
+
+    // 7. Two trash items.
+    for idx in 1..=2 {
+        let trash_item = font_core::TrashItem {
+            id: format!("trash-{idx}"),
+            trash_filename: format!("trashed_{idx}.ttf"),
+            original_path: PathBuf::from(format!("library/trashed_{idx}.ttf")),
+            library_id: Some("default".into()),
+            family_name: format!("Trashed Fam {idx}"),
+            style_name: "Regular".into(),
+            trashed_at: "2026-01-01T00:00:00Z".into(),
+            file_size: 512,
+        };
+        db.insert_trash_item(
+            &trash_item,
+            &tmp.path().join(format!("Trash/trashed_{idx}.ttf")),
+        )
+        .unwrap();
+    }
+
+    // Backdate updated_at on files 2, 3, 4 and replace all JSON text columns in `faces` with raw
+    // non-text BLOBs (`X'FFFE'`). Any SQL query that projects or reads `cmap_ranges_json`,
+    // `scripts_json`, or `opentype_features_json` as String/JSON will fail immediately!
+    {
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        for key in [&k2, &k3, &k4] {
+            raw.execute(
+                "UPDATE font_files SET updated_at = '2000-01-01T00:00:00Z' WHERE normalized_path = ?1",
+                rusqlite::params![key],
+            )
+            .unwrap();
+        }
+        raw.execute(
+            "UPDATE faces SET
+                cmap_ranges_json = X'FFFE',
+                scripts_json = X'FFFE',
+                opentype_features_json = X'FFFE'",
+            [],
+        )
+        .unwrap();
+    }
+
+    let scopes = db
+        .scope_counts()
+        .expect("scope_counts must aggregate via scalar SQL without reading JSON columns");
+    assert_eq!(scopes.all, 6);
+    assert_eq!(scopes.favorites, 1);
+    assert_eq!(scopes.recent_imports, 2);
+    assert_eq!(scopes.active, 3);
+    assert_eq!(scopes.session_active, 1);
+    assert_eq!(scopes.inactive, 3);
+    assert_eq!(scopes.system, 1);
+    assert_eq!(scopes.trash, 2);
+
+    let status = db
+        .status_counts()
+        .expect("status_counts must aggregate via scalar SQL without reading JSON columns");
+    assert_eq!(status.total_files, 6);
+    assert_eq!(status.total_faces, 7);
+    assert_eq!(status.total_families, 6);
+    assert_eq!(status.active_families, 3);
+    assert_eq!(status.inactive_families, 3);
+    assert_eq!(status.system_families, 1);
+    assert_eq!(status.favorite_families, 1);
+    assert_eq!(status.trash_count, 2);
+}
+
+#[test]
+fn lazy_projection_skips_json_columns_until_filtered_and_matches_cjk_ext_aliases_and_sorts() {
+    use font_core::model::TagColorKey;
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("state.db");
+    let mut db = StateDb::open(&db_path).unwrap();
+
+    // 1. ExtCjk Sans (.ttc, 2 faces, CJK Ext-B U+20000 in Regular + Ext-G U+30EDE in Bold)
+    let p_ext = PathBuf::from("library/ext_cjk.ttc");
+    let ext_reg = Face {
+        id: FaceId {
+            path: p_ext.clone(),
+            index: 0,
+        },
+        source: Source::Library,
+        format: FontFormat::Ttc,
+        family: "ExtCjk Sans".into(),
+        localized_family: Some("扩展汉字测试体".into()),
+        style: "Regular".into(),
+        postscript_name: Some("ExtCjkSans-Regular".into()),
+        active: false,
+        session_only: false,
+        is_variable: false,
+        weight_class: 400,
+        is_italic: false,
+        glyph_count: 100,
+        char_count: 50,
+        cjk_count: 10,
+        scripts: vec!["Han".into(), "Latin".into()],
+        opentype_features: vec!["liga".into(), "vert".into()],
+        copyright: None,
+        license_text: None,
+        license_url: None,
+        version: None,
+        designer: None,
+        manufacturer: None,
+        file_size: 4096,
+        file_hash: None,
+        cmap_ranges: vec![(0x41, 0x5A), (0x4E00, 0x4E05), (0x20000, 0x20002)],
+    };
+    let ext_bold = Face {
+        id: FaceId {
+            path: p_ext.clone(),
+            index: 1,
+        },
+        style: "Bold".into(),
+        postscript_name: Some("ExtCjkSans-Bold".into()),
+        weight_class: 700,
+        opentype_features: vec!["tnum".into()],
+        cmap_ranges: vec![(0x41, 0x5A), (0x30EDE, 0x30EDF)],
+        ..ext_reg.clone()
+    };
+    db.upsert_file_and_faces(
+        &ScannedFileRecord {
+            normalized_path: normalize_path_key(&p_ext),
+            original_path: p_ext,
+            source: Source::Library,
+            format: FontFormat::Ttc,
+            mtime_secs: 3_000,
+            mtime_nanos: 0,
+            file_size: 4096,
+            file_hash: None,
+        },
+        &[ext_reg, ext_bold],
+    )
+    .unwrap();
+    db.set_family_curation(
+        "ExtCjk Sans",
+        false,
+        4,
+        None,
+        LicenseVerdict::FreeCommercial,
+        LicenseSource::Auto,
+    )
+    .unwrap();
+
+    // 2. Flex Mono (.woff, variable, Cyrillic + Latin, smcp, FreePersonal, Favorite + Tag + Collection)
+    let p_flex = PathBuf::from("library/flex_mono.woff");
+    let flex_face = Face {
+        id: FaceId {
+            path: p_flex.clone(),
+            index: 0,
+        },
+        source: Source::Library,
+        format: FontFormat::Woff,
+        family: "Flex Mono".into(),
+        localized_family: None,
+        style: "Regular".into(),
+        postscript_name: Some("FlexMonoVF-Regular".into()),
+        active: true,
+        session_only: true,
+        is_variable: true,
+        weight_class: 400,
+        is_italic: false,
+        glyph_count: 80,
+        char_count: 60,
+        cjk_count: 0,
+        scripts: vec!["Cyrillic".into(), "Latin".into()],
+        opentype_features: vec!["smcp".into()],
+        copyright: None,
+        license_text: None,
+        license_url: None,
+        version: None,
+        designer: None,
+        manufacturer: None,
+        file_size: 2048,
+        file_hash: None,
+        cmap_ranges: vec![(0x41, 0x5A), (0x0410, 0x042F)],
+    };
+    db.upsert_file_and_faces(
+        &ScannedFileRecord {
+            normalized_path: normalize_path_key(&p_flex),
+            original_path: p_flex,
+            source: Source::Library,
+            format: FontFormat::Woff,
+            mtime_secs: 9_000,
+            mtime_nanos: 0,
+            file_size: 2048,
+            file_hash: None,
+        },
+        &[flex_face],
+    )
+    .unwrap();
+    db.set_family_curation(
+        "Flex Mono",
+        true,
+        5,
+        None,
+        LicenseVerdict::FreePersonal,
+        LicenseSource::Auto,
+    )
+    .unwrap();
+    let tag = db.create_tag("Code", TagColorKey::Blue).unwrap();
+    db.attach_tag("Flex Mono", "Code").unwrap();
+    let col = db.create_collection("Dev Pack", None).unwrap();
+    db.add_to_collection("Dev Pack", "Flex Mono").unwrap();
+
+    // 3. System Core (.ttf, active, System, Unknown license)
+    let p_sys = PathBuf::from("system/sys_ui.ttf");
+    let sys_face = Face {
+        id: FaceId {
+            path: p_sys.clone(),
+            index: 0,
+        },
+        source: Source::System,
+        format: FontFormat::Ttf,
+        family: "System UI".into(),
+        localized_family: None,
+        style: "Regular".into(),
+        postscript_name: Some("SystemUI-Regular".into()),
+        active: true,
+        session_only: false,
+        is_variable: false,
+        weight_class: 400,
+        is_italic: false,
+        glyph_count: 40,
+        char_count: 26,
+        cjk_count: 0,
+        scripts: vec!["Latin".into()],
+        opentype_features: vec!["kern".into()],
+        copyright: None,
+        license_text: None,
+        license_url: None,
+        version: None,
+        designer: None,
+        manufacturer: None,
+        file_size: 1024,
+        file_hash: None,
+        cmap_ranges: vec![(0x41, 0x5A)],
+    };
+    db.upsert_file_and_faces(
+        &ScannedFileRecord {
+            normalized_path: normalize_path_key(&p_sys),
+            original_path: p_sys,
+            source: Source::System,
+            format: FontFormat::Ttf,
+            mtime_secs: 1_000,
+            mtime_nanos: 0,
+            file_size: 1024,
+            file_hash: None,
+        },
+        &[sys_face],
+    )
+    .unwrap();
+
+    // --- Part A: Supplementary-plane CJK (U+20000 & U+30EDE), script aliases, features & sorts ---
+    let ext_fam = db
+        .query_families(
+            &FamilyFilter {
+                contains_chars: Some("𠀀 𰻞".into()),
+                ..Default::default()
+            },
+            50,
+            0,
+        )
+        .unwrap();
+    assert_eq!(ext_fam.total, 1);
+    assert_eq!(ext_fam.items[0].family, "ExtCjk Sans");
+    assert_eq!(ext_fam.coverage.faces, 2);
+    assert_eq!(ext_fam.coverage.classified, 2);
+    assert_eq!(ext_fam.coverage.unclassified, 0);
+
+    let ext_face = db
+        .query_faces(
+            &FaceFilter {
+                contains_chars: Some("𰻞".into()),
+                ..Default::default()
+            },
+            50,
+            0,
+        )
+        .unwrap();
+    assert_eq!(ext_face.total, 1);
+    assert_eq!(ext_face.items[0].family, "ExtCjk Sans");
+    assert_eq!(ext_face.items[0].style, "Bold");
+
+    for alias in ["cjk", "Chinese", "HAN"] {
+        let hit_fam = db
+            .query_families(
+                &FamilyFilter {
+                    script: Some(alias.into()),
+                    ..Default::default()
+                },
+                50,
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            hit_fam.total, 1,
+            "family script alias {alias} must match Han"
+        );
+        assert_eq!(hit_fam.items[0].family, "ExtCjk Sans");
+
+        let hit_faces = db
+            .query_faces(
+                &FaceFilter {
+                    script: Some(alias.into()),
+                    ..Default::default()
+                },
+                50,
+                0,
+            )
+            .unwrap();
+        assert_eq!(
+            hit_faces.total, 2,
+            "face script alias {alias} must match Han"
+        );
+    }
+
+    // --- Part B: Poison `cmap_ranges_json` -> routine & script/feature queries NEVER read it ---
+    let raw = rusqlite::Connection::open(&db_path).unwrap();
+    raw.execute("UPDATE faces SET cmap_ranges_json = X'FFFE'", [])
+        .unwrap();
+
+    for sort in SortOrder::ALL {
+        let fam_res = db
+            .query_families(
+                &FamilyFilter {
+                    sort,
+                    ..Default::default()
+                },
+                50,
+                0,
+            )
+            .expect("query_families without contains_chars must never read cmap_ranges_json");
+        assert_eq!(fam_res.total, 3);
+        assert_eq!(
+            fam_res.coverage.classified + fam_res.coverage.unclassified,
+            fam_res.coverage.faces
+        );
+
+        let face_res = db
+            .query_faces(
+                &FaceFilter {
+                    sort,
+                    ..Default::default()
+                },
+                50,
+                0,
+            )
+            .expect("query_faces without contains_chars must never read cmap_ranges_json");
+        assert_eq!(face_res.total, 4);
+        assert!(!face_res.items[0].scripts.is_empty());
+    }
+
+    // Script & OpenType feature filters still work while cmap_ranges_json is poisoned!
+    let script_only = db
+        .query_families(
+            &FamilyFilter {
+                script: Some("chinese".into()),
+                opentype_feature: Some("liga".into()),
+                ..Default::default()
+            },
+            50,
+            0,
+        )
+        .expect("script+feature filter must not read cmap_ranges_json");
+    assert_eq!(script_only.total, 1);
+    assert_eq!(script_only.items[0].family, "ExtCjk Sans");
+
+    // Collection & Tag scopes also work without reading cmap_ranges_json.
+    assert_eq!(
+        db.query_families(
+            &FamilyFilter {
+                scope: FamilyScope::Collection(col.id),
+                ..Default::default()
+            },
+            50,
+            0
+        )
+        .unwrap()
+        .total,
+        1
+    );
+    assert_eq!(
+        db.query_faces(
+            &FaceFilter {
+                scope: FamilyScope::Tag(tag.id),
+                ..Default::default()
+            },
+            50,
+            0
+        )
+        .unwrap()
+        .total,
+        1
+    );
+
+    // Passing non-empty contains_chars MUST read cmap_ranges_json (and fail on poisoned BLOB).
+    assert!(
+        db.query_families(
+            &FamilyFilter {
+                contains_chars: Some("A".into()),
+                ..Default::default()
+            },
+            50,
+            0
+        )
+        .is_err()
+    );
+    assert!(
+        db.query_faces(
+            &FaceFilter {
+                contains_chars: Some("A".into()),
+                ..Default::default()
+            },
+            50,
+            0
+        )
+        .is_err()
+    );
+
+    // --- Part C: Poison `opentype_features_json` -> skipped unless opentype_feature is passed ---
+    raw.execute("UPDATE faces SET opentype_features_json = X'FFFE'", [])
+        .unwrap();
+    assert_eq!(
+        db.query_families(
+            &FamilyFilter {
+                search: Some("flexmonovf".into()),
+                ..Default::default()
+            },
+            50,
+            0
+        )
+        .expect("query_families without opentype_feature must never read opentype_features_json")
+        .total,
+        1
+    );
+    assert_eq!(
+        db.query_faces(&FaceFilter::default(), 50, 0)
+            .expect("query_faces without opentype_feature must never read opentype_features_json")
+            .total,
+        4
+    );
+    assert!(
+        db.query_families(
+            &FamilyFilter {
+                opentype_feature: Some("smcp".into()),
+                ..Default::default()
+            },
+            50,
+            0
+        )
+        .is_err()
+    );
+
+    // --- Part D: Poison `scripts_json` on non-page rows -> query_families skips all, query_faces decodes page only ---
+    raw.execute(
+        "UPDATE faces SET scripts_json = X'FFFE' WHERE NOT (family = 'ExtCjk Sans' AND face_index = 0)",
+        [],
+    )
+    .unwrap();
+    let page_one_face = db.query_faces(&FaceFilter::default(), 1, 0).expect(
+        "query_faces without script filter must only decode scripts_json for the returned page",
+    );
+    assert_eq!(page_one_face.total, 4);
+    assert_eq!(page_one_face.items.len(), 1);
+    assert_eq!(
+        page_one_face.items[0].scripts,
+        vec!["Han".to_string(), "Latin".to_string()]
+    );
+
+    raw.execute("UPDATE faces SET scripts_json = X'FFFE'", [])
+        .unwrap();
+    assert_eq!(
+        db.query_families(&FamilyFilter::default(), 50, 0)
+            .expect("query_families without script filter must never read scripts_json")
+            .total,
+        3
+    );
+    // Read-only connection desktop catalog query ALSO succeeds with all three JSON columns poisoned!
+    let ro_db = StateDb::open_readonly(&db_path).unwrap();
+    let ro_snap = ro_db
+        .query_desktop_catalog(&font_core::DesktopCatalogQuery {
+            family_filter: Some(FamilyFilter::default()),
+            collection_name: None,
+            tag_name: None,
+        })
+        .expect(
+            "query_desktop_catalog on read-only connection must never read poisoned JSON columns",
+        );
+    assert_eq!(ro_snap.families.len(), 3);
+    assert_eq!(ro_snap.jump_candidates.len(), 3);
+    assert_eq!(ro_snap.scope_counts.all, 3);
+    assert!(
+        db.query_families(
+            &FamilyFilter {
+                script: Some("han".into()),
+                ..Default::default()
+            },
+            50,
+            0
+        )
+        .is_err()
+    );
+}

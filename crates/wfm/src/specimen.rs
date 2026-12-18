@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use font_core::db::{FaceFilter, StateDb};
+use font_core::db::{FaceFilter, StateDbPool};
 use font_core::model::{FaceId, FaceSlim};
 use font_core::parser::parse_font_file;
 use font_core::paths::normalize_path_key;
@@ -87,7 +87,7 @@ struct ResolvedFace {
 
 /// Execute a specimen render request against indexed state and/or a direct font file path.
 pub(crate) fn execute_render_specimen(
-    db: &StateDb,
+    db: &StateDbPool,
     data_root_dir: &Path,
     req: &RenderSpecimenRequest,
 ) -> Result<RenderSpecimenResult, ServiceError> {
@@ -177,7 +177,7 @@ fn resolve_theme_palette(theme: &str) -> Result<([u8; 4], [u8; 4]), ServiceError
 }
 
 fn resolve_target_face(
-    db: &StateDb,
+    db: &StateDbPool,
     req: &RenderSpecimenRequest,
 ) -> Result<ResolvedFace, ServiceError> {
     if let Some(ref face_path) = req.face_path {
@@ -187,13 +187,17 @@ fn resolve_target_face(
             index,
         };
 
-        // Prefer indexed metadata if present; otherwise parse directly from disk.
+        // Prefer indexed metadata if present (releasing the read connection before any disk parse).
         let target_key = normalize_path_key(face_path);
-        let (all_faces, _) = db.list_faces(&FaceFilter::default(), usize::MAX, 0)?;
-        if let Some(found) = all_faces
-            .into_iter()
-            .find(|f| f.id.index == index && normalize_path_key(&f.id.path) == target_key)
-        {
+        let indexed_match = db.with_read(|conn| {
+            let (all_faces, _) = conn.list_faces(&FaceFilter::default(), usize::MAX, 0)?;
+            Ok::<_, ServiceError>(
+                all_faces
+                    .into_iter()
+                    .find(|f| f.id.index == index && normalize_path_key(&f.id.path) == target_key),
+            )
+        })?;
+        if let Some(found) = indexed_match {
             return Ok(ResolvedFace {
                 id: found.id,
                 family: found.family,
@@ -229,7 +233,8 @@ fn resolve_target_face(
             family: Some(family.clone()),
             ..Default::default()
         };
-        let (faces, _) = db.list_faces(&filter, usize::MAX, 0)?;
+        let (faces, _) =
+            db.with_read(|conn| Ok::<_, ServiceError>(conn.list_faces(&filter, usize::MAX, 0)?))?;
         if faces.is_empty() {
             return Err(ServiceError::NotFound(format!(
                 "family '{family}' not found in index"

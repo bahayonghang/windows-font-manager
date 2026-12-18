@@ -9,13 +9,16 @@
 //!   queued jobs cleanly with zero idle polling timers.
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
 use font_core::model::FaceId;
+use font_core::paths::normalize_path_key;
 use font_core::raster::{
-    BoundedRasterCache, RasterOptions, hash_preview_text, rasterize_face_file,
+    BoundedRasterCache, RasterOptions, global_font_bytes_cache, hash_preview_text,
+    rasterize_face_file,
 };
 use gpui_kit::{RenderImage, Window};
 use image::{Frame, RgbaImage};
@@ -146,6 +149,14 @@ impl WorkQueue {
     fn clear_stale(&self) {
         if let Ok(mut guard) = self.state.lock() {
             guard.jobs.clear();
+        }
+    }
+
+    fn remove_path(&self, normalized_path: &str) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard
+                .jobs
+                .retain(|job| normalize_path_key(&job.key.face_id.path) != normalized_path);
         }
     }
 
@@ -329,6 +340,37 @@ impl PreviewCache {
             let _ = window.drop_image(image);
         }
     }
+
+    /// Actively evict cached preview bitmaps, queued jobs, and underlying raw font bytes for `path`,
+    /// scheduling any evicted `RenderImage` instances for deterministic GPU teardown.
+    pub fn evict_path(&mut self, path: &Path) -> usize {
+        let target = normalize_path_key(path);
+        global_font_bytes_cache().evict_path(path);
+        self.work_queue.remove_path(&target);
+        self.in_flight
+            .retain(|k| normalize_path_key(&k.face_id.path) != target);
+        self.failed
+            .retain(|k| normalize_path_key(&k.face_id.path) != target);
+        let evicted = self
+            .lru
+            .remove_where(|k| normalize_path_key(&k.face_id.path) == target);
+        let count = evicted.len();
+        for (_, old) in evicted {
+            self.pending_drops.push(old.image);
+        }
+        count
+    }
+
+    /// Clear all cached preview bitmaps, queued jobs, and underlying raw font bytes.
+    #[allow(dead_code)]
+    pub fn clear(&mut self) {
+        self.bump_generation();
+        self.failed.clear();
+        for (_, old) in self.lru.clear() {
+            self.pending_drops.push(old.image);
+        }
+        global_font_bytes_cache().clear();
+    }
 }
 
 impl Drop for PreviewCache {
@@ -474,5 +516,72 @@ mod tests {
         tight.ingest_completed(b2);
         assert_eq!(tight.pending_drops.len(), 1);
         assert!(tight.lru.current_bytes() <= tight.lru.max_bytes());
+    }
+
+    #[test]
+    fn preview_cache_shares_global_font_bytes_and_evict_path_releases_entries_without_file_lock() {
+        use font_core::raster::global_font_bytes_cache;
+        use font_core::test_fixtures::build_ttc;
+
+        let tmp = TempDir::new().unwrap();
+        let ttc_path = tmp.path().join("waterfall_suite.ttc");
+        let moved_path = tmp.path().join("waterfall_suite_trashed.ttc");
+        fs::write(
+            &ttc_path,
+            build_ttc(&[
+                TestFontSpec::regular("Waterfall Suite")
+                    .with_style("Regular", 400, false)
+                    .with_glyph_variant(0),
+                TestFontSpec::regular("Waterfall Suite")
+                    .with_style("Bold", 700, false)
+                    .with_glyph_variant(1),
+            ]),
+        )
+        .unwrap();
+
+        let (mut cache, done) = PreviewCache::new(8 * 1024 * 1024);
+        let sizes = [18.0f32, 28.0, 42.0];
+        let mut total_requests = 0usize;
+        for index in [0u32, 1u32] {
+            for size_px in sizes {
+                total_requests += 1;
+                let lookup = cache.request_or_get(PreviewRequest {
+                    face_id: FaceId {
+                        path: ttc_path.clone(),
+                        index,
+                    },
+                    text: "Specimen Waterfall".into(),
+                    size_px,
+                    dpi_scale: 1.0,
+                    ink_channels: [26, 26, 26],
+                    max_width_px: 480,
+                    max_lines: 1,
+                });
+                assert!(matches!(lookup, PreviewLookup::Loading));
+            }
+        }
+
+        let mut completed_total = 0usize;
+        while completed_total < total_requests {
+            let batch = done.wait_drain_blocking().unwrap();
+            completed_total += batch.len();
+            cache.ingest_completed(batch);
+        }
+
+        assert_eq!(cache.lru.len(), total_requests);
+        assert!(global_font_bytes_cache().contains_path(&ttc_path));
+
+        // Evicting by path clears both PreviewCache bitmaps (queuing GPU texture drops)
+        // and the underlying raw bytes in global_font_bytes_cache(), allowing immediate move on Windows.
+        let evicted = cache.evict_path(&ttc_path);
+        assert_eq!(evicted, total_requests);
+        assert_eq!(cache.lru.len(), 0);
+        assert_eq!(cache.lru.current_bytes(), 0);
+        assert_eq!(cache.pending_drops.len(), total_requests);
+        assert!(!global_font_bytes_cache().contains_path(&ttc_path));
+
+        fs::rename(&ttc_path, &moved_path).unwrap();
+        assert!(!ttc_path.exists());
+        assert!(moved_path.is_file());
     }
 }

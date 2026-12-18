@@ -4,10 +4,13 @@
 //! WOFF1 decompression from [`crate::parser`]) via [`swash::FontRef::from_index`],
 //! never looks up fonts by family name, and never touches GPUI or Win32.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::UNIX_EPOCH;
 
 use lru::LruCache;
 use swash::scale::image::Content;
@@ -19,9 +22,12 @@ use thiserror::Error;
 
 use crate::model::FaceId;
 use crate::parser::{ParseError, unwrap_sfnt_bytes};
+use crate::paths::normalize_path_key;
 
 /// Hard safety ceiling per axis (prevents runaway allocations on pathological inputs).
 const MAX_CANVAS_DIM: u32 = 8192;
+/// Default memory ceiling for cached raw **Font file** bytes (128 MiB).
+pub const DEFAULT_FONT_BYTES_CACHE_BYTES: usize = 128 * 1024 * 1024;
 /// Default Chinese preview text for CJK-heavy faces.
 pub const DEFAULT_CJK_PREVIEW_TEXT: &str =
     "永和九年，岁在癸丑，暮春之初，会于会稽山阴之兰亭。0123456789";
@@ -147,16 +153,35 @@ pub fn hash_preview_text(text: &str) -> u64 {
     hash
 }
 
-/// Load a **Font file** from disk and rasterize `text` using the exact `(path, index)` **Face**.
+/// Process-wide bounded single-flight **Font file** byte cache (`128 MiB` ceiling).
+///
+/// Shared by [`rasterize_face_file`], `wfm::FontService::render_specimen`, and GPUI's
+/// `PreviewCache`. Every disk load uses [`std::fs::read`] so the OS file handle closes
+/// immediately before bytes enter memory (never `mmap`).
+pub fn global_font_bytes_cache() -> &'static FontBytesCache {
+    static GLOBAL: OnceLock<FontBytesCache> = OnceLock::new();
+    GLOBAL.get_or_init(|| FontBytesCache::new(DEFAULT_FONT_BYTES_CACHE_BYTES))
+}
+
+/// Load a **Font file** through [`global_font_bytes_cache`] and rasterize `text` using
+/// the exact `(path, index)` **Face**.
 pub fn rasterize_face_file(
     face: &FaceId,
     text: &str,
     opts: &RasterOptions,
 ) -> Result<RasterBitmap, RasterError> {
-    let bytes = fs::read(&face.path).map_err(|source| RasterError::Io {
-        path: face.path.clone(),
-        source,
-    })?;
+    rasterize_face_file_with_cache(global_font_bytes_cache(), face, text, opts)
+}
+
+/// Load a **Font file** through an explicit [`FontBytesCache`] and rasterize `text` using
+/// the exact `(path, index)` **Face**.
+pub fn rasterize_face_file_with_cache(
+    cache: &FontBytesCache,
+    face: &FaceId,
+    text: &str,
+    opts: &RasterOptions,
+) -> Result<RasterBitmap, RasterError> {
+    let bytes = cache.get_or_load(&face.path)?;
     rasterize_font_bytes(&bytes, face.index, text, opts)
 }
 
@@ -434,6 +459,35 @@ impl<K: Eq + Hash, V> BoundedRasterCache<K, V> {
         evicted
     }
 
+    /// Remove `key` if present, subtracting its accounted byte size and returning the evicted value.
+    pub fn remove(&mut self, key: &K) -> Option<V> {
+        let (_, (val, bytes)) = self.cache.pop_entry(key)?;
+        self.current_bytes = self.current_bytes.saturating_sub(bytes);
+        Some(val)
+    }
+
+    /// Evict all entries whose key satisfies `predicate`, returning every removed `(K, V)` pair.
+    pub fn remove_where<F>(&mut self, mut predicate: F) -> Vec<(K, V)>
+    where
+        K: Clone,
+        F: FnMut(&K) -> bool,
+    {
+        let keys_to_remove: Vec<K> = self
+            .cache
+            .iter()
+            .filter(|(k, _)| predicate(k))
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut evicted = Vec::with_capacity(keys_to_remove.len());
+        for k in keys_to_remove {
+            if let Some((ek, (ev, ebytes))) = self.cache.pop_entry(&k) {
+                self.current_bytes = self.current_bytes.saturating_sub(ebytes);
+                evicted.push((ek, ev));
+            }
+        }
+        evicted
+    }
+
     /// Evict every entry and return all `(K, V)` pairs.
     pub fn clear(&mut self) -> Vec<(K, V)> {
         let mut evicted = Vec::with_capacity(self.cache.len());
@@ -445,6 +499,312 @@ impl<K: Eq + Hash, V> BoundedRasterCache<K, V> {
     }
 }
 
+type FontBytesReader = dyn Fn(&Path) -> std::io::Result<Vec<u8>> + Send + Sync;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FileStamp {
+    file_size: u64,
+    mtime_secs: i64,
+    mtime_nanos: u32,
+}
+
+#[derive(Clone)]
+struct CachedFontBytes {
+    stamp: FileStamp,
+    bytes: Arc<[u8]>,
+}
+
+#[derive(Clone)]
+struct FlightFailure {
+    kind: std::io::ErrorKind,
+    message: String,
+}
+
+type FlightOutcome = Result<Arc<[u8]>, FlightFailure>;
+
+struct FlightSlot {
+    outcome: Mutex<Option<FlightOutcome>>,
+    ready: Condvar,
+    suppress_store: AtomicBool,
+}
+
+impl FlightSlot {
+    fn new() -> Self {
+        Self {
+            outcome: Mutex::new(None),
+            ready: Condvar::new(),
+            suppress_store: AtomicBool::new(false),
+        }
+    }
+
+    fn finish(&self, result: FlightOutcome) {
+        let mut guard = self
+            .outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(result);
+        drop(guard);
+        self.ready.notify_all();
+    }
+
+    fn wait(&self, path: &Path) -> Result<Arc<[u8]>, RasterError> {
+        let mut guard = self
+            .outcome
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let outcome = loop {
+            if let Some(ref done) = *guard {
+                break done.clone();
+            }
+            guard = self
+                .ready
+                .wait(guard)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        };
+        drop(guard);
+        match outcome {
+            Ok(bytes) => Ok(bytes),
+            Err(fail) => Err(RasterError::Io {
+                path: path.to_path_buf(),
+                source: std::io::Error::new(fail.kind, fail.message),
+            }),
+        }
+    }
+}
+
+struct FontBytesCacheInner {
+    lru: BoundedRasterCache<String, CachedFontBytes>,
+    in_flight: HashMap<(String, FileStamp), Arc<FlightSlot>>,
+}
+
+/// Thread-safe, byte-bounded raw **Font file** cache with single-flight deduplication.
+///
+/// Design invariants:
+/// - Keyed by [`normalize_path_key`] and validated against `(file_size, mtime_secs, mtime_nanos)`
+///   so in-place modifications or replacements automatically invalidate stale bytes.
+/// - Concurrent misses for the same `(normalized_path, stamp)` coalesce into a single disk read
+///   via [`Condvar`], sharing one immutable `Arc<[u8]>` across all callers.
+/// - Reads via [`std::fs::read`] so OS file handles close immediately upon load (never `mmap`),
+///   preventing Windows sharing/move locks when moving a previewed **Library** font to **Trash**.
+/// - Strictly honours `current_bytes() <= max_bytes()`; oversized files (`> max_bytes`) are
+///   shared across concurrent waiters of the active flight without being retained in the LRU.
+pub struct FontBytesCache {
+    inner: Mutex<FontBytesCacheInner>,
+    disk_loads: AtomicU64,
+    reader: Box<FontBytesReader>,
+}
+
+struct FlightLeaderGuard<'a> {
+    cache: &'a FontBytesCache,
+    flight_key: (String, FileStamp),
+    flight: Arc<FlightSlot>,
+    completed: bool,
+}
+
+impl Drop for FlightLeaderGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            {
+                let mut inner = self.cache.lock_inner();
+                inner.in_flight.remove(&self.flight_key);
+            }
+            self.flight.finish(Err(FlightFailure {
+                kind: std::io::ErrorKind::Other,
+                message: "single-flight font byte reader panicked".into(),
+            }));
+        }
+    }
+}
+
+impl FontBytesCache {
+    /// Create a byte-bounded font file cache backed by [`std::fs::read`].
+    pub fn new(max_bytes: usize) -> Self {
+        Self::with_reader(max_bytes, |path| fs::read(path))
+    }
+
+    /// Create a byte-bounded font file cache with a custom byte-loading adapter (for deterministic tests).
+    pub fn with_reader<F>(max_bytes: usize, reader: F) -> Self
+    where
+        F: Fn(&Path) -> std::io::Result<Vec<u8>> + Send + Sync + 'static,
+    {
+        Self {
+            inner: Mutex::new(FontBytesCacheInner {
+                lru: BoundedRasterCache::new(max_bytes),
+                in_flight: HashMap::new(),
+            }),
+            disk_loads: AtomicU64::new(0),
+            reader: Box::new(reader),
+        }
+    }
+
+    fn lock_inner(&self) -> MutexGuard<'_, FontBytesCacheInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn max_bytes(&self) -> usize {
+        self.lock_inner().lru.max_bytes()
+    }
+
+    pub fn current_bytes(&self) -> usize {
+        self.lock_inner().lru.current_bytes()
+    }
+
+    pub fn len(&self) -> usize {
+        self.lock_inner().lru.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lock_inner().lru.is_empty()
+    }
+
+    /// Return `true` if `path` currently resides in the in-memory LRU cache.
+    pub fn contains_path(&self, path: &Path) -> bool {
+        let key = normalize_path_key(path);
+        self.lock_inner().lru.peek(&key).is_some()
+    }
+
+    /// Total number of underlying disk reads executed by single-flight leaders.
+    pub fn disk_load_count(&self) -> u64 {
+        self.disk_loads.load(Ordering::Acquire)
+    }
+
+    /// Actively evict cached bytes for `path` (and suppress retention of any in-flight read
+    /// for `path`). Returns `true` if a cached entry was present and removed.
+    pub fn evict_path(&self, path: &Path) -> bool {
+        let key = normalize_path_key(path);
+        let mut inner = self.lock_inner();
+        for ((flight_key, _), flight) in &inner.in_flight {
+            if flight_key == &key {
+                flight.suppress_store.store(true, Ordering::Release);
+            }
+        }
+        inner.lru.remove(&key).is_some()
+    }
+
+    /// Clear all cached font bytes and suppress retention of any currently in-flight reads.
+    pub fn clear(&self) {
+        let mut inner = self.lock_inner();
+        for flight in inner.in_flight.values() {
+            flight.suppress_store.store(true, Ordering::Release);
+        }
+        inner.lru.clear();
+    }
+
+    /// Look up validated bytes for `path` or coalesce concurrent misses into a single disk read.
+    pub fn get_or_load(&self, path: &Path) -> Result<Arc<[u8]>, RasterError> {
+        let key = normalize_path_key(path);
+        let stamp = match read_file_stamp(path) {
+            Ok(stamp) => stamp,
+            Err(source) => {
+                // Drop any stale cached bytes if the file was removed or became inaccessible.
+                self.lock_inner().lru.remove(&key);
+                return Err(RasterError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        };
+
+        let flight = {
+            let mut inner = self.lock_inner();
+            if let Some(hit) = inner.lru.get(&key) {
+                if hit.stamp == stamp {
+                    return Ok(hit.bytes.clone());
+                }
+                inner.lru.remove(&key);
+            }
+
+            let flight_key = (key.clone(), stamp);
+            if let Some(existing) = inner.in_flight.get(&flight_key).cloned() {
+                drop(inner);
+                return existing.wait(path);
+            }
+
+            let created = Arc::new(FlightSlot::new());
+            inner.in_flight.insert(flight_key, created.clone());
+            created
+        };
+
+        let flight_key = (key.clone(), stamp);
+        let mut leader_guard = FlightLeaderGuard {
+            cache: self,
+            flight_key: flight_key.clone(),
+            flight: flight.clone(),
+            completed: false,
+        };
+
+        self.disk_loads.fetch_add(1, Ordering::AcqRel);
+        let read_result = (self.reader)(path);
+
+        match read_result {
+            Ok(raw) => {
+                let shared: Arc<[u8]> = Arc::from(raw);
+                let byte_len = shared.len();
+                {
+                    let mut inner = self.lock_inner();
+                    inner.in_flight.remove(&flight_key);
+                    let already_newer = inner.lru.peek(&key).is_some_and(|existing| {
+                        existing.stamp != stamp
+                            && (existing.stamp.mtime_secs, existing.stamp.mtime_nanos)
+                                >= (stamp.mtime_secs, stamp.mtime_nanos)
+                    });
+                    if !flight.suppress_store.load(Ordering::Acquire) && !already_newer {
+                        inner.lru.insert(
+                            key,
+                            CachedFontBytes {
+                                stamp,
+                                bytes: shared.clone(),
+                            },
+                            byte_len,
+                        );
+                    }
+                }
+                leader_guard.completed = true;
+                flight.finish(Ok(shared.clone()));
+                Ok(shared)
+            }
+            Err(source) => {
+                let failure = FlightFailure {
+                    kind: source.kind(),
+                    message: source.to_string(),
+                };
+                {
+                    let mut inner = self.lock_inner();
+                    inner.in_flight.remove(&flight_key);
+                }
+                leader_guard.completed = true;
+                flight.finish(Err(failure));
+                Err(RasterError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })
+            }
+        }
+    }
+}
+
+fn read_file_stamp(path: &Path) -> std::io::Result<FileStamp> {
+    let meta = fs::metadata(path)?;
+    let file_size = meta.len();
+    let (mtime_secs, mtime_nanos) = match meta.modified() {
+        Ok(t) => match t.duration_since(UNIX_EPOCH) {
+            Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+            Err(e) => {
+                let d = e.duration();
+                (-(d.as_secs() as i64), d.subsec_nanos())
+            }
+        },
+        Err(_) => (0, 0),
+    };
+    Ok(FileStamp {
+        file_size,
+        mtime_secs,
+        mtime_nanos,
+    })
+}
+
 /// Convenience helper for loading & rasterizing from a path + face index directly.
 pub fn rasterize_path(
     path: &Path,
@@ -453,6 +813,25 @@ pub fn rasterize_path(
     opts: &RasterOptions,
 ) -> Result<RasterBitmap, RasterError> {
     rasterize_face_file(
+        &FaceId {
+            path: path.to_path_buf(),
+            index: face_index,
+        },
+        text,
+        opts,
+    )
+}
+
+/// Convenience helper for loading & rasterizing from a path + face index through an explicit [`FontBytesCache`].
+pub fn rasterize_path_with_cache(
+    cache: &FontBytesCache,
+    path: &Path,
+    face_index: u32,
+    text: &str,
+    opts: &RasterOptions,
+) -> Result<RasterBitmap, RasterError> {
+    rasterize_face_file_with_cache(
+        cache,
         &FaceId {
             path: path.to_path_buf(),
             index: face_index,

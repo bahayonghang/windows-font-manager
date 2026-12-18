@@ -23,7 +23,7 @@ pub(crate) fn get_family_detail(
             "family name cannot be empty".into(),
         ));
     }
-    let detail = service.with_db(|db| Ok(db.get_family_detail(trimmed, full)?))?;
+    let detail = service.with_read_db(|db| Ok(db.get_family_detail(trimmed, full)?))?;
     detail.ok_or_else(|| ServiceError::NotFound(format!("family '{trimmed}' not found")))
 }
 
@@ -47,7 +47,7 @@ pub(crate) fn list_family_glyphs(
             max: MAX_LIMIT,
         });
     }
-    let page = service.with_db(|db| Ok(db.list_family_glyphs(trimmed, offset, limit)?))?;
+    let page = service.with_read_db(|db| Ok(db.list_family_glyphs(trimmed, offset, limit)?))?;
     page.ok_or_else(|| ServiceError::NotFound(format!("family '{trimmed}' not found")))
 }
 

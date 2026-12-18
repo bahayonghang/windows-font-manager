@@ -9,6 +9,7 @@ Persistent application state—the incremental font parse cache (keyed by path, 
 
 ## Consequences
 
-- Complex queries (localized-name search, character coverage, script/OpenType filters, **License verdict** counts, and paginated **Audit log** reads) run transactionally without loading huge JSON blobs into memory.
+- `StateDbPool` separates a single serialized writer connection from a pool of concurrent read-only WAL connections (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`, plus pure read-only cross-process opens for CLI and stdio MCP), while multi-core font parsing and sibling license inspection run outside the writer lock in short batched transactions (with zero SQLite writes on unchanged warm scans).
+- Scalar aggregate counts (`status`, `scope_counts`) run directly in SQL and `list_families` / `list_faces` project `cmap_ranges_json`, `scripts_json`, and `opentype_features_json` lazily only when those filters are active, avoiding multi-megabyte JSON deserialization during normal browsing and live search.
 - Curation data is keyed by **Family** name so deleting and re-importing a **Font file** preserves user **Tags**, ratings, and notes, while **Snapshots** store exact `FaceId` records (canonical path + face index) so restoring a **Snapshot** never activates duplicate copies of the same font name.
 - Portable deployments and isolated tests simply point `WFM_DATA_DIR` (or drop `portable.flag`) without touching real user data.

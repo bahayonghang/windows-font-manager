@@ -166,6 +166,7 @@ define_strings! {
     ),
 
     // --- Detail Panel ---
+    DetailLoading => ("正在加载字族详情…", "Loading family details…"),
     DetailFavActive => ("★ 已收藏", "★ Favorited"),
     DetailFavAdd => ("☆ 收藏", "☆ Favorite"),
     DetailCompareAdded => ("已加入对比", "In Compare"),
@@ -726,6 +727,16 @@ pub fn fmt_status_summary(lang: LanguagePref, families: usize, faces: usize) -> 
     }
 }
 
+pub fn fmt_scan_progress(lang: LanguagePref, processed: usize, total: usize) -> String {
+    if total == 0 {
+        return tr(lang, StrKey::ToolbarScanning).to_owned();
+    }
+    match lang {
+        LanguagePref::ZhCn => format!("扫描中 {processed}/{total}"),
+        LanguagePref::En => format!("Scanning {processed}/{total}"),
+    }
+}
+
 pub fn fmt_material_status(lang: LanguagePref, material: &str) -> String {
     match lang {
         LanguagePref::ZhCn => format!("材质：{material}"),
@@ -1048,7 +1059,7 @@ pub fn fmt_error_banner(lang: LanguagePref, err: &str) -> String {
 mod tests {
     use font_core::model::LanguagePref;
 
-    use super::{StrKey, fmt_tray_status, tr};
+    use super::{StrKey, fmt_scan_progress, fmt_tray_status, tr};
 
     #[test]
     fn every_string_key_has_non_empty_distinct_zh_and_en_translations() {
@@ -1074,6 +1085,28 @@ mod tests {
         assert_eq!(
             fmt_tray_status(LanguagePref::En, 12, 3),
             "Active 12 · Session 3"
+        );
+    }
+
+    #[test]
+    fn fmt_scan_progress_formats_bilingual_counts_and_zero_total_fallback() {
+        assert_eq!(fmt_scan_progress(LanguagePref::ZhCn, 0, 0), "扫描中…");
+        assert_eq!(fmt_scan_progress(LanguagePref::En, 0, 0), "Scanning…");
+        assert_eq!(
+            fmt_scan_progress(LanguagePref::ZhCn, 0, 842),
+            "扫描中 0/842"
+        );
+        assert_eq!(
+            fmt_scan_progress(LanguagePref::En, 0, 842),
+            "Scanning 0/842"
+        );
+        assert_eq!(
+            fmt_scan_progress(LanguagePref::ZhCn, 32, 842),
+            "扫描中 32/842"
+        );
+        assert_eq!(
+            fmt_scan_progress(LanguagePref::En, 842, 842),
+            "Scanning 842/842"
         );
     }
 }

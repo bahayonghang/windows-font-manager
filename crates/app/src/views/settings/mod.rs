@@ -74,6 +74,7 @@ pub struct SettingsState {
     pub audit_entries: Vec<AuditEntry>,
     pub audit_total: usize,
     pub audit_offset: usize,
+    pub audit_gen: u64,
     _search_sub: Subscription,
 }
 
@@ -156,6 +157,7 @@ impl SettingsState {
             audit_entries: Vec::new(),
             audit_total: 0,
             audit_offset: 0,
+            audit_gen: 0,
             _search_sub: search_sub,
         }
     }
@@ -625,7 +627,7 @@ pub fn execute_registry_repair_apply(shell: &mut AppShell, cx: &mut Context<AppS
                     shell.set_notice(Some(msg));
                     shell.settings_state.repair_report = Some(report);
                     shell.set_error(None);
-                    shell.reload_cached();
+                    shell.reload_cached(cx);
                     refresh_audit_log(shell, cx);
                 }
                 Err(err) => {
@@ -912,24 +914,39 @@ pub fn refresh_audit_log(shell: &mut AppShell, cx: &mut Context<AppShell>) {
         channel: None,
         success: None,
     };
+    let offset = shell.settings_state.audit_offset;
+    shell.settings_state.audit_gen = shell.settings_state.audit_gen.wrapping_add(1);
+    let req_gen = shell.settings_state.audit_gen;
 
-    match svc.list_audit_log(
-        &filter,
-        PageParams::new(
-            Some(AUDIT_PAGE_SIZE),
-            Some(shell.settings_state.audit_offset),
-        ),
-    ) {
-        Ok(page) => {
-            shell.settings_state.audit_entries = page.items;
-            shell.settings_state.audit_total = page.total;
-            shell.set_error(None);
-        }
-        Err(err) => {
-            shell.set_error(Some(err.to_string()));
-        }
-    }
-    cx.notify();
+    cx.spawn(async move |this, cx| {
+        let res = cx
+            .background_executor()
+            .spawn(async move {
+                svc.list_audit_log(
+                    &filter,
+                    PageParams::new(Some(AUDIT_PAGE_SIZE), Some(offset)),
+                )
+            })
+            .await;
+
+        let _ = this.update(cx, |shell, cx| {
+            if shell.settings_state.audit_gen != req_gen {
+                return;
+            }
+            match res {
+                Ok(page) => {
+                    shell.settings_state.audit_entries = page.items;
+                    shell.settings_state.audit_total = page.total;
+                    shell.set_error(None);
+                }
+                Err(err) => {
+                    shell.set_error(Some(err.to_string()));
+                }
+            }
+            cx.notify();
+        });
+    })
+    .detach();
 }
 
 pub fn paginate_audit_log(shell: &mut AppShell, next_page: bool, cx: &mut Context<AppShell>) {
