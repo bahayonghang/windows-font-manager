@@ -33,6 +33,48 @@ sha2 = "0.10"
 clap = { version = "4", features = ["derive"] }
 tempfile = "3"
 
+# Optimize compute-heavy font parsing, shaping, software rasterization, compression,
+# and image codec third-party dependencies in dev/test builds while keeping internal
+# workspace crates (font-core, win-fonts, wfm, app) on default fast incremental settings.
+[profile.dev.package.read-fonts]
+opt-level = 2
+
+[profile.dev.package.skrifa]
+opt-level = 2
+
+[profile.dev.package.swash]
+opt-level = 2
+
+[profile.dev.package.zeno]
+opt-level = 2
+
+[profile.dev.package.yazi]
+opt-level = 2
+
+[profile.dev.package.encoding_rs]
+opt-level = 2
+
+[profile.dev.package.flate2]
+opt-level = 2
+
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+
+[profile.dev.package.crc32fast]
+opt-level = 2
+
+[profile.dev.package.fdeflate]
+opt-level = 2
+
+[profile.dev.package.simd-adler32]
+opt-level = 2
+
+[profile.dev.package.png]
+opt-level = 2
+
+[profile.dev.package.image]
+opt-level = 2
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

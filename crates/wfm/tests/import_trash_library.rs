@@ -10,12 +10,13 @@ use font_core::activator::{
     FontActivator, InMemoryFontActivator, RepairRegistryReport,
 };
 use font_core::db::{FaceFilter, FamilyFilter, StateDb};
-use font_core::model::{Config, LicenseSource, LicenseVerdict};
+use font_core::model::{Config, FaceId, LicenseSource, LicenseVerdict};
 use font_core::paths::DataRoot;
+use font_core::raster::{RasterOptions, global_font_bytes_cache, rasterize_face_file};
 use font_core::test_fixtures::{TestFontSpec, build_ttc, build_ttf, build_woff1};
 use serde_json::Value;
 use tempfile::TempDir;
-use wfm::{FontService, PageParams, ServiceError};
+use wfm::{FontService, PageParams, RenderSpecimenRequest, ServiceError};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
@@ -593,4 +594,148 @@ fn cli_end_to_end_import_library_trash_and_empty_trash_json() {
     let remove_json: Value = serde_json::from_slice(&remove_out.stdout).unwrap();
     assert_eq!(remove_json["disk_files_deleted"], false);
     assert_eq!(remove_json["active_library_id"], "default");
+}
+
+#[test]
+fn previewed_library_font_moves_to_trash_evicts_byte_cache_and_restores_without_file_lock() {
+    let tmp = TempDir::new().unwrap();
+    let data_root = DataRoot::new(tmp.path().join("data"), true);
+    let activator = Arc::new(InMemoryFontActivator::new().with_os_dirs(None, None));
+    let svc = FontService::open_with_activator(data_root.clone(), None, activator)
+        .unwrap()
+        .with_os_font_dirs(None, None);
+
+    let ttf_path = data_root.library_dir().join("PreviewSans.ttf");
+    let ttc_path = data_root.library_dir().join("PreviewSuite.ttc");
+    fs::write(
+        &ttf_path,
+        build_ttf(&TestFontSpec::regular("Preview Sans").with_glyph_variant(0)),
+    )
+    .unwrap();
+    fs::write(
+        &ttc_path,
+        build_ttc(&[
+            TestFontSpec::regular("Preview Suite")
+                .with_style("Regular", 400, false)
+                .with_glyph_variant(0),
+            TestFontSpec::regular("Preview Suite")
+                .with_style("Bold", 700, false)
+                .with_glyph_variant(1),
+        ]),
+    )
+    .unwrap();
+
+    svc.scan().unwrap();
+    svc.activate_fonts(&["Preview Sans".into()], ActivationMode::Persistent)
+        .unwrap();
+    svc.activate_fonts(&["Preview Suite".into()], ActivationMode::Session)
+        .unwrap();
+
+    let opts = RasterOptions {
+        size_px: 32.0,
+        fg_rgba: [16, 16, 16, 255],
+        bg_rgba: [255, 255, 255, 255],
+        ..Default::default()
+    };
+
+    // Rasterize both Library fonts through the shared global FontBytesCache (direct + specimen).
+    let bm_ttf = rasterize_face_file(
+        &FaceId {
+            path: ttf_path.clone(),
+            index: 0,
+        },
+        "Preview Before Trash",
+        &opts,
+    )
+    .unwrap();
+    assert!(bm_ttf.non_background_pixel_count(opts.bg_rgba) > 50);
+
+    let specimen_before = svc
+        .render_specimen(&RenderSpecimenRequest {
+            family: Some("Preview Suite".into()),
+            text: Some("Suite Specimen".into()),
+            size_px: 36.0,
+            output_path: Some(tmp.path().join("specimen_before.png")),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(specimen_before.path.is_file());
+
+    let bm_ttc_bold = rasterize_face_file(
+        &FaceId {
+            path: ttc_path.clone(),
+            index: 1,
+        },
+        "Suite Bold",
+        &opts,
+    )
+    .unwrap();
+    assert!(bm_ttc_bold.non_background_pixel_count(opts.bg_rgba) > 50);
+
+    // Confirm both Library font files are resident in global_font_bytes_cache().
+    let byte_cache = global_font_bytes_cache();
+    assert!(byte_cache.contains_path(&ttf_path));
+    assert!(byte_cache.contains_path(&ttc_path));
+
+    // Immediately move both previewed Families to Trash: must succeed with zero Win32 file lock
+    // errors AND actively evict both original paths from global_font_bytes_cache().
+    let trashed = svc
+        .move_to_trash(&["Preview Sans".into(), "Preview Suite".into()])
+        .unwrap();
+    assert!(
+        trashed.errors.is_empty(),
+        "expected zero file-lock errors moving previewed Library fonts to Trash, got: {:?}",
+        trashed.errors
+    );
+    assert_eq!(trashed.moved.len(), 2);
+    assert!(!ttf_path.exists());
+    assert!(!ttc_path.exists());
+    assert!(
+        !byte_cache.contains_path(&ttf_path),
+        "move_to_trash must actively evict previewed TTF bytes from global_font_bytes_cache"
+    );
+    assert!(
+        !byte_cache.contains_path(&ttc_path),
+        "move_to_trash must actively evict previewed TTC bytes from global_font_bytes_cache"
+    );
+
+    // Restore both items from Trash back to the Library and rasterize them a second time.
+    let trash_ids: Vec<String> = trashed.moved.iter().map(|item| item.id.clone()).collect();
+    let restored = svc.restore_from_trash(&trash_ids).unwrap();
+    assert!(
+        restored.errors.is_empty(),
+        "expected zero errors restoring previewed fonts from Trash, got: {:?}",
+        restored.errors
+    );
+    assert_eq!(restored.restored.len(), 2);
+    assert!(ttf_path.is_file());
+    assert!(ttc_path.is_file());
+
+    let bm_ttf_after = rasterize_face_file(
+        &FaceId {
+            path: ttf_path.clone(),
+            index: 0,
+        },
+        "Preview After Restore",
+        &opts,
+    )
+    .unwrap();
+    assert!(bm_ttf_after.non_background_pixel_count(opts.bg_rgba) > 50);
+
+    let specimen_after = svc
+        .render_specimen(&RenderSpecimenRequest {
+            family: Some("Preview Suite".into()),
+            face_index: Some(1),
+            text: Some("Restored Bold".into()),
+            size_px: 36.0,
+            output_path: Some(tmp.path().join("specimen_after.png")),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(specimen_after.path.is_file());
+    assert!(byte_cache.contains_path(&ttf_path));
+    assert!(byte_cache.contains_path(&ttc_path));
+
+    byte_cache.evict_path(&ttf_path);
+    byte_cache.evict_path(&ttc_path);
 }

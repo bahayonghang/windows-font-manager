@@ -16,6 +16,7 @@ use font_core::importer::{ImportReport, import_paths};
 use font_core::model::{Config, Face, FaceId, FontFormat, LibraryConfig, ScanReport, Source};
 use font_core::parser::parse_font_bytes;
 use font_core::paths::{DataRoot, normalize_path_key};
+use font_core::raster::global_font_bytes_cache;
 use font_core::trash::{
     MoveToTrashResult, PurgeTrashResult, RestoreFromTrashResult, RestoredTrashItem, TrashItem,
     generate_trash_id, move_file_safely, resolve_restore_destination, unique_trash_filename,
@@ -356,6 +357,9 @@ pub(crate) fn move_to_trash(
         let trash_filename = unique_trash_filename(&trash_dir, &id, &original_path);
         let trash_full_path = trash_dir.join(&trash_filename);
 
+        // Actively evict any cached preview bytes for this path before moving the file on disk.
+        global_font_bytes_cache().evict_path(&original_path);
+
         if let Err(err) = move_file_safely(&original_path, &trash_full_path) {
             errors.push(format!(
                 "failed to move {} to Trash: {err}",
@@ -447,6 +451,8 @@ pub(crate) fn restore_from_trash(
         }
 
         let (restored_path, renamed) = resolve_restore_destination(&item.original_path);
+        global_font_bytes_cache().evict_path(&trash_file);
+        global_font_bytes_cache().evict_path(&restored_path);
         if let Err(err) = move_file_safely(&trash_file, &restored_path) {
             result.errors.push(format!(
                 "failed to restore '{}' to {}: {err}",
@@ -542,6 +548,7 @@ fn purge_trash_items(
             .map(|m| m.len())
             .unwrap_or(item.file_size);
 
+        global_font_bytes_cache().evict_path(&trash_file);
         if trash_file.exists()
             && let Err(err) = fs::remove_file(&trash_file)
         {
