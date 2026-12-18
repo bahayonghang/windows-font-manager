@@ -50,6 +50,15 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --check
 ```
 
+也可以用 [just](https://github.com/casey/just)（可选）运行常用命令，命令定义在 [justfile](justfile)：
+
+```powershell
+just             # 等同 just help，列出全部命令及说明
+just run         # 启动桌面应用，额外参数会传给应用
+just check       # 依次执行 fmt-check、clippy、test
+just build       # 其余命令：build / test / clippy / fmt / fmt-check
+```
+
 调试版可以用环境变量检查不透明回退：`$env:WFM_FORCE_OPAQUE="1"` 强制不透明，`$env:WFM_OS_BUILD="19045"` 模拟 Windows 10。
 
 ## 参与
