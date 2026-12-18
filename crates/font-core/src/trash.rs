@@ -166,6 +166,9 @@ impl StateDb {
     /// `library_id`, `family_name`, `style_name`, `trashed_at`) while remaining backward
     /// compatible with databases created by the base schema v1.
     pub fn ensure_trash_schema(&self) -> Result<(), DbError> {
+        if self.readonly {
+            return Ok(());
+        }
         let existing_cols = self.trash_table_columns()?;
         let additions = [
             ("trash_filename", "TEXT NOT NULL DEFAULT ''"),

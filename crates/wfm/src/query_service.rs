@@ -1,9 +1,8 @@
 //! Query, filter, sort, scope-count, and **License verdict** override operations for `FontService`.
 
 use std::ops::Deref;
-use std::sync::Mutex;
 
-use font_core::db::{FaceFilter, FamilyFilter, StateDb};
+use font_core::db::{FaceFilter, FamilyFilter, StateDbPool};
 use font_core::license::LicenseAssessment;
 use font_core::model::{FaceSlim, FamilySummary, LicenseVerdict, Page};
 use font_core::query::{
@@ -120,13 +119,13 @@ impl QueryArgs {
 }
 
 pub(crate) fn list_families(
-    db: &Mutex<StateDb>,
+    db: &StateDbPool,
     filter: &FamilyFilter,
     page: PageParams,
 ) -> Result<QueryPage<FamilySummary>, ServiceError> {
     let (limit, offset) = page.resolve()?;
-    let db = db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-    let res = db.query_families(filter, limit, offset)?;
+    let res =
+        db.with_read(|conn| Ok::<_, ServiceError>(conn.query_families(filter, limit, offset)?))?;
     Ok(QueryPage::new(
         res.items,
         res.total,
@@ -141,13 +140,13 @@ pub(crate) fn list_families(
 }
 
 pub(crate) fn list_faces(
-    db: &Mutex<StateDb>,
+    db: &StateDbPool,
     filter: &FaceFilter,
     page: PageParams,
 ) -> Result<QueryPage<FaceSlim>, ServiceError> {
     let (limit, offset) = page.resolve()?;
-    let db = db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-    let res = db.query_faces(filter, limit, offset)?;
+    let res =
+        db.with_read(|conn| Ok::<_, ServiceError>(conn.query_faces(filter, limit, offset)?))?;
     Ok(QueryPage::new(
         res.items,
         res.total,
@@ -161,13 +160,12 @@ pub(crate) fn list_faces(
     ))
 }
 
-pub(crate) fn scope_counts(db: &Mutex<StateDb>) -> Result<ScopeCounts, ServiceError> {
-    let db = db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-    Ok(db.scope_counts()?)
+pub(crate) fn scope_counts(db: &StateDbPool) -> Result<ScopeCounts, ServiceError> {
+    db.with_read(|conn| Ok(conn.scope_counts()?))
 }
 
 pub(crate) fn set_license_override(
-    db: &Mutex<StateDb>,
+    db: &StateDbPool,
     family: &str,
     verdict: Option<LicenseVerdict>,
     reason: Option<String>,
@@ -178,12 +176,11 @@ pub(crate) fn set_license_override(
             "family name must not be empty".into(),
         ));
     }
-    let mut db = db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-    Ok(db.set_license_override(trimmed, verdict, reason.as_deref())?)
+    db.with_write(|conn| Ok(conn.set_license_override(trimmed, verdict, reason.as_deref())?))
 }
 
 pub(crate) fn get_family_license(
-    db: &Mutex<StateDb>,
+    db: &StateDbPool,
     family: &str,
 ) -> Result<LicenseAssessment, ServiceError> {
     let trimmed = family.trim();
@@ -192,6 +189,5 @@ pub(crate) fn get_family_license(
             "family name must not be empty".into(),
         ));
     }
-    let db = db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-    Ok(db.get_family_license_assessment(trimmed)?)
+    db.with_read(|conn| Ok(conn.get_family_license_assessment(trimmed)?))
 }

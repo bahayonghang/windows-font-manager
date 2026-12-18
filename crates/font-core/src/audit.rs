@@ -56,6 +56,9 @@ impl StateDb {
     /// Ensure `audit_log` contains all required columns via idempotent migration while
     /// staying backward-compatible with databases created by the base schema v1.
     pub fn ensure_audit_schema(&self) -> Result<(), DbError> {
+        if self.readonly {
+            return Ok(());
+        }
         self.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS audit_log (
                 id              INTEGER PRIMARY KEY AUTOINCREMENT,

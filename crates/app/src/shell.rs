@@ -14,8 +14,8 @@ use font_core::activator::ActivationMode;
 use font_core::curation::{CollectionRecord, TagRecord, normalize_family_key};
 use font_core::db::{FamilyFilter, FamilyScope};
 use font_core::model::{
-    AppearanceConfig, FamilySummary, FontFormat, LanguagePref, LicenseVerdict, StatusSummary,
-    SystemConfig, TagColorKey,
+    FamilySummary, FontFormat, LanguagePref, LicenseVerdict, StatusSummary, SystemConfig,
+    TagColorKey,
 };
 use font_core::query::{LicenseCoverage, LicenseFilter, ScopeCounts, SortOrder};
 use font_core::raster::{DEFAULT_CJK_PREVIEW_TEXT, DEFAULT_LATIN_PREVIEW_TEXT};
@@ -153,7 +153,7 @@ impl Nav {
 }
 
 /// Snapshot loaded from `FontService` for one UI view state.
-struct LoadedSnapshot {
+pub(crate) struct LoadedSnapshot {
     status: StatusSummary,
     scope_counts: ScopeCounts,
     families: Vec<FamilySummary>,
@@ -164,6 +164,7 @@ struct LoadedSnapshot {
 }
 
 /// Page through `FontService::list_families` without bypassing service limits.
+#[cfg_attr(not(test), allow(dead_code))]
 fn load_snapshot(
     service: &FontService,
     nav: Nav,
@@ -247,6 +248,63 @@ fn load_snapshot_filtered(
     })
 }
 
+/// Generation-guarded coordinator for asynchronous UI snapshot queries.
+///
+/// Monotonically increments `generation` on every reload request so out-of-order background
+/// snapshot completions never overwrite newer scope, filter, sort, or mutation states.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SnapshotLoadCoordinator {
+    generation: u64,
+    loading: bool,
+}
+
+impl SnapshotLoadCoordinator {
+    pub fn begin_request(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.loading = true;
+        self.generation
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.loading
+    }
+
+    pub fn take_if_current(
+        &mut self,
+        req_gen: u64,
+        result: Result<LoadedSnapshot, String>,
+        selected_family: &mut Option<String>,
+        selection_anchor: &mut Option<String>,
+        selected_families: &mut HashSet<String>,
+    ) -> Option<Result<LoadedSnapshot, String>> {
+        if req_gen != self.generation {
+            return None;
+        }
+        self.loading = false;
+        if let Ok(ref snap) = result {
+            selected_families.retain(|sel| snap.families.iter().any(|f| &f.family == sel));
+            let current_valid = selected_family
+                .as_deref()
+                .is_some_and(|sel| snap.families.iter().any(|f| f.family == sel));
+            if !current_valid {
+                *selected_family = snap.families.first().map(|f| f.family.clone());
+            }
+            if selected_families.is_empty()
+                && let Some(ref sel) = *selected_family
+            {
+                selected_families.insert(sel.clone());
+            }
+            let anchor_valid = selection_anchor
+                .as_deref()
+                .is_some_and(|anc| snap.families.iter().any(|f| f.family == anc));
+            if !anchor_valid {
+                *selection_anchor = selected_family.clone();
+            }
+        }
+        Some(result)
+    }
+}
+
 pub struct AppShell {
     nav: Nav,
     view_mode: ViewMode,
@@ -286,6 +344,9 @@ pub struct AppShell {
     selected_family: Option<String>,
     selection_anchor: Option<String>,
     selected_families: HashSet<String>,
+    pending_jump_family: Option<String>,
+    cached_search_candidates: Vec<ContextSearchCandidate>,
+    snapshot_coord: SnapshotLoadCoordinator,
     context_menu: Option<Entity<ContextMenu>>,
     pub(crate) command_palette: CommandPaletteState,
     pub(crate) shortcuts_modal_open: bool,
@@ -321,72 +382,32 @@ impl AppShell {
         material::sync_dwm_dark_mode(window, initial_dark);
 
         let initial_filter = FilterState::default();
-        let (
-            service,
-            status,
-            scope_counts,
-            families,
-            collections,
-            tags,
-            snapshots,
-            coverage,
-            last_error,
-            initial_appearance,
-            initial_language,
-            initial_system,
-        ) = match FontService::open_default() {
+        let (service, initial_config, last_error) = match FontService::open_default() {
             Ok(svc) => {
                 let cfg = svc.config();
-                let appearance_cfg = cfg.appearance;
-                let lang_cfg = cfg.language;
-                let sys_cfg = cfg.system;
-                let svc = Arc::new(svc);
-                match load_snapshot(&svc, Nav::Library, "", &initial_filter) {
-                    Ok(snap) => (
-                        Some(svc),
-                        snap.status,
-                        snap.scope_counts,
-                        snap.families,
-                        snap.collections,
-                        snap.tags,
-                        snap.snapshots,
-                        snap.coverage,
-                        None,
-                        appearance_cfg,
-                        lang_cfg,
-                        sys_cfg,
-                    ),
-                    Err(err) => (
-                        Some(svc),
-                        StatusSummary::default(),
-                        ScopeCounts::default(),
-                        Vec::new(),
-                        Vec::new(),
-                        Vec::new(),
-                        Vec::new(),
-                        LicenseCoverage::default(),
-                        Some(err.to_string()),
-                        appearance_cfg,
-                        lang_cfg,
-                        sys_cfg,
-                    ),
-                }
+                (Some(Arc::new(svc)), Some(cfg), None)
             }
-            Err(err) => (
-                None,
-                StatusSummary::default(),
-                ScopeCounts::default(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                LicenseCoverage::default(),
-                Some(err.to_string()),
-                AppearanceConfig::default(),
-                LanguagePref::default(),
-                SystemConfig::default(),
-            ),
+            Err(err) => (None, None, Some(err.to_string())),
         };
+        let initial_appearance = initial_config
+            .as_ref()
+            .map(|c| c.appearance.clone())
+            .unwrap_or_default();
+        let initial_language = initial_config
+            .as_ref()
+            .map(|c| c.language)
+            .unwrap_or_default();
+        let initial_system = initial_config
+            .as_ref()
+            .map(|c| c.system.clone())
+            .unwrap_or_default();
+        let status = StatusSummary::default();
+        let scope_counts = ScopeCounts::default();
+        let families: Vec<FamilySummary> = Vec::new();
+        let collections: Vec<CollectionRecord> = Vec::new();
+        let tags: Vec<TagRecord> = Vec::new();
+        let snapshots: Vec<SnapshotSummary> = Vec::new();
+        let coverage = LicenseCoverage::default();
 
         crate::i18n::apply_gpui_locale(initial_language);
 
@@ -450,7 +471,7 @@ impl AppShell {
         let search_sub = cx.subscribe(&search, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 this.search_query = input.read(cx).value().to_string();
-                this.reload_cached();
+                this.reload_cached(cx);
                 this.preview_cache.bump_generation();
                 cx.notify();
             }
@@ -469,7 +490,7 @@ impl AppShell {
             |this, input, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.filter_state.contains_chars = input.read(cx).value().to_string();
-                    this.reload_cached();
+                    this.reload_cached(cx);
                     this.preview_cache.bump_generation();
                     cx.notify();
                 }
@@ -481,7 +502,7 @@ impl AppShell {
             |this, input, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.filter_state.opentype_feature = input.read(cx).value().to_string();
-                    this.reload_cached();
+                    this.reload_cached(cx);
                     this.preview_cache.bump_generation();
                     cx.notify();
                 }
@@ -534,14 +555,14 @@ impl AppShell {
             selected_families.insert(f.clone());
         }
 
-        let initial_http_port = service
-            .as_deref()
-            .map(|svc| svc.config().http_api.port)
+        let initial_http_port = initial_config
+            .as_ref()
+            .map(|cfg| cfg.http_api.port)
             .unwrap_or_else(|| font_core::model::HttpApiConfig::default().port);
-        let initial_http_enabled = service
-            .as_deref()
-            .is_some_and(|svc| svc.config().http_api.enabled);
-        let trash_state = TrashAndLibraryState::new(service.as_deref(), cx);
+        let initial_http_enabled = initial_config
+            .as_ref()
+            .is_some_and(|cfg| cfg.http_api.enabled);
+        let trash_state = TrashAndLibraryState::new(initial_config.as_ref(), cx);
         let detail_state = DetailPanelState::new(initial_language, window, cx);
         let specimen_state = SpecimenWallState::default();
         let compare_state = CompareState::default();
@@ -609,7 +630,7 @@ impl AppShell {
                                 break;
                             }
                             let updated = this.update(cx, |shell, cx| {
-                                shell.reload_cached();
+                                shell.reload_cached(cx);
                                 if shell.settings_state.open {
                                     refresh_audit_log(shell, cx);
                                 }
@@ -748,6 +769,9 @@ impl AppShell {
             selected_family,
             selection_anchor,
             selected_families,
+            pending_jump_family: None,
+            cached_search_candidates: Vec::new(),
+            snapshot_coord: SnapshotLoadCoordinator::default(),
             context_menu: None,
             command_palette,
             shortcuts_modal_open: false,
@@ -775,6 +799,7 @@ impl AppShell {
             _contains_chars_sub: contains_chars_sub,
             _opentype_feature_sub: opentype_feature_sub,
         };
+        shell.reload_cached(cx);
         shell.start_background_scan(cx);
         if initial_http_enabled {
             shell.sync_http_server(cx);
@@ -984,7 +1009,7 @@ impl AppShell {
             self.compare_state.active = false;
             self.active_collection_filter = None;
             self.active_tag_filter = None;
-            self.reload_cached();
+            self.reload_cached(cx);
             self.preview_cache.bump_generation();
             cx.notify();
         }
@@ -1029,34 +1054,8 @@ impl AppShell {
     }
 
     fn collect_context_search_candidates(&self) -> Vec<ContextSearchCandidate> {
-        if let Some(ref svc) = self.service {
-            let filter = FamilyFilter {
-                scope: FamilyScope::All,
-                ..Default::default()
-            };
-            let mut out = Vec::new();
-            let mut offset = 0usize;
-            while let Ok(page) =
-                svc.list_families(&filter, PageParams::new(Some(MAX_LIMIT), Some(offset)))
-            {
-                let has_more = page.has_more;
-                let next_offset = page.next_offset;
-                for fam in page.into_items() {
-                    let is_active = fam.is_active();
-                    out.push(ContextSearchCandidate {
-                        family: fam.family,
-                        localized_family: fam.localized_family,
-                        is_active,
-                    });
-                }
-                match next_offset {
-                    Some(next) if has_more => offset = next,
-                    _ => break,
-                }
-            }
-            if !out.is_empty() {
-                return out;
-            }
+        if !self.cached_search_candidates.is_empty() {
+            return self.cached_search_candidates.clone();
         }
         self.families
             .iter()
@@ -1233,20 +1232,6 @@ impl AppShell {
             close_settings(self, window, cx);
         }
         self.compare_state.active = false;
-        let visible_idx = self
-            .families
-            .iter()
-            .position(|f| f.family.eq_ignore_ascii_case(&family));
-        if visible_idx.is_none() {
-            self.nav = Nav::Library;
-            self.active_collection_filter = None;
-            self.active_tag_filter = None;
-            self.search_query.clear();
-            self.search.update(cx, |s, cx| s.set_value("", window, cx));
-            self.filter_state.clear_filters();
-            self.reload_cached();
-            self.preview_cache.bump_generation();
-        }
         if let Some(idx) = self
             .families
             .iter()
@@ -1260,14 +1245,27 @@ impl AppShell {
             self.scroll_to_family_index(idx);
             open_detail_for_family(self, &exact, window, cx);
         } else {
-            cx.notify();
+            self.nav = Nav::Library;
+            self.active_collection_filter = None;
+            self.active_tag_filter = None;
+            self.search_query.clear();
+            self.search.update(cx, |s, cx| s.set_value("", window, cx));
+            self.filter_state.clear_filters();
+            self.selected_families.clear();
+            self.selected_families.insert(family.clone());
+            self.selected_family = Some(family.clone());
+            self.selection_anchor = Some(family.clone());
+            self.pending_jump_family = Some(family.clone());
+            self.reload_cached(cx);
+            self.preview_cache.bump_generation();
+            open_detail_for_family(self, &family, window, cx);
         }
     }
 
     fn scroll_to_family_index(&self, idx: usize) {
         match self.view_mode {
             ViewMode::Grid => {
-                let cols = font_grid::grid_columns(self.detail_state.detail.is_some());
+                let cols = font_grid::grid_columns(self.detail_state.is_open());
                 let row = idx / cols;
                 self.grid_scroll_handle
                     .scroll_to_item(row, ScrollStrategy::Nearest);
@@ -1391,7 +1389,7 @@ impl AppShell {
             LanguagePref::En => format!("Toggled Favorite on {toggled} families"),
         });
         self.last_error = None;
-        self.reload_cached();
+        self.reload_cached(cx);
         cx.notify();
     }
 
@@ -1450,7 +1448,7 @@ impl AppShell {
             .as_deref()
             .and_then(|sel| self.families.iter().position(|f| f.family == sel));
         let cols = match self.view_mode {
-            ViewMode::Grid => font_grid::grid_columns(self.detail_state.detail.is_some()),
+            ViewMode::Grid => font_grid::grid_columns(self.detail_state.is_open()),
             ViewMode::List => 1,
             ViewMode::Specimen => SPECIMEN_WALL_COLS,
         };
@@ -1697,9 +1695,8 @@ impl AppShell {
     }
 
     pub fn close_detail_panel(&mut self, cx: &mut Context<Self>) {
-        if self.detail_state.open_family.is_some() || self.detail_state.detail.is_some() {
-            self.detail_state.open_family = None;
-            self.detail_state.detail = None;
+        if self.detail_state.is_open() {
+            self.detail_state.close();
             self.detail_state.resize_drag = None;
             cx.notify();
         }
@@ -1750,7 +1747,7 @@ impl AppShell {
                     }
                 });
                 self.last_error = None;
-                self.reload_cached();
+                self.reload_cached(cx);
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
@@ -1777,7 +1774,7 @@ impl AppShell {
         match res {
             Ok(_) => {
                 self.last_error = None;
-                self.reload_cached();
+                self.reload_cached(cx);
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
@@ -1977,7 +1974,7 @@ impl AppShell {
             Ok(notice) => {
                 self.last_notice = notice;
                 self.last_error = None;
-                self.reload_cached();
+                self.reload_cached(cx);
                 self.refresh_tray_snapshot(cx);
             }
             Err(err) => {
@@ -2041,7 +2038,7 @@ impl AppShell {
             Ok(msg) => {
                 self.last_notice = Some(msg);
                 self.last_error = None;
-                self.reload_cached();
+                self.reload_cached(cx);
                 self.refresh_tray_snapshot(cx);
             }
             Err(err) => {
@@ -2073,7 +2070,7 @@ impl AppShell {
                     (LanguagePref::En, false) => format!("Unfavorited \"{}\"", updated.family),
                 });
                 self.last_error = None;
-                self.reload_cached();
+                self.reload_cached(cx);
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
@@ -2090,7 +2087,7 @@ impl AppShell {
         match svc.set_rating(&family, rating) {
             Ok(_) => {
                 self.last_error = None;
-                self.reload_cached();
+                self.reload_cached(cx);
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
@@ -2111,7 +2108,7 @@ impl AppShell {
                         .to_owned(),
                 );
                 self.last_error = None;
-                self.reload_cached();
+                self.reload_cached(cx);
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
@@ -2227,7 +2224,7 @@ impl AppShell {
                 self.modal_kind = None;
                 self.last_notice = Some(msg);
                 self.last_error = None;
-                self.reload_cached();
+                self.reload_cached(cx);
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
@@ -2255,7 +2252,7 @@ impl AppShell {
                     }
                 });
                 self.last_error = None;
-                self.reload_cached();
+                self.reload_cached(cx);
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
@@ -2275,7 +2272,7 @@ impl AppShell {
             self.active_collection_filter = Some(collection_name);
             self.nav = Nav::Library;
         }
-        self.reload_cached();
+        self.reload_cached(cx);
         self.preview_cache.bump_generation();
         cx.notify();
     }
@@ -2291,7 +2288,7 @@ impl AppShell {
             self.active_tag_filter = Some(tag_name);
             self.nav = Nav::Library;
         }
-        self.reload_cached();
+        self.reload_cached(cx);
         self.preview_cache.bump_generation();
         cx.notify();
     }
@@ -2354,7 +2351,7 @@ impl AppShell {
                 };
                 self.last_notice = Some(msg);
                 self.last_error = None;
-                self.reload_cached();
+                self.reload_cached(cx);
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
@@ -2381,7 +2378,7 @@ impl AppShell {
                     LanguagePref::En => format!("Deleted Collection \"{collection_name}\""),
                 });
                 self.last_error = None;
-                self.reload_cached();
+                self.reload_cached(cx);
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
@@ -2446,7 +2443,7 @@ impl AppShell {
                 };
                 self.last_notice = Some(msg);
                 self.last_error = None;
-                self.reload_cached();
+                self.reload_cached(cx);
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
@@ -2466,7 +2463,7 @@ impl AppShell {
                     LanguagePref::En => format!("Deleted Snapshot \"{}\"", deleted.name),
                 });
                 self.last_error = None;
-                self.reload_cached();
+                self.reload_cached(cx);
             }
             Err(err) => {
                 self.last_error = Some(err.to_string());
@@ -2514,7 +2511,7 @@ impl AppShell {
                         };
                         shell.last_notice = Some(msg);
                         shell.last_error = None;
-                        shell.reload_cached();
+                        shell.reload_cached(cx);
                     }
                     Err(err) => {
                         shell.last_error = Some(err.to_string());
@@ -2644,14 +2641,14 @@ impl AppShell {
         } else {
             Some(fmt)
         };
-        self.reload_cached();
+        self.reload_cached(cx);
         self.preview_cache.bump_generation();
         cx.notify();
     }
 
     pub fn toggle_variable_filter(&mut self, cx: &mut Context<Self>) {
         self.filter_state.variable_only = !self.filter_state.variable_only;
-        self.reload_cached();
+        self.reload_cached(cx);
         self.preview_cache.bump_generation();
         cx.notify();
     }
@@ -2667,7 +2664,7 @@ impl AppShell {
         } else {
             Some(script.to_owned())
         };
-        self.reload_cached();
+        self.reload_cached(cx);
         self.preview_cache.bump_generation();
         cx.notify();
     }
@@ -2678,7 +2675,7 @@ impl AppShell {
         } else {
             Some(license)
         };
-        self.reload_cached();
+        self.reload_cached(cx);
         self.preview_cache.bump_generation();
         cx.notify();
     }
@@ -2686,7 +2683,7 @@ impl AppShell {
     pub fn set_sort_order(&mut self, order: SortOrder, cx: &mut Context<Self>) {
         self.filter_state.sort = order;
         self.sort_popover_anchor = None;
-        self.reload_cached();
+        self.reload_cached(cx);
         self.preview_cache.bump_generation();
         cx.notify();
     }
@@ -2697,7 +2694,7 @@ impl AppShell {
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.opentype_feature_input
             .update(cx, |state, cx| state.set_value("", window, cx));
-        self.reload_cached();
+        self.reload_cached(cx);
         self.preview_cache.bump_generation();
         cx.notify();
     }
@@ -2835,7 +2832,7 @@ impl AppShell {
                             break;
                         }
                         let updated = this.update(cx, |shell, cx| {
-                            shell.reload_cached();
+                            shell.reload_cached(cx);
                             if shell.settings_state.open {
                                 refresh_audit_log(shell, cx);
                             }
@@ -2866,43 +2863,109 @@ impl AppShell {
         self.preview_cache.bump_generation();
     }
 
-    pub(crate) fn reload_cached(&mut self) {
-        let Some(ref svc) = self.service else {
+    pub(crate) fn reload_cached(&mut self, cx: &mut Context<Self>) {
+        let Some(svc) = self.service.clone() else {
             return;
         };
-        self.trash_state.refresh_from_service(svc);
-        match load_snapshot_filtered(
-            svc,
-            self.nav,
-            &self.search_query,
-            &self.filter_state,
-            self.active_collection_filter.as_deref(),
-            self.active_tag_filter.as_deref(),
-        ) {
-            Ok(snap) => {
-                self.status = snap.status;
-                self.scope_counts = snap.scope_counts;
-                self.families = snap.families;
-                self.collections = snap.collections;
-                self.tags = snap.tags;
-                self.snapshots = snap.snapshots;
-                self.coverage = snap.coverage;
-                if self
-                    .selected_family
-                    .as_deref()
-                    .is_none_or(|sel| !self.families.iter().any(|f| f.family == sel))
-                {
-                    self.selected_family = self.families.first().map(|f| f.family.clone());
+        let req_gen = self.snapshot_coord.begin_request();
+        let nav = self.nav;
+        let search_query = self.search_query.clone();
+        let filter_state = self.filter_state.clone();
+        let col_filter = self.active_collection_filter.clone();
+        let tag_filter = self.active_tag_filter.clone();
+        let is_unfiltered_library = nav == Nav::Library
+            && search_query.trim().is_empty()
+            && !filter_state.has_active_filters()
+            && col_filter.is_none()
+            && tag_filter.is_none();
+
+        refresh_open_detail(self, cx);
+
+        cx.spawn(async move |this, cx| {
+            let (snap_res, trash_items, libraries, all_candidates) = cx
+                .background_executor()
+                .spawn(async move {
+                    let trash_items = svc.list_trash().ok();
+                    let libraries = svc.list_libraries().ok();
+                    let snap_res = load_snapshot_filtered(
+                        &svc,
+                        nav,
+                        &search_query,
+                        &filter_state,
+                        col_filter.as_deref(),
+                        tag_filter.as_deref(),
+                    )
+                    .map_err(|e| e.to_string());
+
+                    let all_candidates = match &snap_res {
+                        Ok(snap) if is_unfiltered_library => Some(
+                            snap.families
+                                .iter()
+                                .map(|f| ContextSearchCandidate {
+                                    family: f.family.clone(),
+                                    localized_family: f.localized_family.clone(),
+                                    is_active: f.is_active(),
+                                })
+                                .collect::<Vec<_>>(),
+                        ),
+                        _ => load_all_context_candidates(&svc),
+                    };
+                    (snap_res, trash_items, libraries, all_candidates)
+                })
+                .await;
+
+            let _ = this.update(cx, |shell, cx| {
+                let Some(outcome) = shell.snapshot_coord.take_if_current(
+                    req_gen,
+                    snap_res,
+                    &mut shell.selected_family,
+                    &mut shell.selection_anchor,
+                    &mut shell.selected_families,
+                ) else {
+                    return;
+                };
+
+                shell.trash_state.apply_loaded(trash_items, libraries);
+                if let Some(candidates) = all_candidates {
+                    shell.cached_search_candidates = candidates;
                 }
-                self.last_error = None;
-            }
-            Err(err) => {
-                self.last_error = Some(err.to_string());
-            }
-        }
-        self.specimen_state.invalidate_face_cache();
-        self.compare_state.invalidate_cache();
-        refresh_open_detail(self);
+
+                match outcome {
+                    Ok(snap) => {
+                        shell.status = snap.status;
+                        shell.scope_counts = snap.scope_counts;
+                        shell.families = snap.families;
+                        shell.collections = snap.collections;
+                        shell.tags = snap.tags;
+                        shell.snapshots = snap.snapshots;
+                        shell.coverage = snap.coverage;
+                        if let Some(jump_target) = shell.pending_jump_family.take()
+                            && let Some(idx) = shell
+                                .families
+                                .iter()
+                                .position(|f| f.family.eq_ignore_ascii_case(&jump_target))
+                        {
+                            let exact = shell.families[idx].family.clone();
+                            shell.selected_families.clear();
+                            shell.selected_families.insert(exact.clone());
+                            shell.selected_family = Some(exact.clone());
+                            shell.selection_anchor = Some(exact);
+                            shell.scroll_to_family_index(idx);
+                        }
+                        shell.last_error = None;
+                    }
+                    Err(err) => {
+                        shell.last_error = Some(err);
+                    }
+                }
+                shell.specimen_state.invalidate_face_cache();
+                shell.compare_state.invalidate_cache();
+                shell.refresh_tray_snapshot(cx);
+                shell.preview_cache.bump_generation();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub fn start_background_scan(&mut self, cx: &mut Context<Self>) {
@@ -2928,7 +2991,7 @@ impl AppShell {
                 shell.scanning = false;
                 match scan_res {
                     Ok(_) => {
-                        shell.reload_cached();
+                        shell.reload_cached(cx);
                         shell.refresh_tray_snapshot(cx);
                         shell.preview_cache.bump_generation();
                     }
@@ -3070,7 +3133,7 @@ impl AppShell {
                 tr(lang, StrKey::EmptyTrashTitle),
                 tr(lang, StrKey::EmptyTrashBody),
             )
-        } else if self.scanning {
+        } else if self.scanning || self.snapshot_coord.is_loading() {
             (
                 tr(lang, StrKey::EmptyScanningTitle),
                 tr(lang, StrKey::EmptyScanningBody),
@@ -3116,7 +3179,7 @@ impl AppShell {
         let count = self.families.len();
         let inner = match self.view_mode {
             ViewMode::Grid => {
-                let cols = font_grid::grid_columns(self.detail_state.detail.is_some());
+                let cols = font_grid::grid_columns(self.detail_state.is_open());
                 font_grid::render_font_grid(count, cols, &self.grid_scroll_handle, cx)
             }
             ViewMode::List => font_list::render_font_list(count, &self.list_scroll_handle, cx),
@@ -3272,6 +3335,35 @@ impl AppShell {
                 ),
         )
     }
+}
+
+/// Build context-menu quick-jump candidates on a background worker thread.
+fn load_all_context_candidates(service: &FontService) -> Option<Vec<ContextSearchCandidate>> {
+    let filter = FamilyFilter {
+        scope: FamilyScope::All,
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    while let Ok(page) =
+        service.list_families(&filter, PageParams::new(Some(MAX_LIMIT), Some(offset)))
+    {
+        let has_more = page.has_more;
+        let next_offset = page.next_offset;
+        for fam in page.into_items() {
+            let is_active = fam.is_active();
+            out.push(ContextSearchCandidate {
+                family: fam.family,
+                localized_family: fam.localized_family,
+                is_active,
+            });
+        }
+        match next_offset {
+            Some(next) if has_more => offset = next,
+            _ => return Some(out),
+        }
+    }
+    None
 }
 
 /// Build an up-to-date [`TrayMenuSnapshot`] from the active opaque theme tokens & live counts.
@@ -3679,7 +3771,10 @@ mod tests {
     use tempfile::TempDir;
     use wfm::FontService;
 
-    use super::{Nav, compute_next_cursor_index, load_snapshot, load_snapshot_filtered};
+    use super::{
+        Nav, SnapshotLoadCoordinator, compute_next_cursor_index, load_snapshot,
+        load_snapshot_filtered,
+    };
     use crate::views::filter_popover::FilterState;
 
     #[test]
@@ -3804,5 +3899,104 @@ mod tests {
         let filtered = load_snapshot(&svc, Nav::Library, "", &free_desc).unwrap();
         assert_eq!(filtered.families.len(), 2);
         assert_eq!(filtered.families[0].family, "SysFont");
+    }
+
+    #[test]
+    fn snapshot_generation_discards_stale_responses_and_preserves_valid_selection() {
+        let tmp = TempDir::new().unwrap();
+        let lib_dir = tmp.path().join("lib");
+        fs::create_dir_all(&lib_dir).unwrap();
+        fs::write(
+            lib_dir.join("Alpha.ttf"),
+            build_ttf(&TestFontSpec::regular("Alpha Sans")),
+        )
+        .unwrap();
+        fs::write(
+            lib_dir.join("Beta.ttf"),
+            build_ttf(&TestFontSpec::regular("Beta Serif")),
+        )
+        .unwrap();
+
+        let svc = FontService::open_with_activator(
+            DataRoot::new(tmp.path().join("data"), true),
+            Some(vec![ScanSourceDir {
+                source: Source::Library,
+                path: lib_dir,
+            }]),
+            Arc::new(InMemoryFontActivator::new()),
+        )
+        .unwrap();
+        svc.scan().unwrap();
+        svc.set_favorite("Beta Serif", true).unwrap();
+
+        let default_filter = FilterState::default();
+        let all_snap = load_snapshot(&svc, Nav::Library, "", &default_filter).unwrap();
+        let fav_snap = load_snapshot(&svc, Nav::Favorites, "", &default_filter).unwrap();
+
+        let mut coord = SnapshotLoadCoordinator::default();
+        let gen_all = coord.begin_request();
+        let gen_fav = coord.begin_request();
+        assert!(gen_fav > gen_all);
+        assert!(coord.is_loading());
+
+        let mut selected_family: Option<String> = None;
+        let mut selection_anchor: Option<String> = None;
+        let mut selected_families = std::collections::HashSet::new();
+
+        // Newer Favorites query arrives first: must apply cleanly.
+        let applied_fav = coord
+            .take_if_current(
+                gen_fav,
+                Ok(all_snap_clone_like(&fav_snap)),
+                &mut selected_family,
+                &mut selection_anchor,
+                &mut selected_families,
+            )
+            .expect("latest generation must apply")
+            .expect("snapshot ok");
+        assert!(!coord.is_loading());
+        assert_eq!(applied_fav.families.len(), 1);
+        assert_eq!(applied_fav.families[0].family, "Beta Serif");
+        assert_eq!(selected_family.as_deref(), Some("Beta Serif"));
+        assert!(selected_families.contains("Beta Serif"));
+
+        // Older Library query finishes later out-of-order: MUST be discarded!
+        let stale = coord.take_if_current(
+            gen_all,
+            Ok(all_snap),
+            &mut selected_family,
+            &mut selection_anchor,
+            &mut selected_families,
+        );
+        assert!(stale.is_none(), "stale generation must be discarded");
+        assert_eq!(selected_family.as_deref(), Some("Beta Serif"));
+
+        // Subsequent Library reload preserves existing "Beta Serif" selection instead of resetting to index 0.
+        let gen_all_2 = coord.begin_request();
+        let all_snap_2 = load_snapshot(&svc, Nav::Library, "", &default_filter).unwrap();
+        let applied_all_2 = coord
+            .take_if_current(
+                gen_all_2,
+                Ok(all_snap_2),
+                &mut selected_family,
+                &mut selection_anchor,
+                &mut selected_families,
+            )
+            .expect("gen_all_2 must apply")
+            .expect("snapshot ok");
+        assert_eq!(applied_all_2.families.len(), 2);
+        assert_eq!(selected_family.as_deref(), Some("Beta Serif"));
+    }
+
+    fn all_snap_clone_like(src: &super::LoadedSnapshot) -> super::LoadedSnapshot {
+        super::LoadedSnapshot {
+            status: src.status.clone(),
+            scope_counts: src.scope_counts,
+            families: src.families.clone(),
+            collections: src.collections.clone(),
+            tags: src.tags.clone(),
+            snapshots: src.snapshots.clone(),
+            coverage: src.coverage,
+        }
     }
 }

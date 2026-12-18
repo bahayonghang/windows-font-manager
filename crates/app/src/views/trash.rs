@@ -6,12 +6,12 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 
-use font_core::model::{LanguagePref, LibraryConfig};
+use font_core::model::{Config, LanguagePref, LibraryConfig};
 use font_core::trash::TrashItem;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use wfm::{DEFAULT_WATCH_DEBOUNCE, FontService, ImportFontsResult, LibraryWatchManager};
+use wfm::{DEFAULT_WATCH_DEBOUNCE, ImportFontsResult, LibraryListResult, LibraryWatchManager};
 
 use crate::i18n::{
     StrKey, fmt_trash_confirm_delete_body, fmt_trash_confirm_empty_body,
@@ -84,7 +84,7 @@ pub struct TrashAndLibraryState {
 }
 
 impl TrashAndLibraryState {
-    pub fn new(service: Option<&FontService>, cx: &mut Context<AppShell>) -> Self {
+    pub fn new(initial_config: Option<&Config>, cx: &mut Context<AppShell>) -> Self {
         let watch_signal = Arc::new(WatchSignal::default());
 
         // Event-driven watcher bridge: parks on Condvar when idle (zero polling timers).
@@ -113,10 +113,18 @@ impl TrashAndLibraryState {
         })
         .detach();
 
+        let (libraries, active_library_id) = match initial_config {
+            Some(cfg) => (
+                cfg.libraries.clone(),
+                cfg.active_library_id().map(ToOwned::to_owned),
+            ),
+            None => (Vec::new(), None),
+        };
+
         let mut state = Self {
             trash_items: Vec::new(),
-            libraries: Vec::new(),
-            active_library_id: None,
+            libraries,
+            active_library_id,
             library_picker_open: false,
             pending_confirm: None,
             dialog_focus: cx.focus_handle(),
@@ -124,19 +132,21 @@ impl TrashAndLibraryState {
             watch_manager: LibraryWatchManager::new(),
             watch_signal,
         };
-        if let Some(svc) = service {
-            state.refresh_from_service(svc);
-        }
+        state.sync_active_watcher();
         state
     }
 
-    /// Reload Trash entries and Library configuration from [`FontService`], syncing the live
+    /// Apply asynchronously loaded Trash entries and Library configuration, syncing the live
     /// recursive directory watcher whenever the active Library directory changes.
-    pub fn refresh_from_service(&mut self, service: &FontService) {
-        if let Ok(items) = service.list_trash() {
+    pub fn apply_loaded(
+        &mut self,
+        trash_items: Option<Vec<TrashItem>>,
+        libraries: Option<LibraryListResult>,
+    ) {
+        if let Some(items) = trash_items {
             self.trash_items = items;
         }
-        if let Ok(libs) = service.list_libraries() {
+        if let Some(libs) = libraries {
             self.active_library_id = libs.active_library_id;
             self.libraries = libs.libraries;
             self.sync_active_watcher();
@@ -268,7 +278,7 @@ pub fn start_import_paths(shell: &mut AppShell, paths: Vec<PathBuf>, cx: &mut Co
                         shell.language(),
                     )));
                     shell.set_error(None);
-                    shell.reload_cached();
+                    shell.reload_cached(cx);
                     shell.bump_preview_generation();
                 }
                 Err(err) => {
@@ -334,7 +344,7 @@ pub fn trigger_add_library_picker(shell: &mut AppShell, cx: &mut Context<AppShel
                     };
                     shell.set_notice(Some(msg));
                     shell.set_error(None);
-                    shell.reload_cached();
+                    shell.reload_cached(cx);
                     shell.bump_preview_generation();
                 }
                 Err(err) => {
@@ -383,7 +393,7 @@ pub fn switch_active_library(shell: &mut AppShell, id: String, cx: &mut Context<
                     };
                     shell.set_notice(Some(msg));
                     shell.set_error(None);
-                    shell.reload_cached();
+                    shell.reload_cached(cx);
                     shell.bump_preview_generation();
                 }
                 Err(err) => {
@@ -418,7 +428,7 @@ pub fn detach_library(shell: &mut AppShell, id: String, cx: &mut Context<AppShel
             };
             shell.set_notice(Some(msg));
             shell.set_error(None);
-            shell.reload_cached();
+            shell.reload_cached(cx);
             shell.bump_preview_generation();
         }
         Err(err) => {
@@ -467,7 +477,7 @@ pub fn move_families_to_trash(
             };
             shell.set_notice(Some(msg));
             shell.set_error(None);
-            shell.reload_cached();
+            shell.reload_cached(cx);
             shell.bump_preview_generation();
         }
         Err(err) => {
@@ -512,7 +522,7 @@ pub fn restore_trash_item(shell: &mut AppShell, id: String, cx: &mut Context<App
                 shell.set_notice(Some(msg));
             }
             shell.set_error(None);
-            shell.reload_cached();
+            shell.reload_cached(cx);
             shell.bump_preview_generation();
         }
         Err(err) => {
@@ -557,7 +567,7 @@ fn execute_confirmed_trash_action(
             };
             shell.set_notice(Some(msg));
             shell.set_error(None);
-            shell.reload_cached();
+            shell.reload_cached(cx);
         }
         Err(err) => {
             shell.set_error(Some(err.to_string()));

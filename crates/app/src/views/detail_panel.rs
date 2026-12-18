@@ -7,7 +7,7 @@
 //! expandable **Face** list, virtualized 6-column glyph grid (`uniform_list` + `enumerate_codepoints`),
 //! Family export (`.zip` / directory via `rfd`), and Tags / Note editing.
 
-use std::ops::Range;
+use std::ops::{Deref, DerefMut, Range};
 use std::path::PathBuf;
 
 use font_core::activator::ActivationMode;
@@ -55,17 +55,153 @@ pub fn resized_detail_width(start_x: f32, start_width: f32, current_x: f32) -> f
     clamp_detail_width(start_width + (start_x - current_x))
 }
 
-/// Self-contained UI state for the resizable right Detail Panel.
-pub struct DetailPanelState {
+/// Outcome of applying an asynchronous `get_family_detail` response against [`DetailLoadCoordinator`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DetailApplyOutcome {
+    StaleDiscarded,
+    Applied { note_to_sync: Option<String> },
+    Failed(String),
+}
+
+/// Pure, generation-guarded state machine for asynchronous Detail Panel queries.
+///
+/// Monotonically increments `generation` on every open, refresh, or close so out-of-order
+/// background results for stale or cancelled queries never overwrite newer UI state.
+#[derive(Debug, Clone, Default)]
+pub struct DetailLoadCoordinator {
     pub open_family: Option<String>,
     pub detail: Option<FamilyDetail>,
+    pub loading: bool,
+    pub generation: u64,
+    pub selected_face_idx: usize,
+}
+
+impl DetailLoadCoordinator {
+    pub fn is_open(&self) -> bool {
+        self.open_family.is_some() || self.detail.is_some()
+    }
+
+    /// Start opening (or re-opening) `family`, returning `(request_generation, switching_family)`.
+    pub fn begin_open(&mut self, family: &str) -> (u64, bool) {
+        let switching_family = self
+            .open_family
+            .as_deref()
+            .is_none_or(|cur| !cur.eq_ignore_ascii_case(family));
+        self.generation = self.generation.wrapping_add(1);
+        self.open_family = Some(family.to_owned());
+        self.loading = true;
+        if switching_family {
+            self.detail = None;
+            self.selected_face_idx = 0;
+        }
+        (self.generation, switching_family)
+    }
+
+    /// Start an in-place refresh of the currently open family without clearing `detail`.
+    pub fn begin_refresh(&mut self) -> Option<(u64, String)> {
+        let open_name = self.open_family.clone()?;
+        self.generation = self.generation.wrapping_add(1);
+        self.loading = true;
+        Some((self.generation, open_name))
+    }
+
+    /// Cancel any in-flight load and close the Detail Panel.
+    pub fn close(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.open_family = None;
+        self.detail = None;
+        self.loading = false;
+    }
+
+    /// Apply an arriving `open_detail_for_family` result if and only if `req_gen == self.generation`.
+    pub fn apply_open_result(
+        &mut self,
+        req_gen: u64,
+        switching_family: bool,
+        res: Result<FamilyDetail, String>,
+    ) -> DetailApplyOutcome {
+        if req_gen != self.generation {
+            return DetailApplyOutcome::StaleDiscarded;
+        }
+        self.loading = false;
+        match res {
+            Ok(detail) => {
+                let note_to_sync = if switching_family {
+                    let sample_idx = detail
+                        .sample_face_id()
+                        .and_then(|sid| detail.faces.iter().position(|f| &f.id == sid))
+                        .unwrap_or(0);
+                    self.selected_face_idx = sample_idx;
+                    Some(detail.curation.note.clone().unwrap_or_default())
+                } else {
+                    if self.selected_face_idx >= detail.faces.len() {
+                        self.selected_face_idx = 0;
+                    }
+                    None
+                };
+                self.open_family = Some(detail.family.clone());
+                self.detail = Some(detail);
+                DetailApplyOutcome::Applied { note_to_sync }
+            }
+            Err(err) => {
+                if self.detail.is_none() {
+                    self.open_family = None;
+                }
+                DetailApplyOutcome::Failed(err)
+            }
+        }
+    }
+
+    /// Apply an arriving `refresh_open_detail` result if and only if `req_gen == self.generation`.
+    pub fn apply_refresh_result(
+        &mut self,
+        req_gen: u64,
+        res: Result<FamilyDetail, String>,
+    ) -> bool {
+        if req_gen != self.generation {
+            return false;
+        }
+        self.loading = false;
+        match res {
+            Ok(detail) => {
+                if self.selected_face_idx >= detail.faces.len() {
+                    self.selected_face_idx = 0;
+                }
+                self.open_family = Some(detail.family.clone());
+                self.detail = Some(detail);
+            }
+            Err(_) => {
+                self.open_family = None;
+                self.detail = None;
+            }
+        }
+        true
+    }
+}
+
+/// Self-contained UI state for the resizable right Detail Panel.
+pub struct DetailPanelState {
+    pub load: DetailLoadCoordinator,
     pub width: f32,
     pub resize_drag: Option<(f32, f32)>,
-    pub selected_face_idx: usize,
     pub faces_expanded: bool,
     pub glyphs_expanded: bool,
     pub note_input: Entity<InputState>,
     pub exporting: bool,
+}
+
+impl Deref for DetailPanelState {
+    type Target = DetailLoadCoordinator;
+
+    fn deref(&self) -> &Self::Target {
+        &self.load
+    }
+}
+
+impl DerefMut for DetailPanelState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.load
+    }
 }
 
 impl DetailPanelState {
@@ -74,11 +210,9 @@ impl DetailPanelState {
             InputState::new(window, cx).placeholder(tr(lang, StrKey::DetailNotePlaceholder))
         });
         Self {
-            open_family: None,
-            detail: None,
+            load: DetailLoadCoordinator::default(),
             width: DEFAULT_DETAIL_WIDTH,
             resize_drag: None,
-            selected_face_idx: 0,
             faces_expanded: true,
             glyphs_expanded: true,
             note_input,
@@ -97,10 +231,6 @@ impl DetailPanelState {
         });
     }
 
-    pub fn is_open(&self) -> bool {
-        self.open_family.is_some() && self.detail.is_some()
-    }
-
     pub fn active_face_id(&self, detail: &FamilyDetail) -> FaceId {
         if let Some(face) = detail.faces.get(self.selected_face_idx) {
             return face.id.clone();
@@ -116,7 +246,7 @@ impl DetailPanelState {
     }
 }
 
-/// Open (or refresh) the right Detail Panel for `family`, loading full metadata from `FontService`.
+/// Open (or refresh) the right Detail Panel for `family` asynchronously off the UI thread.
 pub fn open_detail_for_family(
     shell: &mut AppShell,
     family: &str,
@@ -126,58 +256,69 @@ pub fn open_detail_for_family(
     let Some(svc) = shell.service_arc() else {
         return;
     };
-    let switching_family = shell
-        .detail_state
-        .open_family
-        .as_deref()
-        .is_none_or(|cur| !cur.eq_ignore_ascii_case(family));
-
-    match svc.get_family_detail(family, true) {
-        Ok(detail) => {
-            if switching_family {
-                let sample_idx = detail
-                    .sample_face_id()
-                    .and_then(|sid| detail.faces.iter().position(|f| &f.id == sid))
-                    .unwrap_or(0);
-                shell.detail_state.selected_face_idx = sample_idx;
-                let note_val = detail.curation.note.clone().unwrap_or_default();
-                shell
-                    .detail_state
-                    .note_input
-                    .update(cx, |input, cx| input.set_value(note_val, window, cx));
-            } else if shell.detail_state.selected_face_idx >= detail.faces.len() {
-                shell.detail_state.selected_face_idx = 0;
-            }
-            shell.detail_state.open_family = Some(detail.family.clone());
-            shell.detail_state.detail = Some(detail);
-        }
-        Err(err) => {
-            shell.set_error(Some(err.to_string()));
-        }
-    }
+    let (req_gen, switching_family) = shell.detail_state.begin_open(family);
+    let target_family = family.to_owned();
     cx.notify();
+
+    cx.spawn_in(window, async move |this, cx| {
+        let res = cx
+            .background_executor()
+            .spawn(async move {
+                svc.get_family_detail(&target_family, true)
+                    .map_err(|e| e.to_string())
+            })
+            .await;
+
+        let _ = this.update_in(cx, |shell, window, cx| {
+            match shell
+                .detail_state
+                .apply_open_result(req_gen, switching_family, res)
+            {
+                DetailApplyOutcome::StaleDiscarded => {}
+                DetailApplyOutcome::Applied { note_to_sync } => {
+                    if let Some(note_val) = note_to_sync {
+                        shell
+                            .detail_state
+                            .note_input
+                            .update(cx, |input, cx| input.set_value(note_val, window, cx));
+                    }
+                    cx.notify();
+                }
+                DetailApplyOutcome::Failed(err) => {
+                    shell.set_error(Some(err));
+                    cx.notify();
+                }
+            }
+        });
+    })
+    .detach();
 }
 
-/// Reload the currently open Detail Panel without resetting scroll/input unless the family disappeared.
-pub fn refresh_open_detail(shell: &mut AppShell) {
-    let Some(open_name) = shell.detail_state.open_family.clone() else {
-        return;
-    };
+/// Reload the currently open Detail Panel asynchronously without resetting scroll/input unless removed.
+pub fn refresh_open_detail(shell: &mut AppShell, cx: &mut Context<AppShell>) {
     let Some(svc) = shell.service_arc() else {
         return;
     };
-    match svc.get_family_detail(&open_name, true) {
-        Ok(detail) => {
-            if shell.detail_state.selected_face_idx >= detail.faces.len() {
-                shell.detail_state.selected_face_idx = 0;
+    let Some((req_gen, open_name)) = shell.detail_state.begin_refresh() else {
+        return;
+    };
+
+    cx.spawn(async move |this, cx| {
+        let res = cx
+            .background_executor()
+            .spawn(async move {
+                svc.get_family_detail(&open_name, true)
+                    .map_err(|e| e.to_string())
+            })
+            .await;
+
+        let _ = this.update(cx, |shell, cx| {
+            if shell.detail_state.apply_refresh_result(req_gen, res) {
+                cx.notify();
             }
-            shell.detail_state.detail = Some(detail);
-        }
-        Err(_) => {
-            shell.detail_state.open_family = None;
-            shell.detail_state.detail = None;
-        }
-    }
+        });
+    })
+    .detach();
 }
 
 /// Trigger background Family export via native `rfd` dialog (`.zip` archive or target folder).
@@ -315,15 +456,22 @@ fn format_file_size(bytes: u64) -> String {
     }
 }
 
-/// Render the resizable right-side Detail Panel when a Family is open.
+/// Render the resizable right-side Detail Panel when a Family is open (or loading).
 pub fn render_detail_panel(
     shell: &mut AppShell,
     window: &Window,
     cx: &mut Context<AppShell>,
 ) -> Option<AnyElement> {
-    let detail = shell.detail_state.detail.clone()?;
     let width = shell.detail_state.width;
     let resizing = shell.detail_state.resize_drag.is_some();
+    let lang = shell.language();
+
+    let Some(detail) = shell.detail_state.detail.clone() else {
+        let open_name = shell.detail_state.open_family.clone()?;
+        return Some(render_loading_detail_panel(
+            open_name, width, resizing, lang, cx,
+        ));
+    };
     let selected_face_idx = shell.detail_state.selected_face_idx;
     let faces_expanded = shell.detail_state.faces_expanded;
     let glyphs_expanded = shell.detail_state.glyphs_expanded;
@@ -332,7 +480,6 @@ pub fn render_detail_panel(
     let all_tags = shell.all_tags().to_vec();
     let in_compare = shell.is_in_compare(&detail.family);
     let preview_text = resolve_detail_preview_text(shell, &detail);
-    let active_face_id = shell.detail_state.active_face_id(&detail);
     let lang = shell.language();
 
     let t = cx.global::<UiTheme>().tokens;
@@ -341,6 +488,7 @@ pub fn render_detail_panel(
     let max_preview_w = (width - 96.0).clamp(180.0, 560.0) as u32;
 
     // Pre-fetch waterfall previews from PreviewCache (needs &mut shell).
+    let active_face_id = shell.detail_state.active_face_id(&detail);
     let mut waterfall_rows = Vec::with_capacity(WATERFALL_SIZES.len());
     for size_px in WATERFALL_SIZES {
         let slot_height = (size_px * 1.45 + 10.0).clamp(28.0, 96.0);
@@ -438,6 +586,95 @@ pub fn render_detail_panel(
         );
 
     Some(drawer.into_any_element())
+}
+
+fn render_loading_detail_panel(
+    family_name: String,
+    width: f32,
+    resizing: bool,
+    lang: LanguagePref,
+    cx: &mut Context<AppShell>,
+) -> AnyElement {
+    let t = cx.global::<UiTheme>().tokens;
+    let hover = t.hover.color();
+    let handle = render_resize_handle(resizing, cx);
+
+    let header = h_flex()
+        .id("detail-panel-header")
+        .px(px(SPACE_LG))
+        .py(px(SPACE_MD))
+        .items_center()
+        .justify_between()
+        .gap(px(SPACE_SM))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .type_title()
+                .text_color(t.ink.color())
+                .child(family_name),
+        )
+        .child(
+            div()
+                .id("detail-close-btn")
+                .w(px(26.))
+                .h(px(26.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .rounded(px(RADIUS_CONTROL))
+                .type_body()
+                .text_color(t.muted.color())
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.close_detail_panel(cx);
+                }))
+                .child("×"),
+        );
+
+    let body = v_flex()
+        .id("detail-panel-loading")
+        .flex_1()
+        .min_h_0()
+        .items_center()
+        .justify_center()
+        .px(px(SPACE_LG))
+        .child(
+            div()
+                .type_body()
+                .text_color(t.muted.color())
+                .child(tr(lang, StrKey::DetailLoading)),
+        );
+
+    h_flex()
+        .id("detail-panel-drawer")
+        .w(px(width))
+        .h_full()
+        .flex_shrink_0()
+        .bg(t.bar_bg.color())
+        .border_l_1()
+        .border_color(if resizing {
+            t.accent.color()
+        } else {
+            t.border.color()
+        })
+        .shadow_none()
+        .child(handle)
+        .child(
+            v_flex()
+                .flex_1()
+                .h_full()
+                .min_w_0()
+                .child(header)
+                .child(div().h(px(1.)).bg(t.divider.color()))
+                .child(body),
+        )
+        .into_any_element()
 }
 
 fn resolve_detail_preview_text(shell: &AppShell, detail: &FamilyDetail) -> String {
@@ -1620,10 +1857,74 @@ fn render_curation_section(
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
+    use font_core::export::{FaceDetail, FamilyCurationDetail, FamilyDetail};
+    use font_core::license::LicenseSource;
+    use font_core::model::{FaceId, FontFormat, LicenseVerdict, Source};
+
     use super::{
-        DEFAULT_DETAIL_WIDTH, MAX_DETAIL_WIDTH, MIN_DETAIL_WIDTH, clamp_detail_width,
-        resized_detail_width, sanitize_export_stem,
+        DEFAULT_DETAIL_WIDTH, DetailApplyOutcome, DetailLoadCoordinator, MAX_DETAIL_WIDTH,
+        MIN_DETAIL_WIDTH, clamp_detail_width, resized_detail_width, sanitize_export_stem,
     };
+
+    fn sample_detail(family: &str, note: Option<&str>) -> FamilyDetail {
+        FamilyDetail {
+            slim: false,
+            family: family.into(),
+            localized_family: None,
+            face_count: 1,
+            active_face_count: 0,
+            sources: vec![Source::Library],
+            formats: vec![FontFormat::Ttf],
+            has_variable: false,
+            scripts: vec!["Latin".into()],
+            total_chars: 26,
+            cjk_chars: 0,
+            opentype_features: Vec::new(),
+            opentype_features_total: 0,
+            license_verdict: LicenseVerdict::FreeCommercial,
+            license_source: LicenseSource::EmbeddedMetadata,
+            license_evidence: "OFL".into(),
+            duplicate_conflicts: Vec::new(),
+            curation: FamilyCurationDetail {
+                favorite: false,
+                rating: 0,
+                tags: Vec::new(),
+                collections: Vec::new(),
+                note: note.map(ToOwned::to_owned),
+            },
+            faces: vec![FaceDetail {
+                id: FaceId {
+                    path: PathBuf::from(format!("{family}.ttf")),
+                    index: 0,
+                },
+                source: Source::Library,
+                style: "Regular".into(),
+                weight_class: 400,
+                is_italic: false,
+                is_variable: false,
+                active: false,
+                session_only: false,
+                format: FontFormat::Ttf,
+                char_count: 26,
+                cjk_count: 0,
+                postscript_name: None,
+                glyph_count: Some(30),
+                copyright: None,
+                license_text: None,
+                license_url: None,
+                version: None,
+                designer: None,
+                manufacturer: None,
+                opentype_features: None,
+                file_size: Some(1024),
+                file_path: None,
+            }],
+            note: None,
+            union_cmap_ranges: vec![(0x41, 0x5A)],
+        }
+    }
 
     #[test]
     fn detail_width_clamping_and_drag_math_stay_within_bounds() {
@@ -1646,5 +1947,62 @@ mod tests {
             "Source Han_ Sans_CN"
         );
         assert_eq!(sanitize_export_stem("..."), "font-family");
+    }
+
+    #[test]
+    fn detail_generation_discards_stale_family_and_cancelled_close_results() {
+        let mut coord = DetailLoadCoordinator::default();
+        assert!(!coord.is_open());
+
+        // User clicks slow Family A, then immediately clicks fast Family B.
+        let (gen_a, switch_a) = coord.begin_open("Slow CJK Family");
+        assert!(switch_a);
+        assert!(coord.is_open());
+        assert!(coord.loading);
+
+        let (gen_b, switch_b) = coord.begin_open("Fast Latin Family");
+        assert!(switch_b);
+        assert!(gen_b > gen_a);
+
+        // Fast Family B finishes first.
+        let outcome_b = coord.apply_open_result(
+            gen_b,
+            switch_b,
+            Ok(sample_detail("Fast Latin Family", Some("fast note"))),
+        );
+        assert_eq!(
+            outcome_b,
+            DetailApplyOutcome::Applied {
+                note_to_sync: Some("fast note".into())
+            }
+        );
+        assert!(!coord.loading);
+        assert_eq!(
+            coord.detail.as_ref().map(|d| d.family.as_str()),
+            Some("Fast Latin Family")
+        );
+
+        // Slow Family A finishes afterwards out-of-order: MUST be discarded!
+        let outcome_a = coord.apply_open_result(
+            gen_a,
+            switch_a,
+            Ok(sample_detail("Slow CJK Family", Some("stale note"))),
+        );
+        assert_eq!(outcome_a, DetailApplyOutcome::StaleDiscarded);
+        assert_eq!(
+            coord.detail.as_ref().map(|d| d.family.as_str()),
+            Some("Fast Latin Family")
+        );
+
+        // User clicks Family C and closes the drawer before Family C finishes loading.
+        let (gen_c, switch_c) = coord.begin_open("Cancelled Family");
+        coord.close();
+        assert!(!coord.is_open());
+
+        let outcome_c =
+            coord.apply_open_result(gen_c, switch_c, Ok(sample_detail("Cancelled Family", None)));
+        assert_eq!(outcome_c, DetailApplyOutcome::StaleDiscarded);
+        assert!(!coord.is_open());
+        assert!(coord.detail.is_none());
     }
 }

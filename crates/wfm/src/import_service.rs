@@ -11,7 +11,7 @@ use font_core::activator::{
     ActivationTarget, FontActivator, is_path_under_dir, is_protected_target_with,
     is_system_font_path_with,
 };
-use font_core::db::{ScannedFileRecord, StateDb};
+use font_core::db::ScannedFileRecord;
 use font_core::importer::{ImportReport, import_paths};
 use font_core::model::{Config, Face, FaceId, FontFormat, LibraryConfig, ScanReport, Source};
 use font_core::parser::parse_font_bytes;
@@ -265,7 +265,7 @@ pub(crate) fn remove_library(
 
 /// List all items currently in `<data_root>/Trash/`.
 pub(crate) fn list_trash(service: &FontService) -> Result<Vec<TrashItem>, ServiceError> {
-    service.with_db(|db| Ok(db.list_trash_items()?))
+    service.with_read_db(|db| Ok(db.list_trash_items()?))
 }
 
 /// Move one or more font targets (Family names or font file paths) into `<data_root>/Trash/`.
@@ -280,7 +280,7 @@ pub(crate) fn move_to_trash(
     service: &FontService,
     targets: &[String],
 ) -> Result<MoveToTrashResult, ServiceError> {
-    let resolved = service.with_db(|db| resolve_targets(db, targets))?;
+    let resolved = resolve_targets(service.db_pool(), targets)?;
     let system_dir = service.effective_system_dir();
     let cfg = service.config_snapshot()?;
 
@@ -320,7 +320,7 @@ pub(crate) fn move_to_trash(
     // Sync inactive state to SQLite immediately after deactivation.
     let all_eligible_ids: Vec<FaceId> =
         eligible_targets.iter().map(|t| t.face_id.clone()).collect();
-    service.with_db_mut(|db| {
+    service.with_write_db(|db| {
         db.mark_faces_inactive(&all_eligible_ids)?;
         Ok(())
     })?;
@@ -388,7 +388,7 @@ pub(crate) fn move_to_trash(
             file_size,
         };
 
-        service.with_db_mut(|db| {
+        service.with_write_db(|db| {
             db.insert_trash_item(&item, &trash_full_path)?;
             db.remove_indexed_file(&norm_path)?;
             Ok(())
@@ -417,7 +417,7 @@ pub(crate) fn restore_from_trash(
         ));
     }
 
-    let items: Vec<TrashItem> = service.with_db(|db| {
+    let items: Vec<TrashItem> = service.with_read_db(|db| {
         let mut loaded = Vec::with_capacity(ids.len());
         for raw_id in ids {
             let id = raw_id.trim();
@@ -473,11 +473,16 @@ pub(crate) fn restore_from_trash(
             Source::Library
         };
 
-        // Remove trash row and immediately re-index the restored file (inactive by default).
-        let index_err = service.with_db_mut(|db| {
+        // Read, hash, and parse the restored font file outside the writer lock; hold the writer
+        // lock ONLY for deleting the trash row and upserting the parsed metadata.
+        let prepared = prepare_reindexed_file(&restored_path, source);
+        let index_err = service.with_write_db(|db| {
             db.delete_trash_item(&item.id)?;
-            match reindex_single_file(db, &restored_path, source) {
-                Ok(()) => Ok(None),
+            match prepared {
+                Ok((file_rec, faces)) => match db.upsert_file_and_faces(&file_rec, &faces) {
+                    Ok(()) => Ok(None),
+                    Err(e) => Ok(Some(format!("re-index db error: {e}"))),
+                },
                 Err(msg) => Ok(Some(msg)),
             }
         })?;
@@ -509,7 +514,7 @@ pub(crate) fn delete_from_trash_permanently(
         ));
     }
 
-    let items: Vec<TrashItem> = service.with_db(|db| {
+    let items: Vec<TrashItem> = service.with_read_db(|db| {
         let mut loaded = Vec::with_capacity(ids.len());
         for raw_id in ids {
             let id = raw_id.trim();
@@ -559,7 +564,7 @@ fn purge_trash_items(
             continue;
         }
 
-        service.with_db(|db| {
+        service.with_write_db(|db| {
             db.delete_trash_item(&item.id)?;
             Ok(())
         })?;
@@ -572,7 +577,10 @@ fn purge_trash_items(
     Ok(result)
 }
 
-fn reindex_single_file(db: &mut StateDb, path: &Path, source: Source) -> Result<(), String> {
+fn prepare_reindexed_file(
+    path: &Path,
+    source: Source,
+) -> Result<(ScannedFileRecord, Vec<Face>), String> {
     let bytes = fs::read(path).map_err(|e| format!("re-index read {}: {e}", path.display()))?;
     let format_hint = FontFormat::from_extension(path);
     let format = font_core::importer::detect_font_magic(&bytes, format_hint)
@@ -639,9 +647,7 @@ fn reindex_single_file(db: &mut StateDb, path: &Path, source: Source) -> Result<
         file_size,
         file_hash: Some(file_hash),
     };
-    db.upsert_file_and_faces(&file_rec, &faces)
-        .map_err(|e| format!("re-index db error: {e}"))?;
-    Ok(())
+    Ok((file_rec, faces))
 }
 
 fn allocate_library_id(name: &str, existing: &[LibraryConfig]) -> String {

@@ -7,13 +7,12 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use font_core::activator::{
     ActivationMode, ActivationResult, ActivationTarget, DeactivationResult, FontActivator,
     RepairRegistryReport, ResolvedDbFace, is_protected_target, is_system_font_path,
 };
-use font_core::db::StateDb;
+use font_core::db::StateDbPool;
 use font_core::model::{FaceId, FontFormat, Source};
 use font_core::parser::parse_font_bytes;
 use font_core::paths::normalize_path_key;
@@ -21,9 +20,10 @@ use font_core::paths::normalize_path_key;
 use crate::service::ServiceError;
 
 /// Resolve user/CLI/Agent target strings (Family names, localized Family names, or file paths)
-/// into deduplicated [`ResolvedDbFace`] records.
+/// into deduplicated [`ResolvedDbFace`] records using a read-only pool checkout, falling back
+/// to disk parsing for unindexed file paths outside any DB connection.
 pub(crate) fn resolve_targets(
-    db: &StateDb,
+    db: &StateDbPool,
     raw_targets: &[String],
 ) -> Result<Vec<ResolvedDbFace>, ServiceError> {
     if raw_targets.is_empty() {
@@ -32,9 +32,7 @@ pub(crate) fn resolve_targets(
         ));
     }
 
-    let mut seen: HashSet<(String, u32)> = HashSet::new();
-    let mut resolved = Vec::new();
-
+    let mut trimmed_targets = Vec::with_capacity(raw_targets.len());
     for raw in raw_targets {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -42,8 +40,21 @@ pub(crate) fn resolve_targets(
                 "target name or path cannot be empty".into(),
             ));
         }
+        trimmed_targets.push(trimmed);
+    }
 
-        let mut matches = db.find_faces_for_target(trimmed)?;
+    let db_matches: Vec<Vec<ResolvedDbFace>> = db.with_read(|conn| {
+        let mut out = Vec::with_capacity(trimmed_targets.len());
+        for trimmed in &trimmed_targets {
+            out.push(conn.find_faces_for_target(trimmed)?);
+        }
+        Ok::<_, ServiceError>(out)
+    })?;
+
+    let mut seen: HashSet<(String, u32)> = HashSet::new();
+    let mut resolved = Vec::new();
+
+    for (trimmed, mut matches) in trimmed_targets.into_iter().zip(db_matches) {
         if matches.is_empty() {
             matches = resolve_unindexed_file_target(Path::new(trimmed))?;
         }
@@ -111,15 +122,12 @@ fn resolve_unindexed_file_target(path: &Path) -> Result<Vec<ResolvedDbFace>, Ser
 /// When all non-system targets are already in the requested active state, returns
 /// `changed: false` and makes ZERO calls to `activator.activate_*`.
 pub(crate) fn activate_fonts(
-    db_mutex: &Mutex<StateDb>,
+    db_pool: &StateDbPool,
     activator: &dyn FontActivator,
     targets: &[String],
     mode: ActivationMode,
 ) -> Result<ActivationResult, ServiceError> {
-    let resolved = {
-        let db = db_mutex.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        resolve_targets(&db, targets)?
-    };
+    let resolved = resolve_targets(db_pool, targets)?;
 
     let persistent_keys: HashSet<String> = activator
         .list_active_persistent_paths()?
@@ -167,13 +175,15 @@ pub(crate) fn activate_fonts(
     }
 
     if !sync_db_persistent.is_empty() || !sync_db_session.is_empty() {
-        let mut db = db_mutex.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        if !sync_db_persistent.is_empty() {
-            db.mark_faces_active(&sync_db_persistent, ActivationMode::Persistent)?;
-        }
-        if !sync_db_session.is_empty() {
-            db.mark_faces_active(&sync_db_session, ActivationMode::Session)?;
-        }
+        db_pool.with_write(|db| {
+            if !sync_db_persistent.is_empty() {
+                db.mark_faces_active(&sync_db_persistent, ActivationMode::Persistent)?;
+            }
+            if !sync_db_session.is_empty() {
+                db.mark_faces_active(&sync_db_session, ActivationMode::Session)?;
+            }
+            Ok::<_, ServiceError>(())
+        })?;
     }
 
     // Precheck short-circuit: ZERO Win32 activation calls when nothing needs changing.
@@ -193,8 +203,10 @@ pub(crate) fn activate_fonts(
     };
 
     if !result.activated.is_empty() {
-        let mut db = db_mutex.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        db.mark_faces_active(&result.activated, mode)?;
+        db_pool.with_write(|db| {
+            db.mark_faces_active(&result.activated, mode)?;
+            Ok::<_, ServiceError>(())
+        })?;
     }
 
     // Merge prechecked already_active and skipped_system into the returned result.
@@ -214,14 +226,11 @@ pub(crate) fn activate_fonts(
 /// When all non-system targets are already inactive, returns `changed: false` and makes
 /// ZERO calls to `activator.deactivate_*`.
 pub(crate) fn deactivate_fonts(
-    db_mutex: &Mutex<StateDb>,
+    db_pool: &StateDbPool,
     activator: &dyn FontActivator,
     targets: &[String],
 ) -> Result<DeactivationResult, ServiceError> {
-    let resolved = {
-        let db = db_mutex.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        resolve_targets(&db, targets)?
-    };
+    let resolved = resolve_targets(db_pool, targets)?;
 
     let persistent_keys: HashSet<String> = activator
         .list_active_persistent_paths()?
@@ -259,8 +268,10 @@ pub(crate) fn deactivate_fonts(
     }
 
     if !sync_db_inactive.is_empty() {
-        let mut db = db_mutex.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        db.mark_faces_inactive(&sync_db_inactive)?;
+        db_pool.with_write(|db| {
+            db.mark_faces_inactive(&sync_db_inactive)?;
+            Ok::<_, ServiceError>(())
+        })?;
     }
 
     // Precheck short-circuit: ZERO Win32 deactivation calls when nothing is active.
@@ -305,8 +316,10 @@ pub(crate) fn deactivate_fonts(
     }
 
     if !combined.deactivated.is_empty() {
-        let mut db = db_mutex.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        db.mark_faces_inactive(&combined.deactivated)?;
+        db_pool.with_write(|db| {
+            db.mark_faces_inactive(&combined.deactivated)?;
+            Ok::<_, ServiceError>(())
+        })?;
     }
 
     Ok(combined)
@@ -314,18 +327,20 @@ pub(crate) fn deactivate_fonts(
 
 /// Re-load persistent non-system HKCU fonts into GDI on startup and sync SQLite `active_faces`.
 pub(crate) fn reconcile_startup(
-    db_mutex: &Mutex<StateDb>,
+    db_pool: &StateDbPool,
     activator: &dyn FontActivator,
 ) -> Result<Vec<PathBuf>, ServiceError> {
     let active_paths = activator.reconcile_startup()?;
-    let mut db = db_mutex.lock().map_err(|_| ServiceError::LockPoisoned)?;
-    db.sync_reconciled_persistent_paths(&active_paths)?;
+    db_pool.with_write(|db| {
+        db.sync_reconciled_persistent_paths(&active_paths)?;
+        Ok::<_, ServiceError>(())
+    })?;
     Ok(active_paths)
 }
 
 /// Inspect or repair HKCU font registry entries, writing a backup into `backups_dir` on apply.
 pub(crate) fn repair_registry(
-    db_mutex: &Mutex<StateDb>,
+    db_pool: &StateDbPool,
     activator: &dyn FontActivator,
     backups_dir: &Path,
     dry_run: bool,
@@ -333,19 +348,23 @@ pub(crate) fn repair_registry(
     let report = activator.repair_registry(dry_run, backups_dir)?;
     if !dry_run && report.applied_count > 0 {
         let live_persistent = activator.list_active_persistent_paths()?;
-        let mut db = db_mutex.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        db.sync_reconciled_persistent_paths(&live_persistent)?;
+        db_pool.with_write(|db| {
+            db.sync_reconciled_persistent_paths(&live_persistent)?;
+            Ok::<_, ServiceError>(())
+        })?;
     }
     Ok(report)
 }
 
 /// Unload all session-activated fonts and clear session activation rows in SQLite.
 pub(crate) fn cleanup_session_activations(
-    db_mutex: &Mutex<StateDb>,
+    db_pool: &StateDbPool,
     activator: &dyn FontActivator,
 ) -> Result<usize, ServiceError> {
     let count = activator.cleanup_session_activations()?;
-    let mut db = db_mutex.lock().map_err(|_| ServiceError::LockPoisoned)?;
-    let _ = db.clear_session_activations_db()?;
+    db_pool.with_write(|db| {
+        let _ = db.clear_session_activations_db()?;
+        Ok::<_, ServiceError>(())
+    })?;
     Ok(count)
 }

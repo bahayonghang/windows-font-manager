@@ -5,10 +5,12 @@
 //! `collection_families`), `snapshots`/`snapshot_faces`, `trash_items`, and `audit_log`.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use chrono::{DateTime, Duration, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use thiserror::Error;
 
 use crate::license::{LicenseAssessment, LicenseFaceInput, LicenseSource as DetailLicenseSource};
@@ -32,6 +34,8 @@ pub enum DbError {
     Sqlite(#[from] rusqlite::Error),
     #[error("json serialization error: {0}")]
     Json(#[from] serde_json::Error),
+    #[error("database state lock poisoned")]
+    LockPoisoned,
 }
 
 /// Cached file stamp used for incremental scan skips.
@@ -101,8 +105,141 @@ pub struct DbCounts {
     pub trash_count: usize,
 }
 
+const DEFAULT_MAX_IDLE_READERS: usize = 8;
+
 pub struct StateDb {
     pub(crate) conn: Connection,
+    pub(crate) readonly: bool,
+}
+
+/// RAII guard for an explicit `BEGIN IMMEDIATE` write transaction on [`StateDb`].
+///
+/// Automatically executes `ROLLBACK` on drop unless [`Self::commit`] succeeds.
+pub struct ImmediateWriteGuard<'a> {
+    db: &'a mut StateDb,
+    committed: bool,
+}
+
+impl ImmediateWriteGuard<'_> {
+    pub fn commit(mut self) -> Result<(), DbError> {
+        self.db.conn.execute_batch("COMMIT;")?;
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Deref for ImmediateWriteGuard<'_> {
+    type Target = StateDb;
+
+    fn deref(&self) -> &Self::Target {
+        self.db
+    }
+}
+
+impl DerefMut for ImmediateWriteGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.db
+    }
+}
+
+impl Drop for ImmediateWriteGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.db.conn.execute_batch("ROLLBACK;");
+        }
+    }
+}
+
+/// WAL-backed single-writer + concurrent read-only connection pool (`ADR-0007`, Issue #16).
+///
+/// Serializes all SQLite mutations through one exclusive writer [`StateDb`] while allowing
+/// concurrent readers (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`) to query consistent
+/// WAL snapshots without ever waiting on the writer mutex.
+pub struct StateDbPool {
+    db_path: PathBuf,
+    writer: Mutex<StateDb>,
+    readers: Mutex<Vec<StateDb>>,
+    max_idle_readers: usize,
+}
+
+/// Checked-out read-only [`StateDb`] returned to [`StateDbPool`] on drop.
+pub struct ReadDbGuard<'a> {
+    pool: &'a StateDbPool,
+    db: Option<StateDb>,
+}
+
+impl Deref for ReadDbGuard<'_> {
+    type Target = StateDb;
+
+    fn deref(&self) -> &Self::Target {
+        self.db
+            .as_ref()
+            .expect("ReadDbGuard holds an active StateDb")
+    }
+}
+
+impl Drop for ReadDbGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(db) = self.db.take()
+            && let Ok(mut idle) = self.pool.readers.lock()
+            && idle.len() < self.pool.max_idle_readers
+        {
+            idle.push(db);
+        }
+    }
+}
+
+impl StateDbPool {
+    /// Open or initialize `state.db` in WAL mode with one writer and a pre-warmed read pool.
+    pub fn open(path: &Path) -> Result<Self, DbError> {
+        let writer = StateDb::open(path)?;
+        let initial_reader = StateDb::open_readonly(path)?;
+        Ok(Self {
+            db_path: path.to_path_buf(),
+            writer: Mutex::new(writer),
+            readers: Mutex::new(vec![initial_reader]),
+            max_idle_readers: DEFAULT_MAX_IDLE_READERS,
+        })
+    }
+
+    /// Check out a concurrent read-only [`StateDb`] without acquiring the writer lock.
+    pub fn read(&self) -> Result<ReadDbGuard<'_>, DbError> {
+        let cached = {
+            let mut idle = self.readers.lock().map_err(|_| DbError::LockPoisoned)?;
+            idle.pop()
+        };
+        let db = match cached {
+            Some(conn) => conn,
+            None => StateDb::open_readonly(&self.db_path)?,
+        };
+        Ok(ReadDbGuard {
+            pool: self,
+            db: Some(db),
+        })
+    }
+
+    /// Acquire exclusive access to the single writer [`StateDb`].
+    pub fn write(&self) -> Result<MutexGuard<'_, StateDb>, DbError> {
+        self.writer.lock().map_err(|_| DbError::LockPoisoned)
+    }
+
+    /// Run a read-only query closure on a concurrent WAL reader connection.
+    pub fn with_read<T, E>(&self, f: impl FnOnce(&StateDb) -> Result<T, E>) -> Result<T, E>
+    where
+        E: From<DbError>,
+    {
+        let guard = self.read()?;
+        f(&guard)
+    }
+
+    /// Run a short mutating closure on the exclusive writer connection.
+    pub fn with_write<T, E>(&self, f: impl FnOnce(&mut StateDb) -> Result<T, E>) -> Result<T, E>
+    where
+        E: From<DbError>,
+    {
+        let mut guard = self.write()?;
+        f(&mut guard)
+    }
 }
 
 impl StateDb {
@@ -115,9 +252,44 @@ impl StateDb {
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
-        let db = Self { conn };
+        let db = Self {
+            conn,
+            readonly: false,
+        };
         db.migrate()?;
+        db.ensure_trash_schema()?;
+        db.ensure_audit_schema()?;
         Ok(db)
+    }
+
+    /// Open an existing WAL-initialized `state.db` in strict read-only mode
+    /// (`SQLITE_OPEN_READ_ONLY` + `PRAGMA busy_timeout = 5000` + `PRAGMA query_only = ON`).
+    pub fn open_readonly(path: &Path) -> Result<Self, DbError> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)?;
+        conn.execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA query_only = ON;",
+        )?;
+        Ok(Self {
+            conn,
+            readonly: true,
+        })
+    }
+
+    /// Whether this handle was opened in strict read-only mode.
+    pub fn is_readonly(&self) -> bool {
+        self.readonly
+    }
+
+    /// Acquire SQLite's WAL writer lock immediately (`BEGIN IMMEDIATE`), rolling back on drop
+    /// unless [`ImmediateWriteGuard::commit`] is called.
+    pub fn begin_immediate(&mut self) -> Result<ImmediateWriteGuard<'_>, DbError> {
+        self.conn.execute_batch("BEGIN IMMEDIATE;")?;
+        Ok(ImmediateWriteGuard {
+            db: self,
+            committed: false,
+        })
     }
 
     /// Return the active SQLite `journal_mode` pragma value (expected `"wal"`).
@@ -371,6 +543,30 @@ impl StateDb {
             "UPDATE font_files SET source = ?1 WHERE normalized_path = ?2",
             params![source.as_str(), normalized_path],
         )?;
+        Ok(())
+    }
+
+    /// Batch-update active flags and sources for cached files inside a single short transaction.
+    pub fn batch_update_file_active_states(
+        &mut self,
+        updates: &[(String, Source, bool)],
+    ) -> Result<(), DbError> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut upd_faces =
+                tx.prepare("UPDATE faces SET active = ?1, source = ?2 WHERE normalized_path = ?3")?;
+            let mut upd_files =
+                tx.prepare("UPDATE font_files SET source = ?1 WHERE normalized_path = ?2")?;
+            for (normalized_path, source, active) in updates {
+                let src = source.as_str();
+                upd_faces.execute(params![i32::from(*active), src, normalized_path])?;
+                upd_files.execute(params![src, normalized_path])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 

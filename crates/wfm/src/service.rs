@@ -14,7 +14,7 @@ use font_core::audit::{AuditEntry, AuditFilter, NewAuditEntry};
 use font_core::curation::{
     CollectionRecord, CurationError, CurationList, FamilyCuration, TagRecord,
 };
-use font_core::db::{DbError, FaceFilter, FamilyFilter, StateDb};
+use font_core::db::{DbError, FaceFilter, FamilyFilter, StateDb, StateDbPool};
 use font_core::export::{ExportError, ExportFamilyResult, FamilyDetail, GlyphPage};
 use font_core::importer::ImportError;
 use font_core::license::LicenseAssessment;
@@ -26,7 +26,7 @@ use font_core::model::{
 use font_core::paths::{DataRoot, PathError, normalize_path_key};
 use font_core::query::{QueryParseError, ScopeCounts};
 use font_core::raster::RasterError;
-use font_core::scanner::{ScanFailure, ScanSourceDir, scan_sources};
+use font_core::scanner::{ScanFailure, ScanSourceDir, scan_sources_pooled};
 use font_core::snapshot::{
     ApplySnapshotResult, CollectionApplyResult, SnapshotApplyMode, SnapshotError, SnapshotList,
     SnapshotSummary, TakeSnapshotResult,
@@ -130,6 +130,7 @@ impl ServiceError {
             ServiceError::Raster(_) => "raster_error",
             ServiceError::Io { .. } => "io_error",
             ServiceError::Path(_) => "path_error",
+            ServiceError::Db(DbError::LockPoisoned) => "internal_error",
             ServiceError::Db(_) => "db_error",
             ServiceError::Scan(_) => "scan_error",
             ServiceError::Activator(_) => "activator_error",
@@ -215,7 +216,7 @@ pub struct FontService {
     config: Mutex<Config>,
     custom_sources: Option<Vec<ScanSourceDir>>,
     custom_os_dirs: Option<(Option<PathBuf>, Option<PathBuf>)>,
-    db: Mutex<StateDb>,
+    db: StateDbPool,
     activator: Arc<dyn FontActivator>,
 }
 
@@ -238,15 +239,13 @@ impl FontService {
     ) -> Result<Self, ServiceError> {
         let mut config = data_root.ensure_initialized()?;
         normalize_config_active_library(&mut config, &data_root);
-        let db = StateDb::open(&data_root.db_path())?;
-        db.ensure_trash_schema()?;
-        db.ensure_audit_schema()?;
+        let db = StateDbPool::open(&data_root.db_path())?;
         Ok(Self {
             data_root,
             config: Mutex::new(config),
             custom_sources: scan_sources,
             custom_os_dirs: None,
-            db: Mutex::new(db),
+            db,
             activator,
         })
     }
@@ -287,20 +286,22 @@ impl FontService {
         f(&mut guard, &self.data_root)
     }
 
-    pub(crate) fn with_db<T>(
+    pub(crate) fn db_pool(&self) -> &StateDbPool {
+        &self.db
+    }
+
+    pub(crate) fn with_read_db<T>(
         &self,
         f: impl FnOnce(&StateDb) -> Result<T, ServiceError>,
     ) -> Result<T, ServiceError> {
-        let guard = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        f(&guard)
+        self.db.with_read(f)
     }
 
-    pub(crate) fn with_db_mut<T>(
+    pub(crate) fn with_write_db<T>(
         &self,
         f: impl FnOnce(&mut StateDb) -> Result<T, ServiceError>,
     ) -> Result<T, ServiceError> {
-        let mut guard = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        f(&mut guard)
+        self.db.with_write(f)
     }
 
     pub(crate) fn activator_ref(&self) -> &dyn FontActivator {
@@ -350,8 +351,7 @@ impl FontService {
 
     /// Return current database counts and resolved storage paths.
     pub fn status(&self) -> Result<StatusSummary, ServiceError> {
-        let db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        let counts = db.status_counts()?;
+        let counts = self.with_read_db(|db| Ok(db.status_counts()?))?;
         Ok(StatusSummary {
             data_root: self.data_root.root().to_path_buf(),
             portable: self.data_root.is_portable(),
@@ -377,8 +377,7 @@ impl FontService {
             }
         };
         let active_keys = self.activator.active_face_keys()?;
-        let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        Ok(scan_sources(&mut db, &sources, &active_keys)?)
+        Ok(scan_sources_pooled(&self.db, &sources, &active_keys)?)
     }
 
     /// Return a paginated, slim listing of **Families** with face-level **LicenseCoverage**.
@@ -478,8 +477,8 @@ impl FontService {
         page: PageParams,
     ) -> Result<Page<AuditEntry>, ServiceError> {
         let (limit, offset) = page.resolve()?;
-        let db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        let (items, total) = db.list_audit_log(filter, limit, offset)?;
+        let (items, total) =
+            self.with_read_db(|db| Ok(db.list_audit_log(filter, limit, offset)?))?;
         Ok(Page::new(items, total, limit, offset, false))
     }
 
@@ -684,7 +683,7 @@ impl FontService {
             error_code,
             error_message,
         };
-        if let Ok(db) = self.db.lock() {
+        if let Ok(db) = self.db.write() {
             let _ = db.append_audit_entry(&entry);
         }
     }
@@ -933,8 +932,7 @@ impl FontService {
         &self,
         req: &RenderSpecimenRequest,
     ) -> Result<RenderSpecimenResult, ServiceError> {
-        let db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        execute_render_specimen(&db, self.data_root.root(), req)
+        execute_render_specimen(&self.db, self.data_root.root(), req)
     }
 
     /// Import one or more files, recursive folders, or `.zip` archives into the active **Library**.
@@ -1162,8 +1160,7 @@ impl FontService {
     }
 
     pub fn get_family_curation(&self, family: &str) -> Result<FamilyCuration, ServiceError> {
-        let db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        Ok(db.get_family_curation(family)?)
+        self.with_read_db(|db| Ok(db.get_family_curation(family)?))
     }
 
     pub fn set_favorite(
@@ -1177,8 +1174,8 @@ impl FontService {
             "manage_curation",
             format!("{family} (favorite={favorite})"),
             || {
-                let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-                Ok((db.set_favorite(family, favorite)?, None))
+                let res = self.with_write_db(|db| Ok(db.set_favorite(family, favorite)?))?;
+                Ok((res, None))
             },
         )
     }
@@ -1190,8 +1187,8 @@ impl FontService {
             "manage_curation",
             format!("{family} (toggle_favorite)"),
             || {
-                let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-                Ok((db.toggle_favorite(family)?, None))
+                let res = self.with_write_db(|db| Ok(db.toggle_favorite(family)?))?;
+                Ok((res, None))
             },
         )
     }
@@ -1203,8 +1200,8 @@ impl FontService {
             "manage_curation",
             format!("{family} (rating={rating})"),
             || {
-                let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-                Ok((db.set_rating(family, rating)?, None))
+                let res = self.with_write_db(|db| Ok(db.set_rating(family, rating)?))?;
+                Ok((res, None))
             },
         )
     }
@@ -1216,8 +1213,8 @@ impl FontService {
             "manage_curation",
             format!("{family} (note)"),
             || {
-                let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-                Ok((db.set_note(family, note)?, None))
+                let res = self.with_write_db(|db| Ok(db.set_note(family, note)?))?;
+                Ok((res, None))
             },
         )
     }
@@ -1233,8 +1230,8 @@ impl FontService {
             "manage_curation",
             format!("tag:{name}"),
             || {
-                let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-                Ok((db.create_tag(name, color_key)?, None))
+                let res = self.with_write_db(|db| Ok(db.create_tag(name, color_key)?))?;
+                Ok((res, None))
             },
         )
     }
@@ -1251,8 +1248,8 @@ impl FontService {
             "manage_curation",
             format!("tag:{name}"),
             || {
-                let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-                Ok((db.update_tag(name, new_name, color_key)?, None))
+                let res = self.with_write_db(|db| Ok(db.update_tag(name, new_name, color_key)?))?;
+                Ok((res, None))
             },
         )
     }
@@ -1272,8 +1269,10 @@ impl FontService {
             "manage_curation",
             format!("delete tag:{name}"),
             || {
-                let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-                db.delete_tag(name)?;
+                self.with_write_db(|db| {
+                    db.delete_tag(name)?;
+                    Ok(())
+                })?;
                 Ok(((), None))
             },
         )
@@ -1286,8 +1285,8 @@ impl FontService {
             "manage_curation",
             format!("{family} +tag:{tag_name}"),
             || {
-                let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-                Ok((db.attach_tag(family, tag_name)?, None))
+                let res = self.with_write_db(|db| Ok(db.attach_tag(family, tag_name)?))?;
+                Ok((res, None))
             },
         )
     }
@@ -1299,15 +1298,14 @@ impl FontService {
             "manage_curation",
             format!("{family} -tag:{tag_name}"),
             || {
-                let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-                Ok((db.detach_tag(family, tag_name)?, None))
+                let res = self.with_write_db(|db| Ok(db.detach_tag(family, tag_name)?))?;
+                Ok((res, None))
             },
         )
     }
 
     pub fn list_tags(&self) -> Result<Vec<TagRecord>, ServiceError> {
-        let db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        Ok(db.list_tags()?)
+        self.with_read_db(|db| Ok(db.list_tags()?))
     }
 
     pub fn create_collection(
@@ -1330,8 +1328,8 @@ impl FontService {
             "create_collection",
             name.to_owned(),
             || {
-                let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-                Ok((db.create_collection(name, description)?, None))
+                let res = self.with_write_db(|db| Ok(db.create_collection(name, description)?))?;
+                Ok((res, None))
             },
         )
     }
@@ -1356,8 +1354,8 @@ impl FontService {
             "rename_collection",
             format!("{name} -> {new_name}"),
             || {
-                let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-                Ok((db.rename_collection(name, new_name)?, None))
+                let res = self.with_write_db(|db| Ok(db.rename_collection(name, new_name)?))?;
+                Ok((res, None))
             },
         )
     }
@@ -1377,8 +1375,10 @@ impl FontService {
             "delete_collection",
             name.to_owned(),
             || {
-                let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-                db.delete_collection(name)?;
+                self.with_write_db(|db| {
+                    db.delete_collection(name)?;
+                    Ok(())
+                })?;
                 Ok(((), None))
             },
         )
@@ -1395,8 +1395,9 @@ impl FontService {
             "manage_curation",
             format!("{collection_name} +{family}"),
             || {
-                let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-                Ok((db.add_to_collection(collection_name, family)?, None))
+                let res =
+                    self.with_write_db(|db| Ok(db.add_to_collection(collection_name, family)?))?;
+                Ok((res, None))
             },
         )
     }
@@ -1412,15 +1413,15 @@ impl FontService {
             "manage_curation",
             format!("{collection_name} -{family}"),
             || {
-                let mut db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-                Ok((db.remove_from_collection(collection_name, family)?, None))
+                let res = self
+                    .with_write_db(|db| Ok(db.remove_from_collection(collection_name, family)?))?;
+                Ok((res, None))
             },
         )
     }
 
     pub fn list_collections(&self) -> Result<Vec<CollectionRecord>, ServiceError> {
-        let db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-        Ok(db.list_collections()?)
+        self.with_read_db(|db| Ok(db.list_collections()?))
     }
 
     /// Switch to a **Collection** (activate its library faces, deactivate other active library faces,
@@ -1505,10 +1506,7 @@ impl FontService {
         families: Option<&[String]>,
         description: Option<&str>,
     ) -> Result<TakeSnapshotResult, ServiceError> {
-        let is_overwrite = {
-            let db = self.db.lock().map_err(|_| ServiceError::LockPoisoned)?;
-            db.get_snapshot(name).is_ok()
-        };
+        let is_overwrite = self.with_read_db(|db| Ok(db.get_snapshot(name).is_ok()))?;
         let tier = if is_overwrite {
             PermissionTier::L2Dangerous
         } else {
