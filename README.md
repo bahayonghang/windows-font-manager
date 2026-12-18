@@ -15,7 +15,7 @@ Windows 自带的字体设置只能安装和删除。设计、排版工作需要
 
 | 阶段 | 状态 | 内容 |
 | --- | --- | --- |
-| P0 核心桌面端 | 已完成 | 扫描系统 / 当前用户 / 字体库目录（含 TTC、WOFF1、GBK/UTF-16 本地化名称与增量 SQLite WAL 缓存）；按家族归组；原地激活与停用（批量单次广播、系统字体只读保护、启动对账与 HKCU 修复）；无 UI 服务内核；导入文件夹/文件/ZIP 与拖拽导入；纯 Rust 后台光栅化预览、虚拟化卡片/列表视图与实时字号/样张工具栏；搜索、多维筛选与排序；可调宽详情面板（多字号样张瀑布、元数据、字形表、家族导出）；回收站；收藏；浅色 / 深色 / OLED |
+| P0 核心桌面端 | 已完成 | 多核并行增量扫描系统 / 当前用户 / 字体库目录（含 TTC、WOFF1、GBK/UTF-16 本地化名称、热缓存零写盘对账、SQLite WAL 一写多读连接池与双语 `tnum` 实时扫描进度）；首帧零阻塞异步启动；按家族归组；原地激活与停用（批量单次广播、系统字体只读保护、启动对账与 HKCU 修复）；无 UI 服务内核；导入文件夹/文件/ZIP 与拖拽导入；单飞 128 MiB 原始字体字节缓存（零句柄锁）+ 64 MiB 纯 Rust 后台光栅化预览、虚拟化卡片/列表视图与实时字号/样张工具栏；120 ms 防抖搜索、按需惰性字符集投影、多维筛选与排序；可调宽异步详情面板（多字号样张瀑布、元数据、字形表、家族导出）；回收站；收藏；浅色 / 深色 / OLED |
 | P1 整理与多 Agent 服务 | 已完成 | **原生多 Agent 控制面**（18 个统一工具：CLI `--json`、零依赖内置 stdio MCP `wfm mcp`、可选本机 `127.0.0.1` Bearer 鉴权 HTTP API 与 Streamable HTTP MCP `wfm serve`，L0/L1/L2 三级权限门禁、不可变审计日志与 Named Pipe 单写热刷新）；分组（切换/合并）、标签、备注、评分；精确 `FaceId` 快照与自动 Safety snapshot（含部分快照与 JSON 导入/导出）；仅本次会话激活；样张墙视图；2–4 款并排对比；按字符 / 文种 / OpenType 特性筛选与简易授权判定；`Ctrl+K` 命令面板、`?` 快捷键与右键菜单即打即搜；目录监视；多字体库（最多 3 个）；双栏可搜索设置页；单实例互斥、系统托盘与开机自启；中英文双语界面 |
 | P2 后续路线图 | 规划中 | 在线字体目录（Fontsource / Google Fonts）；QuickBar 停靠窗与全局热键；可变字体轴滑杆；自动标签；与系统字体去重；字体库打包与文件关联；更新检查 |
 
@@ -26,11 +26,12 @@ Windows 自带的字体设置只能安装和删除。设计、排版工作需要
 - **界面**：`gpui-kit 0.13`（`gpui-pre 0.3.16` + `gpui-component`），见 [ADR-0001](docs/adr/0001-gpui-kit-on-gpui-pre.md)。
 - **外观**：设计规范在 [DESIGN.md](DESIGN.md)（design-atlas `style:native-glass`，强调色 `fluent-blue`）。Windows 11（build ≥ 22621）上使用系统 Mica 背景；高对比度、关闭透明效果或 Windows 10 时退回不透明配色。浅色、深色和 OLED 纯黑三套配色都通过 WCAG 2.2 AA 对比度测试。
 - **字体激活**：`AddFontResourceW` + `HKCU\Software\Microsoft\Windows NT\CurrentVersion\Fonts` 注册表项 + 批量单次 `WM_FONTCHANGE` 广播；字体文件留在字体库原地，不复制进系统目录，系统字体（`%SystemRoot%\Fonts`）始终只读保护，且支持退出自动卸载的会话激活与带备份的 HKCU 修复。
+- **存储、扫描与光栅化性能**（[ADR-0006](docs/adr/0006-off-thread-raster-preview.md)、[ADR-0007](docs/adr/0007-sqlite-state-and-data-root.md)）：SQLite WAL 单写连接 + 并发只读连接池（`SQLITE_OPEN_READ_ONLY` + `query_only = ON`，跨进程 CLI / MCP 只读查询与后台扫描写事务互不阻塞）；写锁外多核受控工作池分批增量扫描、零变更热启动零写盘与受影响字族增量授权评估；`status` / `scope_counts` 标量 SQL 直算与 `cmap` 大字段按需惰性列投影；单飞去重的 128 MiB 原始字体字节 LRU 缓存（`fs::read` 读完即释放系统文件句柄，禁用 `mmap`，移入/恢复回收站按路径主动驱逐）配合 64 MiB 离屏位图缓存。
 - **AI Agent 调用与管理**（[ADR-0004](docs/adr/0004-agent-first-control-surface.md)、[ADR-0005](docs/adr/0005-four-crate-dual-binary-service.md)）：原生 Rust 控制台二进制 `wfm` 统一提供 18 个工具，覆盖 CLI `--json`、零依赖内置 stdio MCP（`wfm mcp`）与可选本机 `127.0.0.1` Bearer Token 鉴权 HTTP API / Streamable HTTP MCP（`wfm serve`）；运行桌面端时通过当前用户独占 DACL 的 Named Pipe 实现单写协调与界面即时热刷新，所有变更经过 L0/L1/L2 分级门禁、自动安全快照与 SQLite 只追加审计日志。
 
 ```text
 crates/
-├── font-core/   字体领域模型、SQLite WAL 持久化、解析/扫描、纯 Rust 光栅化与快照/整理引擎（无 UI、无 Win32）
+├── font-core/   字体领域模型、SQLite WAL 一写多读连接池、多核增量解析/扫描、纯 Rust 光栅化与有界字节缓存（无 UI、无 Win32）
 ├── win-fonts/   Windows 字体底层：原地激活/停用、HKCU 注册表对账修复、WM_FONTCHANGE 广播（唯一字体 Win32 crate）
 ├── wfm/         统一服务层与无头控制面二进制（wfm）：CLI --json、stdio MCP、127.0.0.1 HTTP/MCP、Named Pipe、权限门禁
 └── app/         GPUI 桌面应用（windows-font-manager）：Native Glass Mica 外壳、四态主题、双栏设置、托盘与中英双语
