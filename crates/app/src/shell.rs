@@ -3279,6 +3279,13 @@ impl AppShell {
         for nav in Nav::BROWSE {
             browse = browse.child(self.nav_item(nav, cx));
         }
+        // A bottom bar changes the virtual lists' maximum scroll offset.
+        // While batch actions are pinned, keep navigation reachable in the
+        // sidebar scroller even at minimum height and large UI scale.
+        let (pinned, scrolling_nav) = match self.render_batch_bar(cx) {
+            Some(bar) => (bar, Some(browse)),
+            None => (browse, None),
+        };
         v_flex()
             .w(px(theme::SIDEBAR_WIDTH))
             .h_full()
@@ -3292,7 +3299,7 @@ impl AppShell {
                     .child(render_library_switcher(self, cx))
                     .child(render_import_button(self, cx)),
             )
-            .child(browse)
+            .child(pinned)
             .child(
                 v_flex()
                     .id("sidebar-curation-scroll")
@@ -3300,6 +3307,7 @@ impl AppShell {
                     .min_h_0()
                     .overflow_y_scroll()
                     .gap(px(SPACE_LG))
+                    .when_some(scrolling_nav, |el, nav| el.child(nav.flex_shrink_0()))
                     .child(render_collections_section(
                         &self.collections,
                         self.active_collection_filter.as_deref(),
@@ -3436,20 +3444,21 @@ impl AppShell {
         let count = self.selected_families.len();
         Some(
             h_flex()
-                .px(px(SPACE_XL))
-                .py(px(SPACE_SM))
-                .gap(px(SPACE_SM))
+                .flex_shrink_0()
+                .flex_wrap()
+                .p(px(SPACE_XS))
+                .gap(px(SPACE_XS))
                 .items_center()
                 .bg(t.bar_bg.color())
                 .border_t_1()
                 .border_color(t.divider.color())
                 .child(
                     div()
+                        .w_full()
                         .type_body()
                         .text_color(t.ink.color())
                         .child(fmt_selected_families(lang, count)),
                 )
-                .child(div().flex_1())
                 .child(
                     div()
                         .id("batch-activate")
@@ -3532,6 +3541,7 @@ impl AppShell {
                 .child(
                     div()
                         .id("batch-clear")
+                        .test_support()
                         .accessibility_id("batch-clear")
                         .px(px(SPACE_SM))
                         .py(px(SPACE_XS))
@@ -3908,10 +3918,7 @@ impl Render for AppShell {
                                     .w_full()
                                     .items_start()
                                     .child(content),
-                            )
-                            // Collapsing multi-selection to the preview target must
-                            // not shift the top of any virtualized browser.
-                            .when_some(self.render_batch_bar(cx), |el, bar| el.child(bar)),
+                            ),
                     ),
             )
             .when_some(detail_modal, |el, dlg| el.child(dlg))

@@ -193,6 +193,70 @@ fn grid_click_keeps_three_columns_and_navigation_at_the_same_position() {
 }
 
 #[test]
+fn last_row_stays_reachable_and_stationary_from_multi_selection_through_preview() {
+    let Library { ui, shell, .. } = &mut Library::new();
+    let mut shifts = Vec::new();
+    for (view, row) in [
+        ("view-grid", "family-card"),
+        ("view-list", "family-row"),
+        ("view-specimen", "specimen-card"),
+    ] {
+        ui.update(|w, cx| {
+            w.click(view, cx);
+            w.press("home", cx);
+            w.press("shift-right", cx);
+            assert!(shell.read(cx).is_family_selected("Family 01"));
+            w.scroll(
+                (row, 0usize),
+                ScrollDelta::Pixels(point(px(0.), px(-10000.))),
+                cx,
+            );
+        });
+        ui.run_until_parked();
+        let last = (row, 30usize);
+        let (before, loading) = ui.update(|w, cx| {
+            let bounds = w.find(last).bounds();
+            assert!(bounds.bottom() <= px(820.));
+            assert!(w.find("batch-clear").visible());
+            assert!(shell.read(cx).is_family_selected("Family 00"));
+            // Click near the lower edge, not just the unobstructed center.
+            let hit = point(bounds.size.width / 2., bounds.size.height - px(3.));
+            w.click_at(last, hit, cx);
+            assert!(shell.read(cx).detail_state.loading);
+            assert_eq!(w.find("preview-scope").label(), Some("Read Only"), "{view}");
+            (bounds, w.find(last).bounds())
+        });
+        ui.run_until_parked();
+        ui.update(|w, cx| {
+            let loaded = w.find(last).bounds();
+            w.press("escape", cx);
+            let closed = w.find(last).bounds();
+            assert!(shell.read(cx).is_family_selected("Read Only"));
+            if [loading, loaded, closed] != [before; 3] {
+                shifts.push((view, before, loading, loaded, closed));
+            }
+        });
+    }
+    assert!(shifts.is_empty(), "{shifts:?}");
+}
+
+#[test]
+fn batch_actions_remain_reachable_in_a_small_window() {
+    let Library { ui, shell, .. } = &mut Library::with_scale(UiScalePref::Large);
+    ui.simulate_resize(size(px(640.), px(520.)));
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        w.press("home", cx);
+        w.press("shift-right", cx);
+        assert!(shell.read(cx).is_family_selected("Family 00"));
+        assert!(shell.read(cx).is_family_selected("Family 01"));
+        w.click("batch-clear", cx);
+        assert!(!shell.read(cx).is_family_selected("Family 00"));
+        assert!(shell.read(cx).is_family_selected("Family 01"));
+    });
+}
+
+#[test]
 fn dragging_and_independent_controls_do_not_dispatch_a_family_click() {
     let Library { ui, shell, .. } = &mut Library::new();
     ui.update(|w, cx| {
@@ -461,7 +525,9 @@ fn a_background_picker_cannot_consume_the_previews_escape() {
                 w.click(("family-card", 1usize), cx);
             } else {
                 // Use the shared entry while a popover still owns pointer input.
-                shell.update(cx, |app, cx| app.open_detail_panel("Family 01".into(), w, cx));
+                shell.update(cx, |app, cx| {
+                    app.open_detail_panel("Family 01".into(), w, cx)
+                });
                 w.render_frame(cx);
             }
             assert!(shell.read(cx).detail_state.focus.contains_focused(w, cx));
