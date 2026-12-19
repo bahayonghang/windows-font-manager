@@ -55,7 +55,7 @@ cargo fmt --check
 
 ```powershell
 just             # 等同 just help，列出全部命令及说明
-just run         # 启动桌面应用，额外参数会传给应用
+just dev         # 启动桌面应用，额外参数会传给应用
 just check       # 依次执行 fmt-check、clippy、test
 just build       # 其余命令：build / test / clippy / fmt / fmt-check
 ```

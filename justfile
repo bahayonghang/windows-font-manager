@@ -12,7 +12,7 @@ help:
     @just --justfile "{{justfile()}}" --list --unsorted
 
 # Open the GUI window (extra args are passed to the app)
-run *args:
+dev *args:
     & '{{cargo}}' run -p app -- {{args}}
 
 # Build the whole workspace
