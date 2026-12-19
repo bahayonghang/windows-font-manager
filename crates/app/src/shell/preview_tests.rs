@@ -1816,6 +1816,35 @@ fn only_a_successful_scan_clears_a_scan_failure() {
 }
 
 #[test]
+fn a_late_trash_completion_preserves_the_missing_preview_that_already_closed() {
+    let Library { ui, shell, _dir } = &mut Library::with_context(
+        UiScalePref::Standard,
+        LanguagePref::ZhCn,
+        TestAppContext::build(gpui_kit::TestDispatcher::new(1), None),
+    );
+    fs::remove_file(_dir.path().join("fonts/Family 02.ttf")).unwrap();
+    ui.update(|w, cx| {
+        shell.read(cx).service_arc().unwrap().scan().unwrap();
+        w.press("delete", cx);
+        w.click(("family-card", 2usize), cx);
+    });
+    while ui.update(|_, cx| shell.read(cx).detail_state.is_open()) {
+        assert!(ui.dispatcher.tick(false));
+    }
+    ui.update(|_, cx| {
+        let app = shell.read(cx);
+        assert!(app.trash_state.moving_to_trash);
+        assert!(app.last_error().unwrap().contains("Family 02"));
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        assert!(shell.read(cx).root_focus.is_focused(w));
+        assert!(visible(w, "已将 1 个字体文件移入回收站"));
+        assert!(visible(w, "Family 02"));
+    });
+}
+
+#[test]
 fn a_concurrent_trash_refresh_does_not_explain_an_unrelated_missing_preview() {
     for fail_first in [false, true] {
         let Library { ui, shell, _dir } = &mut Library::new();

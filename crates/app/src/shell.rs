@@ -341,6 +341,11 @@ pub(crate) enum FeedbackOwner {
     Preview(u64),
 }
 
+struct PreviewReadError {
+    family: String,
+    message: String,
+}
+
 pub(crate) struct TrashFeedback {
     pub moved_families: HashSet<String>,
     pub owner: FeedbackOwner,
@@ -439,6 +444,7 @@ pub struct AppShell {
     scan_progress: Option<font_core::scanner::ScanProgress>,
     last_notice: Option<String>,
     last_error: Option<String>,
+    preview_error: Option<PreviewReadError>,
     catalog_error: Option<String>,
     scan_error: Option<String>,
     pub(crate) trash_state: TrashAndLibraryState,
@@ -807,6 +813,7 @@ impl AppShell {
             scan_progress: None,
             last_notice: None,
             last_error,
+            preview_error: None,
             catalog_error: None,
             scan_error: None,
             trash_state,
@@ -2035,10 +2042,12 @@ impl AppShell {
             self.last_notice = self.detail_state.notice.take();
             self.last_error = Some(error);
         }
-        // Read failures belong to the catalog, not the browser operation that
-        // may still be reporting individual files (including partial success).
-        if let Some(error) = load_error {
-            self.catalog_error = Some(error);
+        // A concurrent move may finish after dismissal. Only a move of this
+        // Family can explain the failure; keep file errors separate.
+        if let Some(message) = load_error
+            && let Some(family) = self.detail_state.open_family.clone()
+        {
+            self.preview_error = Some(PreviewReadError { family, message });
         }
         self.pending_jump = None;
         self.close_detail_panel(window, cx);
@@ -3087,6 +3096,7 @@ impl AppShell {
     fn browser_errors(&self) -> impl Iterator<Item = &str> {
         self.last_error
             .iter()
+            .chain(self.preview_error.iter().map(|error| &error.message))
             .chain(&self.catalog_error)
             .chain(&self.scan_error)
             .map(String::as_str)
@@ -3402,10 +3412,16 @@ impl AppShell {
                 // Its success cannot clear a newer detail failure, even when
                 // forced dismissal has already returned focus to the browser.
                 let same_session = shell.detail_state.session == session;
-                if same_session {
-                    shell.catalog_error = None;
-                }
                 let trash = shell.pending_trash.take();
+                shell.catalog_error = None;
+                if let Some(error) = &shell.preview_error
+                    && match &trash {
+                        Some(t) => t.moved_families.contains(&error.family),
+                        None => same_session && outcome.is_ok(),
+                    }
+                {
+                    shell.preview_error = None;
+                }
                 if trash.is_some() || requested_by == shell.feedback_owner() {
                     shell.reconcile_preview(outcome.as_ref().ok(), trash.as_ref(), window, cx);
                 }
