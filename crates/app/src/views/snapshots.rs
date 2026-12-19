@@ -28,6 +28,7 @@ pub fn render_snapshots_section(
         header_actions = header_actions.child(
             div()
                 .id("btn-take-partial-snapshot")
+                .test_support()
                 .accessibility_id("btn-take-partial-snapshot")
                 .px(px(4.))
                 .py(px(2.))

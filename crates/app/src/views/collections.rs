@@ -602,6 +602,7 @@ pub fn render_curation_modal(
         .child(
             div()
                 .id("curation-modal-confirm")
+                .test_support()
                 .h(px(30.))
                 .px(px(SPACE_MD))
                 .flex()

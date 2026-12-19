@@ -553,6 +553,144 @@ fn removing_a_hidden_compare_target_never_transfers_shortcuts_to_the_first_resul
 }
 
 #[test]
+fn space_toggles_only_the_selected_compare_column_outside_the_filter() {
+    let Library { ui, shell, .. } = &mut Library::filtered_compare();
+    ui.simulate_keystrokes("escape");
+    for active in [true, false] {
+        ui.simulate_keystrokes("space");
+        ui.run_until_parked();
+        ui.update(|w, cx| {
+            let app = shell.read(cx);
+            assert!(w.find(("compare-col-info", 0usize)).visible());
+            assert!(app.is_family_selected("Family 00"));
+            let svc = app.service_arc().unwrap();
+            for family in ["Family 00", "Family 01", "Family 10"] {
+                let detail = svc.get_family_detail(family, false).unwrap();
+                assert_eq!(
+                    detail.is_active(),
+                    family == "Family 00" && active,
+                    "{family}"
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn delete_targets_only_the_visible_compare_selection_even_when_filtered_out() {
+    let Library { ui, shell, .. } = &mut Library::filtered_compare();
+    ui.simulate_keystrokes("escape shift-delete");
+    ui.update(|w, cx| {
+        assert!(shell.read(cx).trash_state.dialog_focus.is_focused(w));
+        w.press("escape", cx);
+        assert!(shell.read(cx).root_focus.is_focused(w));
+        assert!(shell.read(cx).trash_state.trash_items.is_empty());
+        w.press("delete", cx);
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        let app = shell.read(cx);
+        assert_eq!(app.trash_state.trash_items.len(), 1);
+        assert_eq!(app.trash_state.trash_items[0].family_name, "Family 00");
+        assert!(!app.is_in_compare("Family 00"));
+        assert!(app.is_in_compare("Family 01"));
+        assert_eq!(app.families()[0].family, "Family 10");
+        w.press("delete", cx);
+    });
+    ui.run_until_parked();
+    ui.update(|_, cx| assert_eq!(shell.read(cx).trash_state.trash_items.len(), 1));
+}
+
+#[test]
+fn partial_snapshot_records_only_the_selected_compare_face_outside_the_filter() {
+    let Library { ui, shell, .. } = &mut Library::filtered_compare();
+    let svc = ui.update(|_, cx| shell.read(cx).service_arc().unwrap());
+    let family = "Family 00";
+    let expected = svc.get_family_detail(family, false).unwrap().faces[0]
+        .id
+        .clone();
+    svc.activate_fonts(
+        &[family.into(), "Family 01".into(), "Family 10".into()],
+        font_core::activator::ActivationMode::Persistent,
+    )
+    .unwrap();
+    ui.simulate_keystrokes("escape");
+    ui.update(|w, cx| {
+        w.click("btn-take-partial-snapshot", cx);
+        w.click(("input", shell.read(cx).modal_input.entity_id()), cx);
+        w.input("Chosen", cx);
+        w.click("curation-modal-confirm", cx);
+    });
+    ui.run_until_parked();
+    let snapshots = svc.list_snapshots(true).unwrap();
+    let saved = snapshots
+        .snapshots
+        .iter()
+        .find(|s| s.name == "Chosen")
+        .unwrap();
+    let faces = saved.faces.as_ref().unwrap();
+    assert_eq!(faces.len(), 1);
+    assert_eq!(faces[0].face_id, expected);
+}
+
+#[test]
+fn confirming_after_a_compare_column_disappears_cannot_move_its_old_target() {
+    let Library { ui, shell, .. } = &mut Library::filtered_compare();
+    ui.simulate_keystrokes("escape shift-delete");
+    ui.update(|w, cx| {
+        assert!(shell.read(cx).trash_state.dialog_focus.is_focused(w));
+        shell.update(cx, |app, cx| {
+            app.compare_state.invalidate_cache();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(("compare-col-info", 0usize)).is_none());
+        w.press("enter", cx);
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        let app = shell.read(cx);
+        assert!(app.trash_state.pending_confirm.is_none());
+        assert!(app.trash_state.trash_items.is_empty());
+        assert!(app.is_in_compare("Family 00"));
+        assert!(app.root_focus.is_focused(w));
+    });
+}
+
+#[test]
+fn unresolved_compare_column_cannot_target_a_shortcut_or_partial_snapshot() {
+    let Library { ui, shell, .. } = &mut Library::filtered_compare();
+    ui.simulate_keystrokes("escape");
+    ui.update(|w, cx| {
+        assert!(w.find("btn-take-partial-snapshot").visible());
+        // A catalog invalidation leaves pins, but no columns until details arrive.
+        shell.update(cx, |app, cx| {
+            app.compare_state.invalidate_cache();
+            cx.notify();
+        });
+        w.render_frame(cx);
+        assert!(w.try_find(("compare-col-info", 0usize)).is_none());
+        assert!(w.try_find("btn-take-partial-snapshot").is_none());
+        for key in ["space", "f", "shift-delete", "delete"] {
+            w.press(key, cx);
+        }
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        let app = shell.read(cx);
+        assert!(w.find("btn-take-partial-snapshot").visible());
+        assert!(
+            app.trash_state.trash_items.is_empty() && app.trash_state.pending_confirm.is_none()
+        );
+        let svc = app.service_arc().unwrap();
+        for family in ["Family 00", "Family 10"] {
+            let detail = svc.get_family_detail(family, false).unwrap();
+            assert!(!detail.is_active() && !detail.curation.favorite);
+        }
+    });
+}
+
+#[test]
 fn filtered_out_system_family_stays_read_only_in_compare_preview_menu() {
     let Library { ui, shell, .. } = &mut Library::new();
     ui.update(|w, cx| {
@@ -615,7 +753,9 @@ fn filtered_out_system_family_stays_read_only_in_compare_preview_menu() {
         assert_eq!(app.filter_state.sort, SortOrder::NameDesc);
         assert_eq!(app.families()[0].family, "Family 19");
         assert!(app.is_family_selected("Read Only"));
-        w.press("f", cx);
+        for key in ["space", "shift-delete", "delete", "f"] {
+            w.press(key, cx);
+        }
     });
     ui.run_until_parked();
     ui.update(|_, cx| {
@@ -624,6 +764,9 @@ fn filtered_out_system_family_stays_read_only_in_compare_preview_menu() {
         let svc = app.service_arc().unwrap();
         let detail = svc.get_family_detail("Read Only", true).unwrap();
         assert!(!detail.curation.favorite);
+        assert!(
+            app.trash_state.trash_items.is_empty() && app.trash_state.pending_confirm.is_none()
+        );
         assert!(app.is_family_selected("Read Only"));
     });
 }

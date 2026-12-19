@@ -118,15 +118,10 @@ impl CompareState {
     }
 
     /// Return already-cached [`FamilyDetail`] items in pinned order without querying SQLite.
-    pub fn cached_details_snapshot(&self) -> Vec<FamilyDetail> {
-        let mut resolved = Vec::with_capacity(self.families.len());
-        for fam in &self.families {
-            let key = normalize_family_key(fam);
-            if let Some(detail) = self.cached_details.get(&key) {
-                resolved.push(detail.clone());
-            }
-        }
-        resolved
+    pub(crate) fn cached_details(&self) -> impl Iterator<Item = &FamilyDetail> {
+        self.families
+            .iter()
+            .filter_map(|fam| self.cached_details.get(&normalize_family_key(fam)))
     }
 
     /// Claim asynchronous background detail fetches for any pinned families not yet cached.
@@ -200,7 +195,7 @@ pub fn render_compare_view(
             .detach();
         }
     }
-    let details = shell.compare_state.cached_details_snapshot();
+    let details: Vec<_> = shell.compare_state.cached_details().cloned().collect();
     let pinned_count = shell.compare_state.count();
     let preview_size = shell.preview_size();
     let dpi = window.scale_factor();

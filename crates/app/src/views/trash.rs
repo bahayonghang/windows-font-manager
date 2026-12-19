@@ -579,7 +579,12 @@ fn execute_confirmed_trash_action(
     cx: &mut Context<AppShell>,
 ) {
     if let TrashConfirmAction::MoveFamiliesToTrash { families } = action {
-        move_families_to_trash(shell, families, cx);
+        // A refresh can remove a column while the confirmation is open.
+        // Never apply consent to an unresolved or changed selection.
+        if shell.selected_trash_targets() == families {
+            move_families_to_trash(shell, families, cx);
+        }
+        cx.notify();
         return;
     }
     let Some(svc) = shell.service_arc() else {
@@ -1113,6 +1118,7 @@ pub fn render_trash_confirm_dialog(
         )
         .confirm_label(confirm_label)
         .cancel_label(tr(lang, StrKey::CommonCancel))
+        .return_focus(Some(shell.browser_or_preview_focus().clone()))
         .danger(true)
         .on_confirm(move |_, cx| {
             let action = action_for_confirm.clone();

@@ -14,6 +14,7 @@ use std::time::Duration;
 use font_core::activator::ActivationMode;
 use font_core::curation::{CollectionRecord, TagRecord};
 use font_core::db::{DesktopCatalogQuery, FamilyScope};
+use font_core::export::FamilyDetail;
 use font_core::model::{
     Config, FamilySummary, FontFormat, LanguagePref, LicenseVerdict, StatusSummary, SystemConfig,
     TagColorKey,
@@ -343,6 +344,35 @@ pub(crate) struct TrashFeedback {
     pub owner: FeedbackOwner,
     pub notice: Option<String>,
     pub error: Option<String>,
+}
+
+/// Facts available from the displayed row or comparison column. An unloaded
+/// column has no target; absence is not evidence of a System font.
+struct FamilyTarget<'a> {
+    family: &'a str,
+    system: bool,
+    active: bool,
+    favorite: bool,
+}
+
+impl<'a> FamilyTarget<'a> {
+    fn summary(f: &'a FamilySummary) -> Self {
+        Self {
+            family: &f.family,
+            system: f.is_system(),
+            active: f.is_active(),
+            favorite: f.favorite,
+        }
+    }
+
+    fn detail(f: &'a FamilyDetail) -> Self {
+        Self {
+            family: &f.family,
+            system: f.is_system(),
+            active: f.is_active(),
+            favorite: f.curation.favorite,
+        }
+    }
 }
 
 /// The unfiltered list may arrive after the user has dismissed the preview.
@@ -958,7 +988,7 @@ impl AppShell {
         &self.snapshots
     }
 
-    fn browser_or_preview_focus(&self) -> &FocusHandle {
+    pub(crate) fn browser_or_preview_focus(&self) -> &FocusHandle {
         if self.detail_state.is_open() {
             &self.detail_state.focus
         } else {
@@ -1124,8 +1154,16 @@ impl AppShell {
     }
 
     fn has_current_selection(&self) -> bool {
+        if self.compare_state.active {
+            return self.selection_from_compare
+                && (self.detail_state.is_open()
+                    || self
+                        .compare_state
+                        .cached_details()
+                        .any(|d| self.selected_families.contains(&d.family)));
+        }
         !self.selected_families.is_empty()
-            && (!self.compare_state.active || self.selection_from_compare)
+            && (self.pending_jump.is_none() || self.detail_state.is_open())
     }
 
     pub fn is_family_selected(&self, family: &str) -> bool {
@@ -1304,30 +1342,21 @@ impl AppShell {
 
         // Compare can pin a Family outside the current search/filter. Prefer
         // its full preview and keep font mutations disabled until known.
-        let (is_system, is_active, is_fav) = if let Some(detail) = self
+        let target = self
             .detail_state
             .detail
             .as_ref()
-            .filter(|d| d.family.eq_ignore_ascii_case(&family))
-        {
-            (
-                detail.is_system(),
-                detail.is_active(),
-                Some(detail.curation.favorite),
-            )
-        } else if let Some(summary) = self
-            .families
-            .iter()
-            .find(|f| f.family.eq_ignore_ascii_case(&family))
-        {
-            (
-                summary.is_system(),
-                summary.is_active(),
-                Some(summary.favorite),
-            )
-        } else {
-            (true, false, None)
-        };
+            .filter(|d| d.family == family)
+            .map(FamilyTarget::detail)
+            .or_else(|| {
+                self.families
+                    .iter()
+                    .find(|f| f.family == family)
+                    .map(FamilyTarget::summary)
+            });
+        let read_only = target.as_ref().is_none_or(|f| f.system);
+        let is_active = target.as_ref().is_some_and(|f| f.active);
+        let is_fav = target.map(|f| f.favorite);
         let in_compare = self.is_in_compare(&family);
         let lang = self.language;
 
@@ -1341,9 +1370,9 @@ impl AppShell {
                 },
             )
             .shortcut("Space")
-            .disabled(is_system),
+            .disabled(read_only),
             ContextMenuItem::action("ctx-session-activate", tr(lang, StrKey::CtxSessionActivate))
-                .disabled(is_system || is_active),
+                .disabled(read_only || is_active),
             ContextMenuItem::divider(),
         ];
         if let Some(favorite) = is_fav {
@@ -1381,7 +1410,7 @@ impl AppShell {
         items.push(
             ContextMenuItem::danger("ctx-trash", tr(lang, StrKey::CtxMoveToTrash))
                 .shortcut("Del")
-                .disabled(is_system),
+                .disabled(read_only),
         );
 
         let candidates = self.collect_context_search_candidates();
@@ -1568,13 +1597,9 @@ impl AppShell {
     }
 
     fn selected_target_families(&self) -> Vec<String> {
-        if self.selection_from_compare {
-            return self.selected_families.iter().cloned().collect();
-        }
-        self.families
-            .iter()
-            .filter(|f| self.is_family_selected(&f.family))
-            .map(|f| f.family.clone())
+        self.selected_targets()
+            .into_iter()
+            .map(|f| f.family.to_owned())
             .collect()
     }
 
@@ -1613,26 +1638,40 @@ impl AppShell {
         }
     }
 
+    fn selected_targets(&self) -> Vec<FamilyTarget<'_>> {
+        if self.compare_state.active {
+            // Use exactly the columns Compare can draw, never the filtered
+            // summaries behind it or an unresolved pin.
+            return self
+                .compare_state
+                .cached_details()
+                .filter(|d| {
+                    self.selection_from_compare && self.selected_families.contains(&d.family)
+                })
+                .map(FamilyTarget::detail)
+                .collect();
+        }
+        self.families
+            .iter()
+            .filter(|f| self.is_family_selected(&f.family))
+            .map(FamilyTarget::summary)
+            .collect()
+    }
+
     pub fn toggle_activation_for_selection(&mut self, cx: &mut Context<Self>) {
-        let selected_summaries: Vec<FamilySummary> = self
-            .families
-            .iter()
-            .filter(|f| self.selected_families.contains(&f.family))
-            .cloned()
-            .collect();
-        let non_sys: Vec<&FamilySummary> = selected_summaries
-            .iter()
-            .filter(|f| !f.is_system())
+        let non_sys: Vec<_> = self
+            .selected_targets()
+            .into_iter()
+            .filter(|f| !f.system)
             .collect();
         if non_sys.is_empty() {
             return;
         }
-        let any_inactive = non_sys.iter().any(|f| !f.is_active());
-        if non_sys.len() == 1 {
-            let fam = non_sys[0];
+        let any_inactive = non_sys.iter().any(|f| !f.active);
+        if let [fam] = non_sys.as_slice() {
             self.toggle_family_activation(
-                fam.family.clone(),
-                fam.is_active(),
+                fam.family.to_owned(),
+                fam.active,
                 ActivationMode::Persistent,
                 cx,
             );
@@ -1683,6 +1722,14 @@ impl AppShell {
         }
     }
 
+    pub(crate) fn selected_trash_targets(&self) -> Vec<String> {
+        self.selected_targets()
+            .into_iter()
+            .filter(|f| !f.system)
+            .map(|f| f.family.to_owned())
+            .collect()
+    }
+
     fn handle_delete_shortcut(&mut self, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.nav == Nav::Trash {
             if let Some(item) = self.trash_state.trash_items.first() {
@@ -1695,12 +1742,7 @@ impl AppShell {
             }
             return;
         }
-        let non_sys_targets: Vec<String> = self
-            .families
-            .iter()
-            .filter(|f| self.is_family_selected(&f.family) && !f.is_system())
-            .map(|f| f.family.clone())
-            .collect();
+        let non_sys_targets = self.selected_trash_targets();
         if non_sys_targets.is_empty() {
             return;
         }
@@ -2309,12 +2351,7 @@ impl AppShell {
         mode: ActivationMode,
         cx: &mut Context<Self>,
     ) {
-        let targets: Vec<String> = self
-            .families
-            .iter()
-            .filter(|f| self.selected_families.contains(&f.family))
-            .map(|f| f.family.clone())
-            .collect();
+        let targets = self.selected_target_families();
         if targets.is_empty() {
             return;
         }
@@ -2484,12 +2521,11 @@ impl AppShell {
                     })
             }
             CurationModalKind::TakePartialSnapshot => {
-                let selected: Vec<String> = self
-                    .families
-                    .iter()
-                    .filter(|f| self.selected_families.contains(&f.family))
-                    .map(|f| f.family.clone())
-                    .collect();
+                let selected = self.selected_target_families();
+                if selected.is_empty() {
+                    self.close_curation_modal(cx);
+                    return;
+                }
                 svc.take_snapshot(&name, Some(&selected), None).map(|r| {
                     match (lang, r.overwritten) {
                         (LanguagePref::ZhCn, true) => format!(
@@ -3755,12 +3791,7 @@ impl AppShell {
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            let targets: Vec<String> = this
-                                .families
-                                .iter()
-                                .filter(|f| this.selected_families.contains(&f.family))
-                                .map(|f| f.family.clone())
-                                .collect();
+                            let targets = this.selected_target_families();
                             move_families_to_trash(this, targets, cx);
                         }))
                         .child(tr(lang, StrKey::BatchMoveToTrash)),
