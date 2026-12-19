@@ -15,7 +15,10 @@ use std::time::Duration;
 
 use font_core::activator::RepairRegistryReport;
 use font_core::audit::{AuditEntry, AuditFilter};
-use font_core::model::{AccentPreset, BackdropPref, ClientPermission, LanguagePref, ThemeModePref};
+use font_core::model::{
+    AccentPreset, BackdropPref, ClientPermission, LanguagePref, TagColorKey, ThemeModePref,
+    UiScalePref, normalize_font_family,
+};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -23,7 +26,7 @@ use gpui_kit::*;
 use wfm::{CallerContext, PageParams, generate_bearer_token};
 
 use crate::i18n::{StrKey, fmt_error_banner, fmt_settings_repair_confirm_body, tr};
-use crate::overlays::{self, ConfirmDialog};
+use crate::overlays::{self, AnchoredPopover, ConfirmDialog};
 use crate::platform_win;
 use crate::shell::AppShell;
 use crate::theme::{
@@ -31,13 +34,15 @@ use crate::theme::{
     SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, TypeScale, UiTheme,
 };
 use crate::views::settings::index::{
-    EXPANDER_LIBRARIES, EXPANDER_REGISTRY_REPAIR, SettingIndexEntry, SettingsCategory,
-    SettingsSearchIndex, effective_rail_width, is_narrow_rail,
+    EXPANDER_LIBRARIES, EXPANDER_REGISTRY_REPAIR, FontPickerTarget, SettingIndexEntry,
+    SettingsCategory, SettingsSearchIndex, build_font_picker_options, effective_rail_width,
+    is_narrow_rail, sanitize_system_font_families,
 };
 use crate::views::settings::sections::{
     render_agent_section, render_appearance_section, render_language_section,
     render_libraries_section, render_system_section,
 };
+use crate::views::settings::widgets::render_status_badge;
 
 pub const AUDIT_PAGE_SIZE: usize = 20;
 
@@ -75,7 +80,19 @@ pub struct SettingsState {
     pub audit_total: usize,
     pub audit_offset: usize,
     pub audit_gen: u64,
+    pub font_picker_target: Option<FontPickerTarget>,
+    pub font_picker_anchor: Option<Point<Pixels>>,
+    font_picker_anchor_corner: Anchor,
+    pub font_picker_search_input: Entity<InputState>,
+    pub font_picker_query: String,
+    pub font_picker_selected_idx: usize,
+    pub font_picker_scroll: ScrollHandle,
+    pub font_picker_focus: FocusHandle,
+    pub ui_font_trigger_focus: FocusHandle,
+    pub code_font_trigger_focus: FocusHandle,
+    pub system_font_families: Vec<String>,
     _search_sub: Subscription,
+    _font_picker_search_sub: Subscription,
 }
 
 impl SettingsState {
@@ -104,6 +121,9 @@ impl SettingsState {
             InputState::new(window, cx)
                 .placeholder(tr(lang, StrKey::SettingsAuditClientPlaceholder))
         });
+        let font_picker_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(lang, StrKey::SettingsFontPickerPlaceholder))
+        });
 
         let search_sub = cx.subscribe_in(
             &search_input,
@@ -123,6 +143,25 @@ impl SettingsState {
                             .min(hits.len().saturating_sub(1));
                         let entry = hits[idx];
                         jump_to_setting_entry(this, entry, window, cx);
+                    }
+                }
+                _ => {}
+            },
+        );
+
+        let font_picker_search_sub = cx.subscribe_in(
+            &font_picker_search_input,
+            window,
+            |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.settings_state.font_picker_query = input.read(cx).value().to_string();
+                    this.settings_state.font_picker_selected_idx = 0;
+                    this.settings_state.font_picker_scroll.scroll_to_item(0);
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    if let Some(target) = this.settings_state.font_picker_target {
+                        commit_font_picker_selection(this, target, window, cx);
                     }
                 }
                 _ => {}
@@ -158,8 +197,30 @@ impl SettingsState {
             audit_total: 0,
             audit_offset: 0,
             audit_gen: 0,
+            font_picker_target: None,
+            font_picker_anchor: None,
+            font_picker_anchor_corner: Anchor::TopRight,
+            font_picker_search_input,
+            font_picker_query: String::new(),
+            font_picker_selected_idx: 0,
+            font_picker_scroll: ScrollHandle::new(),
+            font_picker_focus: cx.focus_handle(),
+            ui_font_trigger_focus: cx.focus_handle(),
+            code_font_trigger_focus: cx.focus_handle(),
+            system_font_families: Vec::new(),
             _search_sub: search_sub,
+            _font_picker_search_sub: font_picker_search_sub,
         }
+    }
+
+    /// Clear open font picker popover state without requiring a `Window` handle.
+    pub fn dismiss_font_picker_state(&mut self) -> bool {
+        let was_open = self.font_picker_target.is_some() || self.font_picker_anchor.is_some();
+        self.font_picker_target = None;
+        self.font_picker_anchor = None;
+        self.font_picker_query.clear();
+        self.font_picker_selected_idx = 0;
+        was_open
     }
 
     pub fn is_expanded(&self, expander_id: &'static str) -> bool {
@@ -193,6 +254,9 @@ impl SettingsState {
         self.audit_client_input.update(cx, |s, cx| {
             s.set_placeholder(tr(lang, StrKey::SettingsAuditClientPlaceholder), window, cx)
         });
+        self.font_picker_search_input.update(cx, |s, cx| {
+            s.set_placeholder(tr(lang, StrKey::SettingsFontPickerPlaceholder), window, cx)
+        });
     }
 }
 
@@ -217,6 +281,7 @@ pub fn close_settings(shell: &mut AppShell, window: &mut Window, cx: &mut Contex
     shell.settings_state.open = false;
     shell.settings_state.narrow_search_expanded = false;
     shell.settings_state.repair_confirm_open = false;
+    shell.settings_state.dismiss_font_picker_state();
     clear_settings_search(shell, window, cx);
     cx.notify();
 }
@@ -318,6 +383,51 @@ pub fn handle_settings_capture_key_down(
     let key = event.keystroke.key.as_str();
     let mods = event.keystroke.modifiers;
 
+    if let Some(target) = shell.settings_state.font_picker_target {
+        if mods.control && key.eq_ignore_ascii_case("f") {
+            let handle = shell
+                .settings_state
+                .font_picker_search_input
+                .focus_handle(cx);
+            window.focus(&handle, cx);
+            return true;
+        }
+        let options = build_font_picker_options(
+            &shell.settings_state.system_font_families,
+            &shell.settings_state.font_picker_query,
+            target == FontPickerTarget::Code,
+        );
+        match key {
+            "down" => {
+                if !options.is_empty() {
+                    let next = (shell.settings_state.font_picker_selected_idx + 1) % options.len();
+                    shell.settings_state.font_picker_selected_idx = next;
+                    shell.settings_state.font_picker_scroll.scroll_to_item(next);
+                    cx.notify();
+                }
+                return true;
+            }
+            "up" => {
+                if !options.is_empty() {
+                    let next = if shell.settings_state.font_picker_selected_idx == 0 {
+                        options.len() - 1
+                    } else {
+                        shell.settings_state.font_picker_selected_idx - 1
+                    };
+                    shell.settings_state.font_picker_selected_idx = next;
+                    shell.settings_state.font_picker_scroll.scroll_to_item(next);
+                    cx.notify();
+                }
+                return true;
+            }
+            "escape" => {
+                close_font_picker(shell, window, cx);
+                return true;
+            }
+            _ => return false,
+        }
+    }
+
     if mods.control && key.eq_ignore_ascii_case("f") {
         focus_settings_search(shell, window, cx);
         return true;
@@ -374,6 +484,24 @@ pub fn handle_settings_key_down(
 
     let key = event.keystroke.key.as_str();
     let mods = event.keystroke.modifiers;
+
+    if let Some(target) = shell.settings_state.font_picker_target {
+        if key == "escape" {
+            close_font_picker(shell, window, cx);
+            return true;
+        }
+        if key == "enter"
+            && !shell
+                .settings_state
+                .font_picker_search_input
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            commit_font_picker_selection(shell, target, window, cx);
+            return true;
+        }
+        return false;
+    }
 
     // `Ctrl+F` or bare `/` focuses Settings search.
     if (mods.control && key.eq_ignore_ascii_case("f")) || (!mods.control && !mods.alt && key == "/")
@@ -501,6 +629,171 @@ pub fn toggle_reduce_transparency(
         window,
         cx,
     );
+}
+
+pub fn set_ui_font_family(
+    shell: &mut AppShell,
+    family: Option<String>,
+    window: &mut Window,
+    cx: &mut Context<AppShell>,
+) {
+    persist_and_apply_appearance(
+        shell,
+        |a| a.ui_font_family = normalize_font_family(family),
+        window,
+        cx,
+    );
+}
+
+pub fn set_code_font_family(
+    shell: &mut AppShell,
+    family: Option<String>,
+    window: &mut Window,
+    cx: &mut Context<AppShell>,
+) {
+    persist_and_apply_appearance(
+        shell,
+        |a| a.code_font_family = normalize_font_family(family),
+        window,
+        cx,
+    );
+}
+
+pub fn set_ui_scale_pref(
+    shell: &mut AppShell,
+    scale: UiScalePref,
+    window: &mut Window,
+    cx: &mut Context<AppShell>,
+) {
+    persist_and_apply_appearance(shell, |a| a.ui_scale = scale, window, cx);
+}
+
+pub fn reset_typography_defaults(
+    shell: &mut AppShell,
+    window: &mut Window,
+    cx: &mut Context<AppShell>,
+) {
+    let lang = shell.language();
+    persist_and_apply_appearance(
+        shell,
+        |a| {
+            a.ui_font_family = None;
+            a.code_font_family = None;
+            a.ui_scale = UiScalePref::Standard;
+        },
+        window,
+        cx,
+    );
+    shell.set_notice(Some(
+        tr(lang, StrKey::SettingsTypographyResetNotice).to_owned(),
+    ));
+    cx.notify();
+}
+
+pub fn open_font_picker(
+    shell: &mut AppShell,
+    target: FontPickerTarget,
+    anchor: Point<Pixels>,
+    corner: Anchor,
+    window: &mut Window,
+    cx: &mut Context<AppShell>,
+) {
+    let families = sanitize_system_font_families(cx.text_system().all_font_names());
+    let configured = {
+        let appearance = &cx.global::<UiTheme>().appearance;
+        match target {
+            FontPickerTarget::Ui => appearance.ui_font_family.clone(),
+            FontPickerTarget::Code => appearance.code_font_family.clone(),
+        }
+    };
+
+    shell.settings_state.system_font_families = families;
+    shell.settings_state.font_picker_query.clear();
+    shell
+        .settings_state
+        .font_picker_search_input
+        .update(cx, |state, cx| state.set_value("", window, cx));
+
+    let options = build_font_picker_options(
+        &shell.settings_state.system_font_families,
+        "",
+        target == FontPickerTarget::Code,
+    );
+    let selected_idx = match configured.as_deref() {
+        None => 0,
+        Some(active) => options
+            .iter()
+            .position(|opt| {
+                opt.family
+                    .as_deref()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(active))
+            })
+            .unwrap_or(0),
+    };
+
+    shell.settings_state.font_picker_target = Some(target);
+    shell.settings_state.font_picker_anchor = Some(anchor);
+    shell.settings_state.font_picker_anchor_corner = corner;
+    shell.settings_state.font_picker_selected_idx = selected_idx;
+    shell
+        .settings_state
+        .font_picker_scroll
+        .scroll_to_item(selected_idx);
+
+    let handle = shell
+        .settings_state
+        .font_picker_search_input
+        .focus_handle(cx);
+    window.focus(&handle, cx);
+    cx.notify();
+}
+
+pub fn close_font_picker(shell: &mut AppShell, window: &mut Window, cx: &mut Context<AppShell>) {
+    let Some(target) = shell.settings_state.font_picker_target else {
+        return;
+    };
+    shell.settings_state.dismiss_font_picker_state();
+    let return_handle = match target {
+        FontPickerTarget::Ui => shell.settings_state.ui_font_trigger_focus.clone(),
+        FontPickerTarget::Code => shell.settings_state.code_font_trigger_focus.clone(),
+    };
+    window.focus(&return_handle, cx);
+    cx.notify();
+}
+
+fn apply_font_picker_selection(
+    shell: &mut AppShell,
+    target: FontPickerTarget,
+    family: Option<String>,
+    window: &mut Window,
+    cx: &mut Context<AppShell>,
+) {
+    match target {
+        FontPickerTarget::Ui => set_ui_font_family(shell, family, window, cx),
+        FontPickerTarget::Code => set_code_font_family(shell, family, window, cx),
+    }
+    close_font_picker(shell, window, cx);
+}
+
+fn commit_font_picker_selection(
+    shell: &mut AppShell,
+    target: FontPickerTarget,
+    window: &mut Window,
+    cx: &mut Context<AppShell>,
+) {
+    let options = build_font_picker_options(
+        &shell.settings_state.system_font_families,
+        &shell.settings_state.font_picker_query,
+        target == FontPickerTarget::Code,
+    );
+    if !options.is_empty() {
+        let idx = shell
+            .settings_state
+            .font_picker_selected_idx
+            .min(options.len().saturating_sub(1));
+        let chosen = options[idx].family.clone();
+        apply_font_picker_selection(shell, target, chosen, window, cx);
+    }
 }
 
 pub fn open_folder_in_explorer(shell: &mut AppShell, path: &Path, cx: &mut Context<AppShell>) {
@@ -1512,6 +1805,208 @@ pub fn render_settings_view(
                 .child(detail_scroll),
         )
         .into_any_element()
+}
+
+/// Render the opaque, shadow-free, searchable font picker popover when editing UI or code font.
+pub fn render_settings_font_picker_popover(
+    shell: &AppShell,
+    cx: &mut Context<AppShell>,
+) -> Option<AnyElement> {
+    let target = shell.settings_state.font_picker_target?;
+    let anchor = shell.settings_state.font_picker_anchor?;
+    let corner = shell.settings_state.font_picker_anchor_corner;
+    let lang = shell.language();
+
+    let (solid, active_configured) = {
+        let ui = cx.global::<UiTheme>();
+        let configured = match target {
+            FontPickerTarget::Ui => ui.appearance.ui_font_family.clone(),
+            FontPickerTarget::Code => ui.appearance.code_font_family.clone(),
+        };
+        (ui.tokens.opaque(), configured)
+    };
+    let hover = solid.hover.color();
+    let return_focus = match target {
+        FontPickerTarget::Ui => shell.settings_state.ui_font_trigger_focus.clone(),
+        FontPickerTarget::Code => shell.settings_state.code_font_trigger_focus.clone(),
+    };
+    let heading = match target {
+        FontPickerTarget::Ui => tr(lang, StrKey::SettingsUiFontTitle),
+        FontPickerTarget::Code => tr(lang, StrKey::SettingsCodeFontTitle),
+    };
+    let default_family_name = match target {
+        FontPickerTarget::Ui => theme::UI_FONT,
+        FontPickerTarget::Code => theme::CODE_FONT,
+    };
+
+    let options = build_font_picker_options(
+        &shell.settings_state.system_font_families,
+        &shell.settings_state.font_picker_query,
+        target == FontPickerTarget::Code,
+    );
+    let selected_idx = shell
+        .settings_state
+        .font_picker_selected_idx
+        .min(options.len().saturating_sub(1));
+    let show_empty =
+        !shell.settings_state.font_picker_query.trim().is_empty() && options.len() == 1;
+
+    let mut list = v_flex()
+        .id("settings-font-picker-scroll")
+        .accessibility_id("settings-font-picker-list")
+        .w_full()
+        .max_h(px(280.))
+        .overflow_y_scroll()
+        .track_scroll(&shell.settings_state.font_picker_scroll)
+        .gap(px(2.));
+
+    for (idx, opt) in options.iter().enumerate() {
+        let is_cursor = idx == selected_idx;
+        let is_active = match (active_configured.as_deref(), opt.family.as_deref()) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+            _ => false,
+        };
+        let choice_family = opt.family.clone();
+        let show_mono_tag = target == FontPickerTarget::Code && opt.is_likely_mono;
+
+        let label_content: AnyElement = match &opt.family {
+            None => h_flex()
+                .min_w_0()
+                .flex_1()
+                .items_center()
+                .gap(px(SPACE_XS))
+                .child(
+                    div()
+                        .type_body()
+                        .when(is_active, |el| el.font_weight(FontWeight::SEMIBOLD))
+                        .text_color(if is_active {
+                            solid.accent_text.color()
+                        } else {
+                            solid.ink.color()
+                        })
+                        .child(tr(lang, StrKey::SettingsFontFollowSystem)),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .type_meta()
+                        .text_color(solid.muted.color())
+                        .child(default_family_name),
+                )
+                .into_any_element(),
+            Some(name) => div()
+                .min_w_0()
+                .flex_1()
+                .truncate()
+                .type_body()
+                .when(is_active, |el| el.font_weight(FontWeight::SEMIBOLD))
+                .text_color(if is_active {
+                    solid.accent_text.color()
+                } else {
+                    solid.ink.color()
+                })
+                .child(name.clone())
+                .into_any_element(),
+        };
+
+        list = list.child(
+            h_flex()
+                .id(("settings-font-opt", idx))
+                .w_full()
+                .min_h(px(30.))
+                .px(px(SPACE_SM))
+                .py(px(SPACE_XS))
+                .gap(px(SPACE_XS))
+                .items_center()
+                .justify_between()
+                .rounded(px(RADIUS_CONTROL))
+                .border_1()
+                .shadow_none()
+                .cursor_pointer()
+                .when(is_cursor, |el| {
+                    el.bg(solid.selection.color())
+                        .border_color(solid.accent.color())
+                })
+                .when(!is_cursor && is_active, |el| {
+                    el.bg(solid.tile_bg.color())
+                        .border_color(solid.border.color())
+                        .hover(move |s| s.bg(hover))
+                })
+                .when(!is_cursor && !is_active, |el| {
+                    el.border_color(theme::clear()).hover(move |s| s.bg(hover))
+                })
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    apply_font_picker_selection(this, target, choice_family.clone(), window, cx);
+                }))
+                .child(label_content)
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(SPACE_XS))
+                        .when(show_mono_tag, |el| {
+                            el.child(render_status_badge(
+                                tr(lang, StrKey::SettingsFontPickerMonoTag),
+                                solid.tag_tint(TagColorKey::Gray),
+                            ))
+                        })
+                        .when(is_active, |el| {
+                            el.child(
+                                div()
+                                    .type_meta()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(solid.accent_text.color())
+                                    .child("✓"),
+                            )
+                        }),
+                ),
+        );
+    }
+
+    if show_empty {
+        list = list.child(
+            div()
+                .px(px(SPACE_SM))
+                .py(px(SPACE_MD))
+                .type_meta()
+                .text_color(solid.muted.color())
+                .child(tr(lang, StrKey::SettingsFontPickerEmpty)),
+        );
+    }
+
+    let weak_shell = cx.entity().downgrade();
+    let body = v_flex()
+        .w_full()
+        .gap(px(SPACE_SM))
+        .child(
+            div()
+                .type_meta()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(solid.ink.color())
+                .child(heading),
+        )
+        .child(Input::new(&shell.settings_state.font_picker_search_input).cleanable(true))
+        .child(list);
+
+    Some(
+        AnchoredPopover::new(
+            "settings-font-picker-popover",
+            anchor,
+            shell.settings_state.font_picker_focus.clone(),
+        )
+        .anchor_corner(corner)
+        .width(px(320.))
+        .return_focus(Some(return_focus))
+        .on_dismiss(move |window, cx| {
+            let _ = weak_shell.update(cx, |this, cx| {
+                close_font_picker(this, window, cx);
+            });
+        })
+        .child(body)
+        .into_any_element(),
+    )
 }
 
 /// Render the `ConfirmDialog` for executing HKCU Registry Repair after a Dry Run finds actions.

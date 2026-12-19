@@ -60,8 +60,8 @@ use crate::views::detail_panel::{
 use crate::views::filter_popover::{FilterState, render_filter_popover, render_sort_popover};
 use crate::views::settings::{
     SettingsState, close_settings, handle_settings_capture_key_down, handle_settings_key_down,
-    refresh_audit_log, render_settings_confirm_dialog, render_settings_view,
-    toggle_http_api_enabled, toggle_settings,
+    refresh_audit_log, render_settings_confirm_dialog, render_settings_font_picker_popover,
+    render_settings_view, toggle_http_api_enabled, toggle_settings,
 };
 use crate::views::shortcuts_modal::render_shortcuts_modal;
 use crate::views::snapshots::render_snapshots_section;
@@ -2703,9 +2703,16 @@ impl AppShell {
     }
 
     pub fn close_popovers(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
         if self.filter_popover_anchor.is_some() || self.sort_popover_anchor.is_some() {
             self.filter_popover_anchor = None;
             self.sort_popover_anchor = None;
+            changed = true;
+        }
+        if self.settings_state.dismiss_font_picker_state() {
+            changed = true;
+        }
+        if changed {
             cx.notify();
         }
     }
@@ -3694,6 +3701,7 @@ impl Render for AppShell {
 
         if settings_open {
             let settings_body = render_settings_view(self, window, cx);
+            let font_picker_popover = render_settings_font_picker_popover(self, cx);
             let repair_confirm = render_settings_confirm_dialog(self, cx);
 
             return v_flex()
@@ -3712,6 +3720,7 @@ impl Render for AppShell {
                 }))
                 .child(TitleBar::new().child(title_row))
                 .child(settings_body)
+                .when_some(font_picker_popover, |el, pop| el.child(pop))
                 .when_some(repair_confirm, |el, dlg| el.child(dlg))
                 .when_some(command_palette_overlay, |el, pal| el.child(pal))
                 .when_some(shortcuts_overlay, |el, dlg| el.child(dlg));

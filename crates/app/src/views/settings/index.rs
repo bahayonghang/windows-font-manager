@@ -97,6 +97,7 @@ impl SettingsCategory {
 
 /// Stable expander identifiers for whole-row clickable expanders.
 pub const EXPANDER_BACKDROP: &str = "backdrop-expander";
+pub const EXPANDER_TYPOGRAPHY: &str = "typography-expander";
 pub const EXPANDER_LIBRARIES: &str = "libraries-expander";
 pub const EXPANDER_REGISTRY_REPAIR: &str = "registry-repair-expander";
 pub const EXPANDER_HTTP_API: &str = "http-api-expander";
@@ -197,6 +198,72 @@ const ENTRIES: &[SettingIndexEntry] = &[
             "rose",
             "graphite",
         ],
+    },
+    SettingIndexEntry {
+        id: "appearance-typography",
+        category: SettingsCategory::Appearance,
+        expander_id: Some(EXPANDER_TYPOGRAPHY),
+        scroll_index: 4,
+        title: "字体与排版",
+        title_en: "Typography & Layout",
+        description: "自定义界面字体、等宽/代码字体与全局界面缩放，并实时预览排版效果",
+        config_keys: &["typography", "font", "fonts", "排版", "字体"],
+    },
+    SettingIndexEntry {
+        id: "appearance-ui-font",
+        category: SettingsCategory::Appearance,
+        expander_id: Some(EXPANDER_TYPOGRAPHY),
+        scroll_index: 4,
+        title: "界面字体",
+        title_en: "UI Font",
+        description: "选择界面标题、正文与控件使用的字体家族（缺失时自动回退）",
+        config_keys: &["ui_font_family", "ui_font", "font_family", "界面字体"],
+    },
+    SettingIndexEntry {
+        id: "appearance-code-font",
+        category: SettingsCategory::Appearance,
+        expander_id: Some(EXPANDER_TYPOGRAPHY),
+        scroll_index: 4,
+        title: "等宽/代码字体",
+        title_en: "Monospace / Code Font",
+        description: "选择路径、OpenType 标签与 MCP 配置片段使用的等宽字体家族",
+        config_keys: &[
+            "code_font_family",
+            "code_font",
+            "mono_font",
+            "monospace",
+            "等宽",
+            "代码字体",
+        ],
+    },
+    SettingIndexEntry {
+        id: "appearance-ui-scale",
+        category: SettingsCategory::Appearance,
+        expander_id: Some(EXPANDER_TYPOGRAPHY),
+        scroll_index: 4,
+        title: "界面缩放",
+        title_en: "Interface Scale",
+        description: "按比例切换根 rem 字号预设（紧凑 90% / 标准 100% / 舒适 110% / 大号 125%）",
+        config_keys: &[
+            "ui_scale",
+            "scale",
+            "zoom",
+            "compact",
+            "standard",
+            "comfortable",
+            "large",
+            "缩放",
+        ],
+    },
+    SettingIndexEntry {
+        id: "appearance-typography-reset",
+        category: SettingsCategory::Appearance,
+        expander_id: Some(EXPANDER_TYPOGRAPHY),
+        scroll_index: 4,
+        title: "恢复默认排版",
+        title_en: "Reset Typography",
+        description: "仅将界面字体、等宽字体与界面缩放恢复为默认值",
+        config_keys: &["reset_typography", "恢复默认", "reset"],
     },
     // --- Section 2: Libraries & Registry Repair ---
     SettingIndexEntry {
@@ -599,6 +666,113 @@ pub fn merged_agent_clients(
     ordered
 }
 
+/// Which typography font slot the searchable opaque font picker popover is editing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FontPickerTarget {
+    Ui,
+    Code,
+}
+
+/// One selectable option in the searchable font picker (`None` = follow system default).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FontPickerOption {
+    pub family: Option<String>,
+    pub is_likely_mono: bool,
+}
+
+const LIKELY_MONO_KEYWORDS: [&str; 14] = [
+    "mono",
+    "code",
+    "consolas",
+    "courier",
+    "cascadia",
+    "jetbrains",
+    "fira",
+    "hack",
+    "inconsolata",
+    "iosevka",
+    "sarasa",
+    "menlo",
+    "fixed",
+    "terminal",
+];
+
+/// Trim, drop empty and `@`-prefixed vertical GDI font names, deduplicate case-insensitively,
+/// and sort case-insensitively (tie-breaking lexicographically).
+pub fn sanitize_system_font_families(raw: Vec<String>) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut cleaned = Vec::with_capacity(raw.len());
+    for name in raw {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.starts_with('@') {
+            continue;
+        }
+        if seen.insert(trimmed.to_ascii_lowercase()) {
+            cleaned.push(trimmed.to_owned());
+        }
+    }
+    cleaned.sort_by(|a, b| {
+        a.to_ascii_lowercase()
+            .cmp(&b.to_ascii_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+    cleaned
+}
+
+/// Heuristic match for monospace font families (used for ordering and optional `Mono` tags).
+pub fn is_likely_monospace_family(name: &str) -> bool {
+    let lc = name.to_ascii_lowercase();
+    LIKELY_MONO_KEYWORDS.iter().any(|kw| lc.contains(kw))
+}
+
+/// Build the ordered option list for the font picker popover:
+/// - Always pins `FontPickerOption { family: None, is_likely_mono: false }` at index `0`.
+/// - Filters `families` by all whitespace-separated case-insensitive tokens in `query`.
+/// - When `prefer_mono` is `true`, lists likely monospace matches before proportional matches
+///   while preserving the incoming sorted order within each group.
+pub fn build_font_picker_options(
+    families: &[String],
+    query: &str,
+    prefer_mono: bool,
+) -> Vec<FontPickerOption> {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let mut mono_group = Vec::new();
+    let mut other_group = Vec::new();
+
+    for family in families {
+        if !tokens.is_empty() {
+            let lc = family.to_ascii_lowercase();
+            if !tokens.iter().all(|tok| lc.contains(tok.as_str())) {
+                continue;
+            }
+        }
+        let is_likely_mono = is_likely_monospace_family(family);
+        let opt = FontPickerOption {
+            family: Some(family.clone()),
+            is_likely_mono,
+        };
+        if prefer_mono && is_likely_mono {
+            mono_group.push(opt);
+        } else {
+            other_group.push(opt);
+        }
+    }
+
+    let mut options = Vec::with_capacity(1 + mono_group.len() + other_group.len());
+    options.push(FontPickerOption {
+        family: None,
+        is_likely_mono: false,
+    });
+    options.extend(mono_group);
+    options.extend(other_group);
+    options
+}
+
 #[cfg(test)]
 mod tests {
     use font_core::audit::AuditEntry;
@@ -608,9 +782,11 @@ mod tests {
 
     use super::{
         EXPANDER_AGENT_POLICY, EXPANDER_AUDIT_LOG, EXPANDER_BACKDROP, EXPANDER_HTTP_API,
-        EXPANDER_REGISTRY_REPAIR, SettingsCategory, SettingsSearchIndex,
-        available_backdrop_options, backdrop_override_reason, effective_rail_width, is_narrow_rail,
-        merged_agent_clients, should_wrap_card_control,
+        EXPANDER_REGISTRY_REPAIR, EXPANDER_TYPOGRAPHY, FontPickerOption, SettingsCategory,
+        SettingsSearchIndex, available_backdrop_options, backdrop_override_reason,
+        build_font_picker_options, effective_rail_width, is_likely_monospace_family,
+        is_narrow_rail, merged_agent_clients, sanitize_system_font_families,
+        should_wrap_card_control,
     };
     use crate::material::{MICA_MIN_BUILD, OsFacts};
 
@@ -849,5 +1025,143 @@ mod tests {
             assert!(!entry.config_keys.is_empty());
             assert!(entry.scroll_index >= 1);
         }
+    }
+
+    #[test]
+    fn search_index_finds_typography_entries_under_expander_at_scroll_index_4() {
+        for (query, expected_id) in [
+            ("界面字体", "appearance-ui-font"),
+            ("等宽", "appearance-code-font"),
+            ("缩放", "appearance-ui-scale"),
+            ("ui_font_family", "appearance-ui-font"),
+            ("code_font_family", "appearance-code-font"),
+            ("ui_scale", "appearance-ui-scale"),
+            ("typography", "appearance-typography"),
+            ("reset_typography", "appearance-typography-reset"),
+        ] {
+            let hits = SettingsSearchIndex::search(query);
+            assert!(
+                !hits.is_empty(),
+                "expected hits for typography query `{query}`"
+            );
+            assert_eq!(
+                hits[0].id,
+                expected_id,
+                "expected top hit `{expected_id}` for `{query}`, got {:?}",
+                hits.iter().map(|e| e.id).collect::<Vec<_>>()
+            );
+            assert_eq!(hits[0].category, SettingsCategory::Appearance);
+            assert_eq!(hits[0].expander_id, Some(EXPANDER_TYPOGRAPHY));
+            assert_eq!(hits[0].scroll_index, 4);
+        }
+    }
+
+    #[test]
+    fn sanitize_system_font_families_trims_filters_dedups_and_sorts() {
+        let cleaned = sanitize_system_font_families(vec![
+            "  Segoe UI  ".into(),
+            "".into(),
+            "   ".into(),
+            "@Microsoft YaHei".into(),
+            " @SimSun ".into(),
+            "arial".into(),
+            "Arial".into(),
+            "Cascadia Mono".into(),
+            "segoe ui".into(),
+            "Consolas".into(),
+        ]);
+        assert_eq!(
+            cleaned,
+            vec!["arial", "Cascadia Mono", "Consolas", "Segoe UI"]
+        );
+    }
+
+    #[test]
+    fn build_font_picker_options_pins_default_filters_tokens_and_prioritizes_mono() {
+        let families = vec![
+            "Arial".into(),
+            "Cascadia Mono".into(),
+            "Inter".into(),
+            "JetBrains Mono".into(),
+            "Noto Sans SC".into(),
+            "Source Code Pro".into(),
+        ];
+
+        assert!(is_likely_monospace_family("Cascadia Mono"));
+        assert!(is_likely_monospace_family("Source Code Pro"));
+        assert!(!is_likely_monospace_family("Inter"));
+
+        // Prefer mono keeps non-mono families after mono matches, with None pinned first.
+        let mono_all = build_font_picker_options(&families, "", true);
+        assert_eq!(
+            mono_all,
+            vec![
+                FontPickerOption {
+                    family: None,
+                    is_likely_mono: false,
+                },
+                FontPickerOption {
+                    family: Some("Cascadia Mono".into()),
+                    is_likely_mono: true,
+                },
+                FontPickerOption {
+                    family: Some("JetBrains Mono".into()),
+                    is_likely_mono: true,
+                },
+                FontPickerOption {
+                    family: Some("Source Code Pro".into()),
+                    is_likely_mono: true,
+                },
+                FontPickerOption {
+                    family: Some("Arial".into()),
+                    is_likely_mono: false,
+                },
+                FontPickerOption {
+                    family: Some("Inter".into()),
+                    is_likely_mono: false,
+                },
+                FontPickerOption {
+                    family: Some("Noto Sans SC".into()),
+                    is_likely_mono: false,
+                },
+            ]
+        );
+
+        // Multi-token case-insensitive filtering still pins None at index 0.
+        let filtered = build_font_picker_options(&families, "noto sc", false);
+        assert_eq!(
+            filtered,
+            vec![
+                FontPickerOption {
+                    family: None,
+                    is_likely_mono: false,
+                },
+                FontPickerOption {
+                    family: Some("Noto Sans SC".into()),
+                    is_likely_mono: false,
+                },
+            ]
+        );
+
+        // Non-matching query still keeps None pinned at index 0.
+        let none_matched = build_font_picker_options(&families, "zzz-no-such-font", true);
+        assert_eq!(
+            none_matched,
+            vec![FontPickerOption {
+                family: None,
+                is_likely_mono: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn narrow_window_wraps_typography_font_trigger_and_scale_pills() {
+        // On a 640 px window (56 px rail), remaining label space is 452 px - control width.
+        assert!(should_wrap_card_control(640.0, 56.0, 340.0));
+        assert!(should_wrap_card_control(640.0, 56.0, 400.0));
+        assert!(should_wrap_card_control(640.0, 56.0, 420.0));
+        // On a 1280 px window (232 px rail), there is ample room inline.
+        assert!(!should_wrap_card_control(1280.0, 232.0, 260.0));
+        assert!(!should_wrap_card_control(1280.0, 232.0, 420.0));
     }
 }

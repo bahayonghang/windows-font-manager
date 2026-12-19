@@ -774,11 +774,9 @@ pub const fn rem_size_px(scale: UiScalePref) -> f32 {
 pub struct ResolvedTypography {
     pub ui_font: SharedString,
     pub ui_fallbacks: FontFallbacks,
-    #[allow(dead_code)]
     pub ui_font_missing: Option<String>,
     pub code_font: SharedString,
     pub code_fallbacks: FontFallbacks,
-    #[allow(dead_code)]
     pub code_font_missing: Option<String>,
     pub rem_size_px: f32,
 }
@@ -892,7 +890,6 @@ pub fn resolve_typography(cx: &App, config: &AppearanceConfig) -> ResolvedTypogr
 }
 
 /// OpenType tabular numerals (`tnum`) feature set for counters, metrics, and readouts.
-#[allow(dead_code)]
 pub fn tnum_features() -> FontFeatures {
     static TNUM: LazyLock<FontFeatures> =
         LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
