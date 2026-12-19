@@ -484,6 +484,66 @@ fn closing_a_loading_family_and_refreshing_the_next_only_shows_the_next_note() {
 }
 
 #[test]
+fn moving_a_preview_to_trash_dismisses_only_that_family_without_a_load_error() {
+    let Library { ui, shell, .. } = &mut Library::new();
+    for (index, switch) in [(1usize, false), (2, true)] {
+        ui.update(|w, cx| w.click(("family-card", index), cx));
+        ui.run_until_parked();
+        let family = ui.update(|w, cx| {
+            let family = shell.read(cx).families()[index].family.clone();
+            w.right_click("detail-panel-header", cx);
+            w.press("end", cx);
+            w.press("enter", cx);
+            if switch {
+                w.press("escape", cx);
+                w.click(("family-card", 0usize), cx);
+            }
+            family
+        });
+        ui.run_until_parked();
+        ui.update(|w, cx| {
+            let app = shell.read(cx);
+            let moved = &app.trash_state.trash_items;
+            assert!(moved.iter().any(|i| i.family_name == family));
+            assert!(app.last_notice().is_some());
+            assert_eq!(app.last_error(), None);
+            if switch {
+                assert_eq!(w.find("preview-scope").label(), Some("Family 00"));
+                assert!(app.detail_state.focus.contains_focused(w, cx));
+            } else {
+                assert!(!app.detail_state.is_open());
+                assert!(app.root_focus.is_focused(w));
+            }
+        });
+    }
+}
+
+#[test]
+fn failed_trash_keeps_the_preview_and_reports_the_missing_file() {
+    let Library { ui, shell, _dir } = &mut Library::new();
+    ui.update(|w, cx| w.click(("family-card", 1usize), cx));
+    ui.run_until_parked();
+    fs::remove_file(_dir.path().join("fonts/Family 01.ttf")).unwrap();
+    ui.update(|w, cx| {
+        w.right_click("detail-panel-header", cx);
+        w.press("end", cx);
+        w.press("enter", cx);
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        let app = shell.read(cx);
+        assert!(app.trash_state.trash_items.is_empty());
+        assert_eq!(w.find("preview-scope").label(), Some("Family 01"));
+        assert!(app.detail_state.focus.contains_focused(w, cx));
+        assert!(app.last_notice().is_none());
+        assert!(
+            app.last_error()
+                .is_some_and(|msg| msg.contains("Family 01.ttf"))
+        );
+    });
+}
+
+#[test]
 fn missing_family_reports_failure_and_releases_focus_and_pointer() {
     let Library { ui, shell, _dir } = &mut Library::new();
     let svc = ui.update(|_, cx| shell.read(cx).service_arc().unwrap());
