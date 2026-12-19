@@ -977,6 +977,13 @@ pub fn fmt_conflicts_count(lang: LanguagePref, count: usize) -> String {
     }
 }
 
+pub fn fmt_missing_family(lang: LanguagePref, family: &str) -> String {
+    match lang {
+        LanguagePref::ZhCn => format!("目录中已找不到字族「{family}」"),
+        LanguagePref::En => format!("Family \"{family}\" is no longer in the catalog"),
+    }
+}
+
 pub fn fmt_detail_conflicts_banner(lang: LanguagePref, count: usize) -> String {
     match lang {
         LanguagePref::ZhCn => format!("检测到 {count} 处同名冲突"),

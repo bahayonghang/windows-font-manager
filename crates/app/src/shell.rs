@@ -36,7 +36,7 @@ use gpui_kit::*;
 use wfm::{FontService, HttpServerHandle, IpcServerHandle, ServiceError, generate_bearer_token};
 
 use crate::i18n::{
-    StrKey, fmt_ctx_add_to_collection, fmt_error_banner, fmt_material_status,
+    StrKey, fmt_ctx_add_to_collection, fmt_error_banner, fmt_material_status, fmt_missing_family,
     fmt_selected_families, fmt_status_summary, fmt_tray_status, tr,
 };
 use crate::material;
@@ -165,6 +165,13 @@ pub(crate) struct LoadedCatalog {
     snapshots: Vec<SnapshotSummary>,
     trash_items: Vec<font_core::TrashItem>,
     coverage: LicenseCoverage,
+}
+
+impl LoadedCatalog {
+    // Only the unfiltered catalog distinguishes removal from a filter change.
+    fn contains_family(&self, name: &str) -> bool {
+        self.jump_candidates.iter().any(|f| f.family == name)
+    }
 }
 
 /// Load a consistent desktop UI catalog view in a single read-only connection checkout.
@@ -1987,13 +1994,11 @@ impl AppShell {
         if let Some(error) = self.detail_state.error.take() {
             self.last_notice = self.detail_state.notice.take();
             self.last_error = Some(error);
-        } else if let Some(error) = load_error {
-            if self.last_error.is_some() {
-                // Keep the browser's file error when a later detail read fails.
-                self.catalog_error = Some(error);
-            } else {
-                self.last_error = Some(error);
-            }
+        }
+        // Read failures belong to the catalog, not the browser operation that
+        // may still be reporting individual files (including partial success).
+        if let Some(error) = load_error {
+            self.catalog_error = Some(error);
         }
         self.pending_jump = None;
         self.close_detail_panel(window, cx);
@@ -3224,13 +3229,8 @@ impl AppShell {
             return;
         };
         let missing = match catalog {
-            Some(cat) if cat.jump_candidates.iter().any(|f| f.family == open) => {
-                return refresh_open_detail(self, cx);
-            }
-            Some(_) if !after_trash && self.last_error.is_none() => Some(match self.language {
-                LanguagePref::ZhCn => format!("目录中已找不到字族「{open}」"),
-                LanguagePref::En => format!("Family \"{open}\" is no longer in the catalog"),
-            }),
+            Some(cat) if cat.contains_family(&open) => return refresh_open_detail(self, cx),
+            Some(_) if !after_trash => Some(fmt_missing_family(self.language, &open)),
             // A failed read is not evidence that a loaded Family disappeared.
             None if !self.detail_state.loading => return,
             _ => None,
@@ -3239,11 +3239,9 @@ impl AppShell {
     }
 
     fn reconcile_catalog_targets(&mut self, cat: &LoadedCatalog) {
-        // Only the unfiltered catalog distinguishes a deleted Family from one
-        // outside the current search. Removing a pin also drops its cached detail.
-        let exists = |name: &str| cat.jump_candidates.iter().any(|f| f.family == name);
+        // Removing a pin also drops its cached detail.
         for name in self.compare_state.families.clone() {
-            if !exists(&name) {
+            if !cat.contains_family(&name) {
                 self.compare_state.remove_family(&name);
             }
         }
@@ -3251,7 +3249,7 @@ impl AppShell {
             && let Some(name) = self.selected_families.iter().next()
             && self.owns_preview_target(name)
         {
-            if !exists(name) {
+            if !cat.contains_family(name) {
                 self.clear_selection();
             }
             return;
@@ -3307,6 +3305,9 @@ impl AppShell {
                     return;
                 };
 
+                // Clear the previous read failure before this very refresh can
+                // report that an open Family disappeared.
+                shell.catalog_error = None;
                 let trash = shell.pending_trash.take();
                 if trash.is_some() || requested_by == shell.feedback_owner() {
                     shell.reconcile_preview(outcome.as_ref().ok(), trash.is_some(), window, cx);
@@ -3329,7 +3330,6 @@ impl AppShell {
                         shell.snapshots = cat.snapshots;
                         shell.coverage = cat.coverage;
                         shell.reveal_pending_jump();
-                        shell.catalog_error = None;
                     }
                     Err(err) => {
                         shell.cancel_pending_jump();

@@ -1358,6 +1358,41 @@ fn only_a_successful_scan_clears_a_scan_failure() {
 }
 
 #[test]
+fn missing_preview_and_unrelated_trash_failure_are_both_visible_after_refresh() {
+    for (language, message) in [
+        (LanguagePref::ZhCn, "目录中已找不到字族「Family 02」"),
+        (
+            LanguagePref::En,
+            "Family \"Family 02\" is no longer in the catalog",
+        ),
+    ] {
+        let Library { ui, shell, _dir } =
+            &mut Library::with_language(UiScalePref::Standard, language);
+        fs::remove_file(_dir.path().join("fonts/Family 00.ttf")).unwrap();
+        ui.simulate_keystrokes("delete");
+        ui.run_until_parked();
+        ui.update(|w, cx| {
+            assert!(visible(w, "Family 00.ttf"));
+            w.click(("card-info", 2usize), cx);
+            assert!(shell.read(cx).detail_state.is_open(), "{language:?}");
+        });
+        ui.run_until_parked();
+        fs::remove_file(_dir.path().join("fonts/Family 02.ttf")).unwrap();
+        ui.update(|w, cx| {
+            assert_eq!(w.find("preview-scope").label(), Some("Family 02"));
+            shell.read(cx).service_arc().unwrap().scan().unwrap();
+            shell.update(cx, |app, cx| app.reload_cached(cx));
+        });
+        ui.run_until_parked();
+        ui.update(|w, cx| {
+            assert!(shell.read(cx).root_focus.is_focused(w));
+            assert!(visible(w, "Family 00.ttf"));
+            assert!(visible(w, message), "{message}");
+        });
+    }
+}
+
+#[test]
 fn a_catalog_refresh_cannot_hide_a_concurrent_preview_failure() {
     let Library { ui, shell, _dir } = &mut Library::new();
     ui.update(|w, cx| w.click(("family-card", 2usize), cx));
