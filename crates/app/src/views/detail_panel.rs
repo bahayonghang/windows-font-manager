@@ -728,6 +728,7 @@ fn render_actions(
         .items_center()
         .child(
             dialog_action("detail-fav-btn", t)
+                .test_support()
                 .px(px(SPACE_SM))
                 .py(px(2.))
                 .rounded(px(RADIUS_CONTROL))
@@ -930,10 +931,12 @@ fn render_duplicate_conflict_banner(
     lang: LanguagePref,
     cx: &App,
 ) -> impl IntoElement {
-    let t = cx.global::<UiTheme>().tokens;
+    let t = cx.global::<UiTheme>().tokens.opaque();
     let danger = t.danger_badge();
 
     let mut banner = v_flex()
+        .id("detail-conflicts")
+        .test_support()
         .p(px(SPACE_MD))
         .gap(px(SPACE_XS))
         .rounded(px(RADIUS_CARD))

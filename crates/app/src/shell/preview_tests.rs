@@ -819,6 +819,48 @@ fn painted_control(
 }
 
 #[test]
+fn conflict_paths_and_focused_action_pass_aa_on_the_painted_preview_in_six_groups() {
+    let Library { ui, shell, _dir } = &mut Library::new();
+    let fonts = _dir.path().join("fonts");
+    fs::copy(fonts.join("Family 00.ttf"), fonts.join("duplicate.ttf")).unwrap();
+    ui.update(|w, cx| {
+        shell.read(cx).service_arc().unwrap().scan().unwrap();
+        w.click(("family-card", 0usize), cx);
+    });
+    ui.run_until_parked();
+    ui.simulate_keystrokes("tab tab");
+    for preset in AccentPreset::ALL {
+        for mode in [Mode::Light, Mode::Dark, Mode::Oled] {
+            let base = Tokens::for_mode(mode, preset);
+            for t in [base, base.opaque()] {
+                ui.update(|w, cx| {
+                    cx.global_mut::<UiTheme>().tokens = t;
+                    shell.update(cx, |_, cx| cx.notify());
+                    w.render_frame(cx);
+                    let (card, ..) = painted_control(w, w.find("preview-scope"));
+                    let (banner, ..) = painted_control(w, w.find("detail-conflicts"));
+                    let bg = banner.over(card);
+                    for fg in [t.muted, t.danger] {
+                        let contrast = ratio(fg, bg);
+                        assert!(
+                            contrast >= 4.5,
+                            "{preset:?} {mode:?} {fg:?} on {bg:?}: {contrast}"
+                        );
+                    }
+                    let (fill, ring, style) = painted_control(w, w.find("detail-fav-btn"));
+                    let button = fill.over(card);
+                    assert_eq!(style, gpui_kit::BorderStyle::Dashed);
+                    assert!(ratio(t.muted, button) >= 4.5);
+                    for surface in [button, card] {
+                        assert!(ratio(ring.over(surface), surface) >= 3.0);
+                    }
+                });
+            }
+        }
+    }
+}
+
+#[test]
 fn selected_face_metadata_passes_aa_on_the_painted_preview_in_six_groups() {
     let Library { ui, shell, .. } = &mut Library::new();
     ui.update(|w, cx| w.click(("family-card", 0usize), cx));
