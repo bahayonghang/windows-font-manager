@@ -853,6 +853,35 @@ fn delete_targets_only_the_visible_compare_selection_even_when_filtered_out() {
 }
 
 #[test]
+fn partial_snapshot_validates_every_selected_family_before_overwriting() {
+    let Library { ui, shell, _dir } = &mut Library::new();
+    let svc = ui.update(|_, cx| shell.read(cx).service_arc().unwrap());
+    let selected = ["Family 01".to_owned(), "Family 00".to_owned()];
+    let saved = svc.take_selection_snapshot("Chosen", &selected).unwrap();
+    assert_eq!(saved.snapshot.face_count, 2);
+    let expected = svc.list_snapshots(true).unwrap();
+    let faces = expected.snapshots[0].faces.as_ref().unwrap();
+    for family in &selected {
+        let detail = svc.get_family_detail(family, false).unwrap();
+        assert!(
+            faces
+                .iter()
+                .any(|entry| entry.face_id == detail.faces[0].id)
+        );
+    }
+    add_family_alias(&svc, _dir);
+    assert!(matches!(
+        svc.take_selection_snapshot("Chosen", &selected),
+        Err(wfm::ServiceError::AmbiguousFamily(name)) if name == "Family 00"
+    ));
+    assert!(matches!(
+        svc.take_selection_snapshot("Chosen", &["Family 01".into(), "Missing".into()]),
+        Err(wfm::ServiceError::TargetNotFound(name)) if name == "Missing"
+    ));
+    assert_eq!(svc.list_snapshots(true).unwrap(), expected);
+}
+
+#[test]
 fn partial_snapshot_records_only_the_selected_compare_face_outside_the_filter() {
     let Library { ui, shell, .. } = &mut Library::filtered_compare();
     let svc = ui.update(|_, cx| shell.read(cx).service_arc().unwrap());

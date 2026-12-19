@@ -61,6 +61,9 @@ pub(crate) fn resolve_targets(
     }
 
     let db_matches: Vec<Vec<ResolvedDbFace>> = db.with_read(|conn| {
+        if let Targets::SelectedFamilies(_) = targets {
+            return Ok(conn.find_faces_for_families(&trimmed_targets)?);
+        }
         let mut out = Vec::with_capacity(trimmed_targets.len());
         for trimmed in &trimmed_targets {
             out.push(conn.find_faces_for_target(trimmed)?);
