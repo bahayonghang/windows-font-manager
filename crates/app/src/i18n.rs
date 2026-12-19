@@ -245,6 +245,7 @@ define_strings! {
     TrashPurge => ("彻底删除", "Delete Forever"),
     TrashConfirmDeleteTitle => ("彻底删除字体", "Delete Font Permanently"),
     TrashConfirmEmptyTitle => ("清空回收站", "Empty Trash"),
+    TrashMoveBusy => ("上次移入回收站尚未完成，本次操作未执行，请稍后重试。", "The previous move to Trash is still in progress. This request was not queued. Please try again."),
     TrashConfirmMoveTitle => ("移入回收站", "Move to Trash"),
     TrashConfirmMoveButton => ("移入回收站", "Move to Trash"),
 

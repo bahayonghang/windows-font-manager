@@ -887,7 +887,10 @@ fn overlapping_delete_cannot_replace_the_first_trash_failure() {
                 assert!(ui.dispatcher.tick(false));
             }
         }
-        ui.update(|w, cx| w.press("delete", cx));
+        ui.update(|w, cx| {
+            w.press("delete", cx);
+            assert!(visible(w, "上次移入回收站尚未完成"));
+        });
         ui.run_until_parked();
         ui.update(|w, cx| {
             let app = shell.read(cx);

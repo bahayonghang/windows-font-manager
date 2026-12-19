@@ -448,12 +448,22 @@ pub fn move_families_to_trash(
     let Some(svc) = shell.service_arc() else {
         return;
     };
-    // One move at a time, including the catalog refresh that delivers its feedback.
-    if targets.is_empty() || shell.trash_state.moving_to_trash || shell.pending_trash.is_some() {
+    if targets.is_empty() {
+        return;
+    }
+    let owner = shell.feedback_owner();
+    // Keep the first move's file errors intact through its catalog refresh.
+    // Report a rejected repeat in the surface that requested it, not behind it.
+    if shell.trash_state.moving_to_trash || shell.pending_trash.is_some() {
+        let busy = Some(tr(shell.language(), StrKey::TrashMoveBusy).to_owned());
+        match owner {
+            FeedbackOwner::Preview(_) => shell.detail_state.notice = busy,
+            FeedbackOwner::Browser => shell.set_notice(busy),
+        }
+        cx.notify();
         return;
     }
     shell.trash_state.moving_to_trash = true;
-    let owner = shell.feedback_owner();
     cx.spawn(async move |this, cx| {
         let res = cx
             .background_executor()

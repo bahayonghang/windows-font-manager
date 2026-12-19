@@ -4149,13 +4149,14 @@ impl Render for AppShell {
                             .rounded_tl(px(theme::RADIUS_CARD))
                             .child(toolbar)
                             .when_some(self.last_notice.clone(), |el, note| {
+                                let message = SharedString::from(note);
                                 el.child(
                                     div()
                                         .px(px(SPACE_XL))
                                         .pb(px(SPACE_SM))
                                         .type_meta()
                                         .text_color(t.accent_text.color())
-                                        .child(note),
+                                        .child(message.clone().test_text(message)),
                                 )
                             })
                             .children(self.browser_errors().map(|err| {
