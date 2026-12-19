@@ -18,6 +18,12 @@ pub fn apply_gpui_locale(lang: LanguagePref) {
     gpui_kit::component::set_locale(lang.as_str());
 }
 
+/// Apply the effective UI language to the existing main window.
+pub fn apply_window_language(lang: LanguagePref, set_title: impl FnOnce(&str)) {
+    apply_gpui_locale(lang);
+    set_title(tr(lang, StrKey::AppTitle));
+}
+
 macro_rules! define_strings {
     ($( $variant:ident => ($zh:literal, $en:literal) ),* $(,)?) => {
         /// Every static localizable string key across the application.
@@ -1199,6 +1205,21 @@ mod tests {
         fmt_settings_typography_desc, fmt_tray_status, tr, ui_scale_label,
     };
     use font_core::model::UiScalePref;
+
+    #[test]
+    fn native_title_follows_the_widget_locale_in_both_directions() {
+        let original_locale = gpui_kit::component::locale().to_string();
+        super::apply_gpui_locale(LanguagePref::ZhCn);
+        let mut title = String::from("字体管理器");
+        let [english, chinese] = [LanguagePref::En, LanguagePref::ZhCn].map(|lang| {
+            super::apply_window_language(lang, |name| name.clone_into(&mut title));
+            (gpui_kit::component::locale().to_string(), title.clone())
+        });
+        gpui_kit::component::set_locale(&original_locale);
+
+        assert_eq!(english, ("en".to_owned(), "Font Manager".to_owned()));
+        assert_eq!(chinese, ("zh-CN".to_owned(), "字体管理器".to_owned()));
+    }
 
     #[test]
     fn every_string_key_has_non_empty_distinct_zh_and_en_translations() {

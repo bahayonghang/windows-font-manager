@@ -3,7 +3,7 @@ use std::fs;
 use std::sync::Arc;
 
 use font_core::activator::InMemoryFontActivator;
-use font_core::model::{AppearanceConfig, FontFormat, Source, UiScalePref};
+use font_core::model::{AppearanceConfig, FontFormat, LanguagePref, Source, UiScalePref};
 use font_core::paths::DataRoot;
 use font_core::query::SortOrder;
 use font_core::scanner::ScanSourceDir;
@@ -90,7 +90,7 @@ impl Library {
         let mut shell = None;
         let window = cx.open_window(size(px(1280.), px(820.)), |window, cx| {
             let view = cx.new(|cx| {
-                let mut app = AppShell::new(window, cx);
+                let mut app = AppShell::new(LanguagePref::ZhCn, window, cx);
                 app.service = Some(Arc::new(svc));
                 app.reload_cached(cx);
                 app

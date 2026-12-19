@@ -393,7 +393,11 @@ pub struct AppShell {
 }
 
 impl AppShell {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        initial_language: LanguagePref,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         // Moment 1: sync DWM immersive dark mode before the first frame paints.
         let initial_dark = cx.global::<UiTheme>().tokens.mode.is_dark();
         // GPUI's deterministic test platform has no HWND or desktop services. Its
@@ -412,10 +416,6 @@ impl AppShell {
             .as_ref()
             .map(|c| c.appearance.clone())
             .unwrap_or_default();
-        let initial_language = initial_config
-            .as_ref()
-            .map(|c| c.language)
-            .unwrap_or_default();
         let initial_system = initial_config
             .as_ref()
             .map(|c| c.system.clone())
@@ -427,8 +427,6 @@ impl AppShell {
         let tags: Vec<TagRecord> = Vec::new();
         let snapshots: Vec<SnapshotSummary> = Vec::new();
         let coverage = LicenseCoverage::default();
-
-        crate::i18n::apply_gpui_locale(initial_language);
 
         let initial_preview_text =
             if initial_appearance.preview_text.trim() == STOCK_MIXED_PREVIEW_TEXT {
@@ -949,7 +947,7 @@ impl AppShell {
     }
 
     /// Persist and immediately apply a new display language across all views, inputs,
-    /// GPUI Kit component locale, and system tray menu.
+    /// native window title, GPUI Kit component locale, and system tray menu.
     pub fn apply_language(
         &mut self,
         lang: LanguagePref,
@@ -978,7 +976,7 @@ impl AppShell {
             self.language = lang;
         }
 
-        crate::i18n::apply_gpui_locale(self.language);
+        crate::i18n::apply_window_language(self.language, |title| window.set_window_title(title));
         self.search.update(cx, |s, cx| {
             s.set_placeholder(
                 tr(self.language, StrKey::ToolbarSearchPlaceholder),
