@@ -5,7 +5,7 @@
 //! supports per-column Remove, a quick Add picker when `< 4` families are pinned, and 1-click
 //! "返回列表".
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, hash_map::Entry};
 
 use font_core::activator::ActivationMode;
 use font_core::curation::normalize_family_key;
@@ -45,8 +45,8 @@ pub struct CompareState {
     pub active: bool,
     pub families: Vec<String>,
     cached_details: HashMap<String, FamilyDetail>,
-    in_flight: HashSet<String>,
-    cache_gen: u64,
+    in_flight: HashMap<String, u64>,
+    next_request: u64,
 }
 
 impl CompareState {
@@ -99,12 +99,10 @@ impl CompareState {
 
     pub fn clear(&mut self) {
         self.families.clear();
-        self.cached_details.clear();
-        self.in_flight.clear();
+        self.invalidate_cache();
     }
 
     pub fn invalidate_cache(&mut self) {
-        self.cache_gen = self.cache_gen.wrapping_add(1);
         self.cached_details.clear();
         self.in_flight.clear();
     }
@@ -121,24 +119,28 @@ impl CompareState {
         let mut missing = Vec::new();
         for fam in &self.families {
             let key = normalize_family_key(fam);
-            if !self.cached_details.contains_key(&key) && self.in_flight.insert(key) {
-                missing.push((self.cache_gen, fam.clone()));
+            if !self.cached_details.contains_key(&key)
+                && let Entry::Vacant(request) = self.in_flight.entry(key)
+            {
+                self.next_request = self.next_request.wrapping_add(1);
+                request.insert(self.next_request);
+                missing.push((self.next_request, fam.clone()));
             }
         }
         missing
     }
 
-    /// Apply asynchronously loaded [`FamilyDetail`] entries if `req_gen` matches `cache_gen`.
+    /// Invalidating or unpinning a column cancels its request, even across a re-add.
     pub fn apply_loaded_detail(
         &mut self,
         req_gen: u64,
         family_name: &str,
         detail: Option<FamilyDetail>,
     ) -> bool {
-        if req_gen != self.cache_gen {
+        let key = normalize_family_key(family_name);
+        if self.in_flight.get(&key) != Some(&req_gen) {
             return false;
         }
-        let key = normalize_family_key(family_name);
         self.in_flight.remove(&key);
         if let Some(d) = detail
             && self.contains(family_name)

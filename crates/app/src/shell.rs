@@ -2650,6 +2650,7 @@ impl AppShell {
                 };
                 self.last_notice = Some(msg);
                 self.last_error = None;
+                self.compare_state.invalidate_cache();
                 self.reload_cached(cx);
             }
             Err(err) => {
@@ -2742,6 +2743,7 @@ impl AppShell {
                 };
                 self.last_notice = Some(msg);
                 self.last_error = None;
+                self.compare_state.invalidate_cache();
                 self.reload_cached(cx);
             }
             Err(err) => {

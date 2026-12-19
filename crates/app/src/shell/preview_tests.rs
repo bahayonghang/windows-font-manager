@@ -583,6 +583,63 @@ fn removing_a_hidden_compare_target_never_transfers_shortcuts_to_the_first_resul
 }
 
 #[test]
+fn readding_a_compare_column_rejects_its_previous_activation_read() {
+    let Library { ui, shell, .. } = &mut Library::new();
+    let svc = ui.update(|_, cx| shell.read(cx).service_arc().unwrap());
+    let mut pins = super::CompareState::default();
+    let family = "Family 00";
+    pins.add_family(family.into());
+    let (old, _) = pins.take_missing_fetches().pop().unwrap();
+    let inactive = svc.get_family_detail(family, false).unwrap();
+    assert!(!inactive.is_active());
+    pins.remove_family(family);
+    svc.activate_fonts(
+        &[family.into()],
+        font_core::activator::ActivationMode::Persistent,
+    )
+    .unwrap();
+    pins.add_family(family.into());
+    let (current, _) = pins.take_missing_fetches().pop().unwrap();
+    let active = svc.get_family_detail(family, false).unwrap();
+    pins.apply_loaded_detail(current, family, Some(active));
+    pins.apply_loaded_detail(old, family, Some(inactive));
+    assert!(pins.cached_details().next().unwrap().is_active());
+}
+
+#[test]
+fn space_uses_the_activation_applied_by_a_collection_or_snapshot_in_compare() {
+    use font_core::snapshot::SnapshotApplyMode::Merge;
+
+    let Library { ui, shell, .. } = &mut Library::filtered_compare();
+    ui.simulate_keystrokes("escape");
+    let svc = ui.update(|_, cx| shell.read(cx).service_arc().unwrap());
+    let active = |family| svc.get_family_detail(family, false).unwrap().is_active();
+    svc.create_collection("Pinned", None).unwrap();
+    svc.add_to_collection("Pinned", "Family 00").unwrap();
+    for snapshot in [false, true] {
+        assert!(!active("Family 00"));
+        ui.update(|_, cx| {
+            shell.update(cx, |app, cx| {
+                if snapshot {
+                    app.apply_snapshot("Saved".into(), Merge, cx);
+                } else {
+                    app.apply_collection("Pinned".into(), Merge, cx);
+                }
+            });
+        });
+        ui.run_until_parked();
+        assert!(active("Family 00"));
+        if !snapshot {
+            svc.take_snapshot("Saved", None, None).unwrap();
+        }
+        ui.simulate_keystrokes("space");
+        ui.run_until_parked();
+        assert!(!active("Family 00"), "snapshot: {snapshot}");
+        assert!(!active("Family 10"));
+    }
+}
+
+#[test]
 fn space_toggles_only_the_selected_compare_column_outside_the_filter() {
     let Library { ui, shell, .. } = &mut Library::filtered_compare();
     ui.simulate_keystrokes("escape");
