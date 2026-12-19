@@ -24,7 +24,7 @@ Windows 自带的字体设置只能安装和删除。设计、排版工作需要
 ## 技术方案
 
 - **界面**：`gpui-kit 0.13`（`gpui-pre 0.3.16` + `gpui-component`），见 [ADR-0001](docs/adr/0001-gpui-kit-on-gpui-pre.md)。
-- **外观**：设计规范在 [DESIGN.md](DESIGN.md)（design-atlas `style:native-glass`，强调色 `fluent-blue`）。Windows 11（build ≥ 22621）上使用系统 Mica 背景；高对比度、关闭透明效果或 Windows 10 时退回不透明配色。浅色、深色和 OLED 纯黑三套配色都通过 WCAG 2.2 AA 对比度测试。
+- **外观**：设计规范在 [DESIGN.md](DESIGN.md)（design-atlas `style:native-glass`，强调色 `fluent-blue`）。Windows 11（build ≥ 22621）上使用系统 Mica 背景；高对比度、关闭透明效果或 Windows 10 时退回不透明配色。浅色、深色和 OLED 纯黑三套配色都通过 WCAG 2.2 AA 对比度测试。桌面端内嵌原创原生玻璃品牌图标（Win32 资源 ID `1`，覆盖资源管理器、任务栏、系统托盘与自定义标题栏；无头 `wfm` 不强绑 GUI 图标）；设置页「外观」提供界面字体 / 等宽字体可搜索选择（缺失时安全回退并保留原配置）、四档 `rem` 界面缩放（90%–125%）以及与主工具栏分离持久化的默认预览文本与字号设置。
 - **字体激活**：`AddFontResourceW` + `HKCU\Software\Microsoft\Windows NT\CurrentVersion\Fonts` 注册表项 + 批量单次 `WM_FONTCHANGE` 广播；字体文件留在字体库原地，不复制进系统目录，系统字体（`%SystemRoot%\Fonts`）始终只读保护，且支持退出自动卸载的会话激活与带备份的 HKCU 修复。
 - **存储、扫描与光栅化性能**（[ADR-0006](docs/adr/0006-off-thread-raster-preview.md)、[ADR-0007](docs/adr/0007-sqlite-state-and-data-root.md)）：SQLite WAL 单写连接 + 并发只读连接池（`SQLITE_OPEN_READ_ONLY` + `query_only = ON`，跨进程 CLI / MCP 只读查询与后台扫描写事务互不阻塞）；写锁外多核受控工作池分批增量扫描、零变更热启动零写盘与受影响字族增量授权评估；`status` / `scope_counts` 标量 SQL 直算与 `cmap` 大字段按需惰性列投影；单飞去重的 128 MiB 原始字体字节 LRU 缓存（`fs::read` 读完即释放系统文件句柄，禁用 `mmap`，移入/恢复回收站按路径主动驱逐）配合 64 MiB 离屏位图缓存。
 - **AI Agent 调用与管理**（[ADR-0004](docs/adr/0004-agent-first-control-surface.md)、[ADR-0005](docs/adr/0005-four-crate-dual-binary-service.md)）：原生 Rust 控制台二进制 `wfm` 统一提供 18 个工具，覆盖 CLI `--json`、零依赖内置 stdio MCP（`wfm mcp`）与可选本机 `127.0.0.1` Bearer Token 鉴权 HTTP API / Streamable HTTP MCP（`wfm serve`）；运行桌面端时通过当前用户独占 DACL 的 Named Pipe 实现单写协调与界面即时热刷新，所有变更经过 L0/L1/L2 分级门禁、自动安全快照与 SQLite 只追加审计日志。
