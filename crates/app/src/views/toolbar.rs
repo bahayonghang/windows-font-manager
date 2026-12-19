@@ -121,6 +121,7 @@ fn render_compare_button(
 
     div()
         .id("btn-compare")
+        .test_support()
         .accessibility_id("btn-compare")
         .aria_label(label.clone())
         .h(px(30.))
@@ -170,6 +171,7 @@ fn render_filter_button(
 
     div()
         .id("btn-filter")
+        .test_support()
         .accessibility_id("btn-filter")
         .aria_label(label.clone())
         .track_focus(focus_handle)
@@ -218,6 +220,7 @@ fn render_sort_button(
 
     div()
         .id("btn-sort")
+        .test_support()
         .accessibility_id("btn-sort")
         .aria_label(label.clone())
         .track_focus(focus_handle)
@@ -324,6 +327,7 @@ fn render_view_switch(
         track = track.child(
             div()
                 .id(mode.id())
+                .test_support()
                 .accessibility_id(mode.id())
                 .aria_label(label)
                 .h(px(26.))

@@ -11,7 +11,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::i18n::{StrKey, fmt_drag_into_collection, tag_color_label, tr};
-use crate::overlays::opaque_panel;
+use crate::overlays::{dialog_action, opaque_panel};
 use crate::shell::AppShell;
 use crate::theme::{
     self, RADIUS_CARD, RADIUS_CONTROL, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, TypeScale, UiTheme,
@@ -381,7 +381,7 @@ pub fn render_favorite_star_button(
     family: &FamilySummary,
     idx: usize,
     cx: &mut Context<AppShell>,
-) -> Stateful<Div> {
+) -> impl IntoElement + use<> {
     let t = cx.global::<UiTheme>().tokens;
     let hover = t.hover.color();
     let star_tint = t.tag_tint(TagColorKey::Amber);
@@ -390,6 +390,7 @@ pub fn render_favorite_star_button(
 
     div()
         .id(("fav-star", idx))
+        .test_support()
         .px(px(SPACE_XS))
         .py(px(2.))
         .rounded(px(RADIUS_CONTROL))
@@ -424,8 +425,7 @@ pub fn render_rating_stars(family: &str, rating: u8, cx: &mut Context<AppShell>)
         let next_rating = if rating == star { 0 } else { star };
         let filled = star <= rating;
         row = row.child(
-            div()
-                .id(("detail-star", usize::from(star)))
+            dialog_action(("detail-star", usize::from(star)), t)
                 .px(px(3.))
                 .py(px(1.))
                 .rounded(px(4.))
@@ -458,10 +458,15 @@ pub fn render_note_editor_row(
     h_flex()
         .gap(px(SPACE_SM))
         .items_center()
-        .child(div().flex_1().child(Input::new(note_input).cleanable(true)))
         .child(
             div()
-                .id("detail-note-save")
+                .id("preview-note")
+                .test_support()
+                .flex_1()
+                .child(Input::new(note_input).cleanable(true)),
+        )
+        .child(
+            dialog_action("detail-note-save", t)
                 .px(px(SPACE_MD))
                 .py(px(SPACE_XS))
                 .rounded(px(RADIUS_CONTROL))
@@ -597,6 +602,7 @@ pub fn render_curation_modal(
         .child(
             div()
                 .id("curation-modal-confirm")
+                .test_support()
                 .h(px(30.))
                 .px(px(SPACE_MD))
                 .flex()

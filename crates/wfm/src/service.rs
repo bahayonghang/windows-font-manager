@@ -38,6 +38,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use win_fonts::WinFontsActivator;
 
+use crate::activation::{Targets, resolve_targets};
 use crate::curation_service::{CurationSetRequest, CurationSetResult};
 use crate::import_service::{
     ImportFontsResult, LibraryListResult, RemoveLibraryResult, SwitchLibraryResult,
@@ -88,6 +89,8 @@ pub enum ServiceError {
     InvalidTarget(String),
     #[error("font target not found: {0}")]
     TargetNotFound(String),
+    #[error("multiple Families use the name {0}")]
+    AmbiguousFamily(String),
     #[error("activator error: {0}")]
     Activator(#[from] ActivatorError),
     #[error("import error: {0}")]
@@ -123,7 +126,7 @@ impl ServiceError {
             ServiceError::InvalidLimit { .. } => "invalid_limit",
             ServiceError::InvalidArgument(_) => "invalid_argument",
             ServiceError::UnknownTool(_) => "unknown_tool",
-            ServiceError::InvalidTarget(_) => "invalid_target",
+            ServiceError::InvalidTarget(_) | ServiceError::AmbiguousFamily(_) => "invalid_target",
             ServiceError::TargetNotFound(_) => "target_not_found",
             ServiceError::InvalidSpecimenArg(_) | ServiceError::InvalidQuery(_) => {
                 "invalid_argument"
@@ -860,7 +863,29 @@ impl FontService {
         targets: &[String],
         mode: ActivationMode,
     ) -> Result<ActivationResult, ServiceError> {
-        let summary = format!("{} [{}]", summarize_strings(targets), mode.as_str());
+        self.activate_targets(caller, Targets::Lookup(targets), mode)
+    }
+
+    /// Activate only unambiguous primary Family names selected in the catalog.
+    pub fn activate_selected_families(
+        &self,
+        families: &[String],
+        mode: ActivationMode,
+    ) -> Result<ActivationResult, ServiceError> {
+        self.activate_targets(
+            &CallerContext::gui(),
+            Targets::SelectedFamilies(families),
+            mode,
+        )
+    }
+
+    fn activate_targets(
+        &self,
+        caller: &CallerContext,
+        targets: Targets<'_>,
+        mode: ActivationMode,
+    ) -> Result<ActivationResult, ServiceError> {
+        let summary = format!("{} [{}]", summarize_strings(targets.names()), mode.as_str());
         self.run_audited(
             caller,
             PermissionTier::L1Reversible,
@@ -912,18 +937,36 @@ impl FontService {
         caller: &CallerContext,
         targets: &[String],
     ) -> Result<(DeactivationResult, Option<String>), ServiceError> {
-        let summary = summarize_strings(targets);
+        self.deactivate_targets(caller, Targets::Lookup(targets))
+    }
+
+    /// Deactivate only unambiguous primary Family names selected in the catalog.
+    pub fn deactivate_selected_families(
+        &self,
+        families: &[String],
+    ) -> Result<DeactivationResult, ServiceError> {
+        self.deactivate_targets(&CallerContext::gui(), Targets::SelectedFamilies(families))
+            .map(|(result, _)| result)
+    }
+
+    fn deactivate_targets(
+        &self,
+        caller: &CallerContext,
+        targets: Targets<'_>,
+    ) -> Result<(DeactivationResult, Option<String>), ServiceError> {
+        let summary = summarize_strings(targets.names());
         self.run_audited(
             caller,
             PermissionTier::L1Reversible,
             "deactivate_fonts",
             summary,
             || {
+                let resolved = resolve_targets(&self.db, targets)?;
                 let safety = if self.effective_agent_policy()?.auto_safety_snapshot {
                     crate::curation_service::maybe_capture_bulk_deactivate_safety_snapshot(
                         &self.db,
                         self.activator.as_ref(),
-                        targets,
+                        &resolved,
                     )?
                 } else {
                     None
@@ -931,7 +974,7 @@ impl FontService {
                 let res = crate::activation::deactivate_fonts(
                     &self.db,
                     self.activator.as_ref(),
-                    targets,
+                    resolved,
                 )?;
                 Ok(((res, safety.clone()), safety))
             },
@@ -1095,7 +1138,23 @@ impl FontService {
         caller: &CallerContext,
         targets: &[String],
     ) -> Result<MoveToTrashResult, ServiceError> {
-        let summary = summarize_strings(targets);
+        self.trash_targets(caller, Targets::Lookup(targets))
+    }
+
+    /// Move only unambiguous primary Family names selected in the catalog to Trash.
+    pub fn move_selected_families_to_trash(
+        &self,
+        families: &[String],
+    ) -> Result<MoveToTrashResult, ServiceError> {
+        self.trash_targets(&CallerContext::gui(), Targets::SelectedFamilies(families))
+    }
+
+    fn trash_targets(
+        &self,
+        caller: &CallerContext,
+        targets: Targets<'_>,
+    ) -> Result<MoveToTrashResult, ServiceError> {
+        let summary = summarize_strings(targets.names());
         self.run_audited(
             caller,
             PermissionTier::L1Reversible,
@@ -1560,6 +1619,30 @@ impl FontService {
         caller: &CallerContext,
         name: &str,
         families: Option<&[String]>,
+        description: Option<&str>,
+    ) -> Result<TakeSnapshotResult, ServiceError> {
+        self.snapshot_targets(caller, name, families.map(Targets::Lookup), description)
+    }
+
+    /// Save the exact Faces of selected primary Families, refusing ambiguous names.
+    pub fn take_selection_snapshot(
+        &self,
+        name: &str,
+        families: &[String],
+    ) -> Result<TakeSnapshotResult, ServiceError> {
+        self.snapshot_targets(
+            &CallerContext::gui(),
+            name,
+            Some(Targets::SelectedFamilies(families)),
+            None,
+        )
+    }
+
+    fn snapshot_targets(
+        &self,
+        caller: &CallerContext,
+        name: &str,
+        families: Option<Targets<'_>>,
         description: Option<&str>,
     ) -> Result<TakeSnapshotResult, ServiceError> {
         let is_overwrite = self.with_read_db(|db| Ok(db.get_snapshot(name).is_ok()))?;

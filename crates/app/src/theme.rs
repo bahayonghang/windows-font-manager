@@ -582,16 +582,12 @@ impl Tokens {
                 Mode::Oled => Tint::solid(0x000000),
             }
         } else {
-            match self.mode {
-                Mode::Light => Tint::alpha(0x000000, 0.28),
-                Mode::Dark => Tint::alpha(0x000000, 0.52),
-                Mode::Oled => Tint::solid(0x000000),
-            }
+            dimming_mask(self.mode)
         }
     }
 
     #[cfg(test)]
-    fn surfaces(&self) -> [Tint; 11] {
+    fn surfaces(&self) -> [Tint; 17] {
         [
             self.window_bg,
             self.content_bg,
@@ -604,8 +600,23 @@ impl Tokens {
             self.border,
             self.divider,
             self.control_edge,
+            self.ink,
+            self.muted,
+            self.accent,
+            self.accent_text,
+            self.on_accent,
+            self.danger,
         ]
     }
+}
+
+/// Paint-only coverage over existing pixels, not a window or panel material.
+/// Solid/OLED keep an opaque root below this pass and an opaque dialog above it.
+pub(crate) fn dimming_mask(mode: Mode) -> Tint {
+    Tint::alpha(
+        Tokens::oled().window_bg.rgb,
+        if mode.is_dark() { 0.52 } else { 0.28 },
+    )
 }
 
 /// The active token set, resolved material, resolved typography, persisted appearance config, and OS facts.
@@ -947,6 +958,9 @@ pub const SIDEBAR_WIDTH: f32 = 232.0;
 pub const SELECTION_PILL: f32 = 3.0;
 pub const SETTINGS_COMPACT_RAIL_WIDTH: f32 = 56.0;
 pub const SETTINGS_NARROW_BREAKPOINT: f32 = 760.0;
+pub const PREVIEW_MAX_WIDTH: f32 = 980.0;
+pub const PREVIEW_SIZE_LABEL_WIDTH: f32 = 40.0;
+pub const PREVIEW_MAX_HEIGHT: f32 = 880.0;
 pub const SETTINGS_MAX_CONTENT_WIDTH: f32 = 980.0;
 pub const SETTINGS_MIN_LABEL_WIDTH: f32 = 120.0;
 
@@ -955,7 +969,7 @@ pub const SETTINGS_MIN_LABEL_WIDTH: f32 = 120.0;
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use font_core::model::{
         AccentPreset, AppearanceConfig, TagColorKey, ThemeModePref, UiScalePref,
     };
@@ -981,7 +995,7 @@ mod tests {
         0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
     }
 
-    fn ratio(fg: Tint, bg: Tint) -> f64 {
+    pub(crate) fn ratio(fg: Tint, bg: Tint) -> f64 {
         let (a, b) = (luminance(fg), luminance(bg));
         let (hi, lo) = if a > b { (a, b) } else { (b, a) };
         (hi + 0.05) / (lo + 0.05)
@@ -1074,6 +1088,26 @@ mod tests {
                 }
                 assert_eq!(solid.scrim().alpha, 1.0);
                 assert_eq!(solid.preset, preset);
+            }
+        }
+    }
+
+    #[test]
+    fn family_preview_dims_without_erasing_the_browser_in_every_material() {
+        for base in [Tokens::light(), Tokens::dark(), Tokens::oled()] {
+            for t in [base, base.opaque()] {
+                let veil = super::dimming_mask(t.mode);
+                assert!(veil.alpha > 0.0 && veil.alpha < 1.0);
+                let ink = veil.over(t.ink);
+                let card = veil.over(t.opaque().card_bg);
+                assert_ne!(
+                    ink, card,
+                    "the browser should remain visible in {:?}",
+                    t.mode
+                );
+                assert!(luminance(card) < luminance(t.opaque().card_bg));
+                let base_alpha = t.opaque().card_bg.alpha;
+                assert_eq!(veil.alpha + base_alpha * (1. - veil.alpha), 1.0);
             }
         }
     }

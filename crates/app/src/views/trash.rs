@@ -18,7 +18,7 @@ use crate::i18n::{
     fmt_trash_confirm_move_body, fmt_trash_summary, tr,
 };
 use crate::overlays::ConfirmDialog;
-use crate::shell::AppShell;
+use crate::shell::{AppShell, FeedbackOwner, TrashFeedback};
 use crate::theme::{self, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, TypeScale, UiTheme};
 
 /// Confirmation state for destructive **Trash** actions.
@@ -79,6 +79,7 @@ pub struct TrashAndLibraryState {
     pub pending_confirm: Option<TrashConfirmAction>,
     pub dialog_focus: FocusHandle,
     pub importing: bool,
+    pub(crate) moving_to_trash: bool,
     watch_manager: LibraryWatchManager,
     watch_signal: Arc<WatchSignal>,
 }
@@ -88,7 +89,7 @@ impl TrashAndLibraryState {
         let watch_signal = Arc::new(WatchSignal::default());
 
         // Event-driven watcher bridge: parks on Condvar when idle (zero polling timers).
-        cx.spawn({
+        let bridge = cx.spawn({
             let signal = watch_signal.clone();
             async move |this, cx| {
                 loop {
@@ -110,8 +111,11 @@ impl TrashAndLibraryState {
                     }
                 }
             }
-        })
-        .detach();
+        });
+        // The deterministic GPUI test scheduler cannot park on a Condvar.
+        if !cx.is_test() {
+            bridge.detach();
+        }
 
         let (libraries, active_library_id) = match initial_config {
             Some(cfg) => (
@@ -129,6 +133,7 @@ impl TrashAndLibraryState {
             pending_confirm: None,
             dialog_focus: cx.focus_handle(),
             importing: false,
+            moving_to_trash: false,
             watch_manager: LibraryWatchManager::new(),
             watch_signal,
         };
@@ -257,10 +262,8 @@ pub fn start_import_paths(shell: &mut AppShell, paths: Vec<PathBuf>, cx: &mut Co
 
     let lang = shell.language();
     shell.trash_state.importing = true;
-    shell.set_notice(Some(
-        crate::i18n::pick(lang, "正在导入字体文件…", "Importing font files…").to_owned(),
-    ));
-    shell.set_error(None);
+    let progress = crate::i18n::pick(lang, "正在导入字体文件…", "Importing font files…");
+    shell.report_feedback(FeedbackOwner::Browser, Some(progress.to_owned()), None);
     cx.notify();
 
     cx.spawn(async move |this, cx| {
@@ -273,16 +276,13 @@ pub fn start_import_paths(shell: &mut AppShell, paths: Vec<PathBuf>, cx: &mut Co
             shell.trash_state.importing = false;
             match res {
                 Ok(outcome) => {
-                    shell.set_notice(Some(summarize_import_result_for_lang(
-                        &outcome,
-                        shell.language(),
-                    )));
-                    shell.set_error(None);
+                    let msg = summarize_import_result_for_lang(&outcome, shell.language());
+                    shell.report_feedback(FeedbackOwner::Browser, Some(msg), None);
                     shell.reload_cached(cx);
                     shell.bump_preview_generation();
                 }
                 Err(err) => {
-                    shell.set_error(Some(err.to_string()));
+                    shell.report_feedback(FeedbackOwner::Browser, None, Some(err.to_string()))
                 }
             }
             cx.notify();
@@ -451,12 +451,26 @@ pub fn move_families_to_trash(
     if targets.is_empty() {
         return;
     }
+    let owner = shell.feedback_owner();
+    // Keep the first move's file errors intact through its catalog refresh.
+    // Report a rejected repeat in the surface that requested it, not behind it.
+    if shell.trash_state.moving_to_trash || shell.pending_trash.is_some() {
+        let busy = Some(tr(shell.language(), StrKey::TrashMoveBusy).to_owned());
+        match owner {
+            FeedbackOwner::Preview(_) => shell.detail_state.notice = busy,
+            FeedbackOwner::Browser => shell.set_notice(busy),
+        }
+        cx.notify();
+        return;
+    }
+    shell.trash_state.moving_to_trash = true;
     cx.spawn(async move |this, cx| {
         let res = cx
             .background_executor()
-            .spawn(async move { svc.move_to_trash(&targets) })
+            .spawn(async move { svc.move_selected_families_to_trash(&targets) })
             .await;
-        let _ = this.update(cx, |shell, cx| {
+        let _ = this.update_in(cx, |shell, window, cx| {
+            shell.trash_state.moving_to_trash = false;
             let lang = shell.language();
             match res {
                 Ok(res) => {
@@ -485,16 +499,33 @@ pub fn move_families_to_trash(
                             m
                         }
                     };
-                    shell.set_notice(Some(msg));
-                    shell.set_error(None);
+                    let moved_families = shell.families_in_moved_files(&res.moved);
+                    if shell
+                        .detail_state
+                        .open_family
+                        .as_ref()
+                        .is_some_and(|name| moved_families.contains(name))
+                    {
+                        shell.detail_state.moved_file = true;
+                        shell.close_context_menu(cx);
+                        window.focus(&shell.detail_state.focus, cx);
+                    }
+                    shell.pending_trash = Some(TrashFeedback {
+                        moved_families,
+                        owner,
+                        notice: (!res.moved.is_empty() || res.errors.is_empty()).then_some(msg),
+                        error: (!res.errors.is_empty()).then(|| res.errors.join("\n")),
+                    });
                     shell.specimen_state.invalidate_face_cache();
                     shell.compare_state.invalidate_cache();
                     shell.reload_cached(cx);
                     shell.bump_preview_generation();
                 }
-                Err(err) => {
-                    shell.set_error(Some(err.to_string()));
-                }
+                Err(err) => shell.report_feedback(
+                    owner,
+                    None,
+                    Some(crate::i18n::fmt_service_error(lang, &err)),
+                ),
             }
             cx.notify();
         });
@@ -572,7 +603,12 @@ fn execute_confirmed_trash_action(
     cx: &mut Context<AppShell>,
 ) {
     if let TrashConfirmAction::MoveFamiliesToTrash { families } = action {
-        move_families_to_trash(shell, families, cx);
+        // A refresh can remove a column while the confirmation is open.
+        // Never apply consent to an unresolved or changed selection.
+        if shell.selected_trash_targets() == families {
+            move_families_to_trash(shell, families, cx);
+        }
+        cx.notify();
         return;
     }
     let Some(svc) = shell.service_arc() else {
@@ -642,6 +678,7 @@ pub fn render_library_switcher(shell: &AppShell, cx: &mut Context<AppShell>) -> 
     let mut container = v_flex().gap(px(SPACE_XS)).child(
         h_flex()
             .id("library-switcher-pill")
+            .test_support()
             .accessibility_id("library-switcher-pill")
             .aria_label(tr(lang, StrKey::SidebarLibraryLabel))
             .h(px(34.))
@@ -1105,6 +1142,7 @@ pub fn render_trash_confirm_dialog(
         )
         .confirm_label(confirm_label)
         .cancel_label(tr(lang, StrKey::CommonCancel))
+        .return_focus(Some(shell.browser_or_preview_focus().clone()))
         .danger(true)
         .on_confirm(move |_, cx| {
             let action = action_for_confirm.clone();

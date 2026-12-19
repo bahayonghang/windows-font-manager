@@ -19,13 +19,30 @@ use font_core::paths::normalize_path_key;
 
 use crate::service::ServiceError;
 
+/// A catalog selection carries primary Family names. Free-form lookups also
+/// accept localized names and file paths, including files outside the index.
+#[derive(Clone, Copy)]
+pub(crate) enum Targets<'a> {
+    Lookup(&'a [String]),
+    SelectedFamilies(&'a [String]),
+}
+
+impl<'a> Targets<'a> {
+    pub(crate) fn names(self) -> &'a [String] {
+        match self {
+            Self::Lookup(names) | Self::SelectedFamilies(names) => names,
+        }
+    }
+}
+
 /// Resolve user/CLI/Agent target strings (Family names, localized Family names, or file paths)
 /// into deduplicated [`ResolvedDbFace`] records using a read-only pool checkout, falling back
 /// to disk parsing for unindexed file paths outside any DB connection.
 pub(crate) fn resolve_targets(
     db: &StateDbPool,
-    raw_targets: &[String],
+    targets: Targets<'_>,
 ) -> Result<Vec<ResolvedDbFace>, ServiceError> {
+    let raw_targets = targets.names();
     if raw_targets.is_empty() {
         return Err(ServiceError::InvalidTarget(
             "at least one Family name or font file path is required".into(),
@@ -44,6 +61,9 @@ pub(crate) fn resolve_targets(
     }
 
     let db_matches: Vec<Vec<ResolvedDbFace>> = db.with_read(|conn| {
+        if let Targets::SelectedFamilies(_) = targets {
+            return Ok(conn.find_faces_for_families(&trimmed_targets)?);
+        }
         let mut out = Vec::with_capacity(trimmed_targets.len());
         for trimmed in &trimmed_targets {
             out.push(conn.find_faces_for_target(trimmed)?);
@@ -55,7 +75,16 @@ pub(crate) fn resolve_targets(
     let mut resolved = Vec::new();
 
     for (trimmed, mut matches) in trimmed_targets.into_iter().zip(db_matches) {
-        if matches.is_empty() {
+        // Check before deduplication, against the same rows that will be mutated.
+        // A vanished primary name must never fall through to a file path or alias.
+        if let Targets::SelectedFamilies(_) = targets {
+            if !matches.iter().any(|item| item.target.family == trimmed) {
+                return Err(ServiceError::TargetNotFound(trimmed.to_owned()));
+            }
+            if matches.iter().any(|item| item.target.family != trimmed) {
+                return Err(ServiceError::AmbiguousFamily(trimmed.to_owned()));
+            }
+        } else if matches.is_empty() {
             matches = resolve_unindexed_file_target(Path::new(trimmed))?;
         }
         if matches.is_empty() {
@@ -124,7 +153,7 @@ fn resolve_unindexed_file_target(path: &Path) -> Result<Vec<ResolvedDbFace>, Ser
 pub(crate) fn activate_fonts(
     db_pool: &StateDbPool,
     activator: &dyn FontActivator,
-    targets: &[String],
+    targets: Targets<'_>,
     mode: ActivationMode,
 ) -> Result<ActivationResult, ServiceError> {
     let resolved = resolve_targets(db_pool, targets)?;
@@ -228,10 +257,8 @@ pub(crate) fn activate_fonts(
 pub(crate) fn deactivate_fonts(
     db_pool: &StateDbPool,
     activator: &dyn FontActivator,
-    targets: &[String],
+    resolved: Vec<ResolvedDbFace>,
 ) -> Result<DeactivationResult, ServiceError> {
-    let resolved = resolve_targets(db_pool, targets)?;
-
     let persistent_keys: HashSet<String> = activator
         .list_active_persistent_paths()?
         .into_iter()

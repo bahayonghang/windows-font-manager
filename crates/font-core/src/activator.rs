@@ -1313,6 +1313,51 @@ impl StateDb {
             .ok()
             .map(|p| normalize_path_key(&p));
 
+        let mut matched = Vec::new();
+        self.visit_indexed_faces(|face, norm, localized| {
+            let path_matches =
+                norm == path_key || canonical_key.as_deref().is_some_and(|canon| canon == norm);
+            let family_matches = face.target.family.eq_ignore_ascii_case(trimmed)
+                || localized.is_some_and(|loc| loc.eq_ignore_ascii_case(trimmed));
+            if path_matches || family_matches {
+                matched.push(face);
+            }
+        })?;
+        Ok(matched)
+    }
+
+    /// Resolve all selected Family names in one pass. Keep results per input
+    /// so callers can reject aliases even when both Families are selected.
+    pub fn find_faces_for_families(
+        &self,
+        names: &[&str],
+    ) -> Result<Vec<Vec<ResolvedDbFace>>, DbError> {
+        let mut positions: HashMap<String, Vec<usize>> = HashMap::new();
+        for (index, name) in names.iter().enumerate() {
+            positions
+                .entry(name.trim().to_ascii_lowercase())
+                .or_default()
+                .push(index);
+        }
+        let mut matched = vec![Vec::new(); names.len()];
+        self.visit_indexed_faces(|face, _, localized| {
+            let family = face.target.family.as_str();
+            let alias = localized.filter(|name| !name.eq_ignore_ascii_case(family));
+            for name in std::iter::once(family).chain(alias) {
+                if let Some(indices) = positions.get(&name.to_ascii_lowercase()) {
+                    for &index in indices {
+                        matched[index].push(face.clone());
+                    }
+                }
+            }
+        })?;
+        Ok(matched)
+    }
+
+    fn visit_indexed_faces(
+        &self,
+        mut visit: impl FnMut(ResolvedDbFace, &str, Option<&str>),
+    ) -> Result<(), DbError> {
         let mut stmt = self.conn.prepare(
             "SELECT original_path, face_index, family, style, format, source, active, session_only,
                     normalized_path, localized_family
@@ -1351,20 +1396,11 @@ impl StateDb {
             ))
         })?;
 
-        let mut matched = Vec::new();
         for item in rows {
             let (face, norm, localized) = item?;
-            let path_matches =
-                norm == path_key || canonical_key.as_deref().is_some_and(|canon| canon == norm);
-            let family_matches = face.target.family.eq_ignore_ascii_case(trimmed)
-                || localized
-                    .as_deref()
-                    .is_some_and(|loc| loc.eq_ignore_ascii_case(trimmed));
-            if path_matches || family_matches {
-                matched.push(face);
-            }
+            visit(face, &norm, localized.as_deref());
         }
-        Ok(matched)
+        Ok(())
     }
 
     /// Record faces as active (persistent or session) in both `active_faces` and `faces`.

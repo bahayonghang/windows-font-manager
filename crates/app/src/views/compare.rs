@@ -5,12 +5,11 @@
 //! supports per-column Remove, a quick Add picker when `< 4` families are pinned, and 1-click
 //! "返回列表".
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, hash_map::Entry};
 
 use font_core::activator::ActivationMode;
 use font_core::curation::normalize_family_key;
 use font_core::export::FamilyDetail;
-use font_core::model::LanguagePref;
 use font_core::raster::{DEFAULT_CJK_PREVIEW_TEXT, DEFAULT_LATIN_PREVIEW_TEXT};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -45,8 +44,8 @@ pub struct CompareState {
     pub active: bool,
     pub families: Vec<String>,
     cached_details: HashMap<String, FamilyDetail>,
-    in_flight: HashSet<String>,
-    cache_gen: u64,
+    in_flight: HashMap<String, u64>,
+    next_request: u64,
 }
 
 impl CompareState {
@@ -60,28 +59,20 @@ impl CompareState {
     }
 
     pub fn toggle_family(&mut self, family: String) -> CompareToggleOutcome {
-        let key = normalize_family_key(&family);
-        if let Some(pos) = self
-            .families
-            .iter()
-            .position(|f| normalize_family_key(f) == key)
-        {
-            self.families.remove(pos);
-            self.cached_details.remove(&key);
-            self.in_flight.remove(&key);
+        if self.remove_family(&family) {
             return CompareToggleOutcome::Removed;
         }
-        if self.families.len() >= MAX_COMPARE_FAMILIES {
-            return CompareToggleOutcome::LimitReached;
-        }
-        self.families.push(family);
-        CompareToggleOutcome::Added
+        self.push_if_room(family)
     }
 
     pub fn add_family(&mut self, family: String) -> CompareToggleOutcome {
         if self.contains(&family) {
             return CompareToggleOutcome::Added;
         }
+        self.push_if_room(family)
+    }
+
+    fn push_if_room(&mut self, family: String) -> CompareToggleOutcome {
         if self.families.len() >= MAX_COMPARE_FAMILIES {
             return CompareToggleOutcome::LimitReached;
         }
@@ -107,26 +98,19 @@ impl CompareState {
 
     pub fn clear(&mut self) {
         self.families.clear();
-        self.cached_details.clear();
-        self.in_flight.clear();
+        self.invalidate_cache();
     }
 
     pub fn invalidate_cache(&mut self) {
-        self.cache_gen = self.cache_gen.wrapping_add(1);
         self.cached_details.clear();
         self.in_flight.clear();
     }
 
     /// Return already-cached [`FamilyDetail`] items in pinned order without querying SQLite.
-    pub fn cached_details_snapshot(&self) -> Vec<FamilyDetail> {
-        let mut resolved = Vec::with_capacity(self.families.len());
-        for fam in &self.families {
-            let key = normalize_family_key(fam);
-            if let Some(detail) = self.cached_details.get(&key) {
-                resolved.push(detail.clone());
-            }
-        }
-        resolved
+    pub(crate) fn cached_details(&self) -> impl Iterator<Item = &FamilyDetail> {
+        self.families
+            .iter()
+            .filter_map(|fam| self.cached_details.get(&normalize_family_key(fam)))
     }
 
     /// Claim asynchronous background detail fetches for any pinned families not yet cached.
@@ -134,24 +118,28 @@ impl CompareState {
         let mut missing = Vec::new();
         for fam in &self.families {
             let key = normalize_family_key(fam);
-            if !self.cached_details.contains_key(&key) && self.in_flight.insert(key) {
-                missing.push((self.cache_gen, fam.clone()));
+            if !self.cached_details.contains_key(&key)
+                && let Entry::Vacant(request) = self.in_flight.entry(key)
+            {
+                self.next_request = self.next_request.wrapping_add(1);
+                request.insert(self.next_request);
+                missing.push((self.next_request, fam.clone()));
             }
         }
         missing
     }
 
-    /// Apply asynchronously loaded [`FamilyDetail`] entries if `req_gen` matches `cache_gen`.
+    /// Invalidating or unpinning a column cancels its request, even across a re-add.
     pub fn apply_loaded_detail(
         &mut self,
         req_gen: u64,
         family_name: &str,
         detail: Option<FamilyDetail>,
     ) -> bool {
-        if req_gen != self.cache_gen {
+        let key = normalize_family_key(family_name);
+        if self.in_flight.get(&key) != Some(&req_gen) {
             return false;
         }
-        let key = normalize_family_key(family_name);
         self.in_flight.remove(&key);
         if let Some(d) = detail
             && self.contains(family_name)
@@ -200,7 +188,7 @@ pub fn render_compare_view(
             .detach();
         }
     }
-    let details = shell.compare_state.cached_details_snapshot();
+    let details: Vec<_> = shell.compare_state.cached_details().cloned().collect();
     let pinned_count = shell.compare_state.count();
     let preview_size = shell.preview_size();
     let dpi = window.scale_factor();
@@ -283,6 +271,7 @@ pub fn render_compare_view(
                     el.child(
                         div()
                             .id("compare-clear-all")
+                            .test_support()
                             .h(px(28.))
                             .px(px(SPACE_MD))
                             .flex()
@@ -346,6 +335,7 @@ pub fn render_compare_view(
             picker = picker.child(
                 div()
                     .id(("compare-quick-add", ix))
+                    .test_support()
                     .px(px(SPACE_SM))
                     .py(px(2.))
                     .rounded(px(RADIUS_CONTROL))
@@ -401,12 +391,12 @@ pub fn render_compare_view(
 
     for (ix, (detail, lookup)) in column_data.into_iter().enumerate() {
         columns = columns.child(render_compare_column(
+            shell,
             &detail,
             ix,
             slot_height,
             lookup,
             tnum.clone(),
-            lang,
             cx,
         ));
     }
@@ -449,14 +439,16 @@ fn resolve_compare_preview_text(shell: &AppShell, detail: &FamilyDetail) -> Stri
 }
 
 fn render_compare_column(
+    shell: &AppShell,
     detail: &FamilyDetail,
     idx: usize,
     slot_height: f32,
     lookup: PreviewLookup,
     tnum: FontFeatures,
-    lang: LanguagePref,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
+    let lang = shell.language();
+    let selected = shell.is_family_selected(&detail.family);
     let t = cx.global::<UiTheme>().tokens;
     let hover = t.hover.color();
     let remove_family = detail.family.clone();
@@ -525,6 +517,7 @@ fn render_compare_column(
                 .child(
                     div()
                         .id(("compare-col-remove", idx))
+                        .test_support()
                         .px(px(6.))
                         .py(px(2.))
                         .rounded(px(RADIUS_CONTROL))
@@ -560,6 +553,7 @@ fn render_compare_column(
                     let active = detail.is_active();
                     div()
                         .id(("compare-col-act", idx))
+                        .test_support()
                         .px(px(SPACE_SM))
                         .py(px(2.))
                         .rounded(px(RADIUS_CONTROL))
@@ -600,6 +594,7 @@ fn render_compare_column(
                 .child(
                     div()
                         .id(("compare-col-info", idx))
+                        .test_support()
                         .px(px(SPACE_SM))
                         .py(px(2.))
                         .rounded(px(RADIUS_CONTROL))
@@ -682,6 +677,7 @@ fn render_compare_column(
 
     v_flex()
         .id(("compare-col", idx))
+        .test_support()
         .flex_1()
         .min_w_0()
         .p(px(SPACE_LG))
@@ -689,7 +685,11 @@ fn render_compare_column(
         .rounded(px(RADIUS_CARD))
         .bg(t.card_bg.color())
         .border_1()
-        .border_color(t.border.color())
+        .border_color(if selected {
+            t.accent.color()
+        } else {
+            t.border.color()
+        })
         .child(header)
         .child(div().h(px(1.)).bg(t.divider.color()))
         .child(render_preview_slot(lookup, slot_height, lang, cx))

@@ -4,7 +4,7 @@
 //! Every overlay surface in this module:
 //! - Uses `ui.tokens.opaque()` (`alpha == 1.0`) so translucent backdrop artifacts never bleed through.
 //! - Uses a 1 px hairline border (`border_1().border_color(solid.border.color())`) and `.shadow_none()`.
-//! - Renders a `>= 3.0:1` keyboard focus ring (`solid.accent.color()`).
+//! - Renders a `>= 3.0:1` keyboard focus ring.
 //! - Supports `Esc` dismissal with deterministic focus return to the trigger element.
 //! - Honours `cx.reduce_motion()`.
 
@@ -32,6 +32,20 @@ pub fn restore_focus(return_focus: Option<&FocusHandle>, window: &mut Window, cx
     if let Some(handle) = return_focus {
         window.focus(handle, cx);
     }
+}
+
+/// GPUI synthesizes clicks for Enter/Space on a focused action. Reserve the
+/// focus border up front so traversing a dialog never shifts its content.
+pub fn dialog_action(id: impl Into<ElementId>, tokens: Tokens) -> Stateful<Div> {
+    // A dashed accent ring distinguishes focus from solid selection edges.
+    let ring = tokens.accent.color();
+    div()
+        .id(id)
+        .role(Role::Button)
+        .tab_index(0)
+        .border_1()
+        .border_color(crate::theme::clear())
+        .focus_visible(move |s| s.border_dashed().border_color(ring))
 }
 
 /// Base opaque, 1 px bordered, shadow-free surface shared by popovers, menus, and dialogs.
@@ -604,8 +618,8 @@ impl ContextMenu {
         self
     }
 
-    /// Handle a key event forwarded from the shell's capture phase (e.g. `Esc` layered close).
-    pub fn handle_key_from_shell(
+    /// The focused menu captures its own keys, including layered `Esc` dismissal.
+    fn handle_key(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
@@ -646,17 +660,18 @@ impl ContextMenu {
     }
 
     fn activate(&self, id: &SharedString, window: &mut Window, cx: &mut App) {
+        // Return focus before dispatch: an action can open a new focus scope.
+        self.dismiss(window, cx);
         if let Some(ref cb) = self.on_select {
             cb(id, window, cx);
         }
-        self.dismiss(window, cx);
     }
 
     fn jump_family(&self, family: &str, window: &mut Window, cx: &mut App) {
+        self.dismiss(window, cx);
         if let Some(ref cb) = self.on_jump_family {
             cb(family, window, cx);
         }
-        self.dismiss(window, cx);
     }
 }
 
@@ -865,6 +880,7 @@ impl Render for ContextMenu {
 
                         let row = h_flex()
                             .id(("ctx-menu-item", idx))
+                            .test_support()
                             .accessibility_id(id.clone())
                             .aria_label(label.clone())
                             .h(px(30.))
@@ -912,6 +928,7 @@ impl Render for ContextMenu {
 
         let panel = opaque_panel(self.id.clone(), solid)
             .accessibility_id("context-menu")
+            .occlude()
             .min_w(self.min_width)
             .max_w(px(340.))
             .p(px(SPACE_XS))
@@ -920,8 +937,8 @@ impl Render for ContextMenu {
             .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| {
                 this.dismiss(window, cx);
             }))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if this.handle_key_from_shell(event, window, cx) {
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.handle_key(event, window, cx) {
                     cx.stop_propagation();
                 }
             }))

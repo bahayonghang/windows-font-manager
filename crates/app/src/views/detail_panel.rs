@@ -1,8 +1,6 @@
-//! Resizable right-side **Detail Panel** drawer (`DESIGN.md`, `GLOSSARY.md`).
+//! In-window **Family** preview above the unchanged browser.
 //!
-//! Opens when clicking a **Family** (or Info trigger) and closes with `×` or `Esc`.
-//! Supports smooth left-edge dragging between `320 px` and `640 px` (double-click resets
-//! to `420 px`), multi-size waterfall **Specimen**, exact union `total_chars` / `cjk_chars`,
+//! Multi-size **Specimen**, exact union `total_chars` / `cjk_chars`,
 //! duplicate-name conflict danger banner, full **License verdict** evidence + manual override,
 //! expandable **Face** list, virtualized 6-column glyph grid (`uniform_list` + `enumerate_codepoints`),
 //! Family export (`.zip` / directory via `rfd`), and Tags / Note editing.
@@ -16,7 +14,9 @@ use font_core::export::{FaceDetail, FamilyDetail, enumerate_codepoints};
 use font_core::license::LicenseSource;
 use font_core::model::{FaceId, LanguagePref, LicenseVerdict, TagColorKey};
 use font_core::raster::{DEFAULT_CJK_PREVIEW_TEXT, DEFAULT_LATIN_PREVIEW_TEXT};
+use gpui_kit::base::FocusTrapElement;
 use gpui_kit::component::input::InputState;
+use gpui_kit::component::label::Label;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -24,8 +24,9 @@ use gpui_kit::*;
 use crate::i18n::{
     StrKey, fmt_detail_active_style, fmt_detail_conflicts_banner, fmt_detail_face_chars,
     fmt_detail_faces_heading, fmt_detail_glyphs_heading, fmt_detail_opentype_heading,
-    license_verdict_label, tr,
+    fmt_error_banner, license_verdict_label, tr,
 };
+use crate::overlays::{dialog_action, opaque_panel};
 use crate::preview_cache::{PreviewLookup, PreviewRequest, ink_channels_from_tint};
 use crate::shell::AppShell;
 use crate::theme::{
@@ -34,26 +35,10 @@ use crate::theme::{
 use crate::views::collections::{render_note_editor_row, render_rating_stars};
 use crate::views::{render_license_chip, render_preview_slot};
 
-/// Minimum resizable drawer width in logical pixels.
-pub const MIN_DETAIL_WIDTH: f32 = 320.0;
-/// Maximum resizable drawer width in logical pixels.
-pub const MAX_DETAIL_WIDTH: f32 = 640.0;
-/// Default drawer width (also restored on resize-handle double-click).
-pub const DEFAULT_DETAIL_WIDTH: f32 = 420.0;
 /// Fixed waterfall Specimen sizes rendered inside the Detail Panel.
 pub const WATERFALL_SIZES: [f32; 5] = [14.0, 20.0, 28.0, 40.0, 56.0];
 /// Columns per virtualized row in the on-demand glyph grid.
 pub const GLYPHS_PER_ROW: usize = 6;
-
-/// Clamp a proposed drawer width into `[MIN_DETAIL_WIDTH, MAX_DETAIL_WIDTH]`.
-pub fn clamp_detail_width(width: f32) -> f32 {
-    width.clamp(MIN_DETAIL_WIDTH, MAX_DETAIL_WIDTH)
-}
-
-/// Compute updated drawer width from a left-edge drag delta (`start_x - current_x`).
-pub fn resized_detail_width(start_x: f32, start_width: f32, current_x: f32) -> f32 {
-    clamp_detail_width(start_width + (start_x - current_x))
-}
 
 /// Outcome of applying an asynchronous `get_family_detail` response against [`DetailLoadCoordinator`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +56,8 @@ pub enum DetailApplyOutcome {
 pub struct DetailLoadCoordinator {
     pub open_family: Option<String>,
     pub detail: Option<FamilyDetail>,
+    // Retain Face identity and the draft for a partial move, never its controls.
+    pub moved_file: bool,
     pub loading: bool,
     pub generation: u64,
     pub selected_face_idx: usize,
@@ -91,24 +78,23 @@ impl DetailLoadCoordinator {
         self.open_family = Some(family.to_owned());
         self.loading = true;
         if switching_family {
+            self.moved_file = false;
             self.detail = None;
             self.selected_face_idx = 0;
         }
         (self.generation, switching_family)
     }
 
-    /// Start an in-place refresh of the currently open family without clearing `detail`.
-    pub fn begin_refresh(&mut self) -> Option<(u64, String)> {
-        let open_name = self.open_family.clone()?;
+    /// The next catalog decides whether to refresh or dismiss this preview.
+    pub fn invalidate_load(&mut self) {
         self.generation = self.generation.wrapping_add(1);
-        self.loading = true;
-        Some((self.generation, open_name))
     }
 
-    /// Cancel any in-flight load and close the Detail Panel.
+    /// Cancel any in-flight load and close the preview.
     pub fn close(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
+        self.invalidate_load();
         self.open_family = None;
+        self.moved_file = false;
         self.detail = None;
         self.loading = false;
     }
@@ -117,7 +103,6 @@ impl DetailLoadCoordinator {
     pub fn apply_open_result(
         &mut self,
         req_gen: u64,
-        switching_family: bool,
         res: Result<FamilyDetail, String>,
     ) -> DetailApplyOutcome {
         if req_gen != self.generation {
@@ -126,68 +111,47 @@ impl DetailLoadCoordinator {
         self.loading = false;
         match res {
             Ok(detail) => {
-                let note_to_sync = if switching_family {
-                    let sample_idx = detail
-                        .sample_face_id()
-                        .and_then(|sid| detail.faces.iter().position(|f| &f.id == sid))
-                        .unwrap_or(0);
-                    self.selected_face_idx = sample_idx;
-                    Some(detail.curation.note.clone().unwrap_or_default())
-                } else {
-                    if self.selected_face_idx >= detail.faces.len() {
-                        self.selected_face_idx = 0;
-                    }
-                    None
-                };
+                // A catalog refresh can supersede the initial request before
+                // the first detail arrives. Initialize the editor once, then
+                // leave the user's draft alone on subsequent refreshes.
+                let note_to_sync = self
+                    .detail
+                    .is_none()
+                    .then(|| detail.curation.note.clone().unwrap_or_default());
+                // A rescan can insert another weight ahead of the selected Face.
+                let position = |id: &FaceId| detail.faces.iter().position(|face| &face.id == id);
+                self.selected_face_idx = self
+                    .detail
+                    .as_ref()
+                    .and_then(|old| old.faces.get(self.selected_face_idx))
+                    .and_then(|face| position(&face.id))
+                    .or_else(|| detail.sample_face_id().and_then(position))
+                    .unwrap_or(0);
+                self.moved_file = false;
                 self.open_family = Some(detail.family.clone());
                 self.detail = Some(detail);
                 DetailApplyOutcome::Applied { note_to_sync }
             }
-            Err(err) => {
-                if self.detail.is_none() {
-                    self.open_family = None;
-                }
-                DetailApplyOutcome::Failed(err)
-            }
+            // The shell must still see the open session to release its shortcuts and focus.
+            Err(err) => DetailApplyOutcome::Failed(err),
         }
-    }
-
-    /// Apply an arriving `refresh_open_detail` result if and only if `req_gen == self.generation`.
-    pub fn apply_refresh_result(
-        &mut self,
-        req_gen: u64,
-        res: Result<FamilyDetail, String>,
-    ) -> bool {
-        if req_gen != self.generation {
-            return false;
-        }
-        self.loading = false;
-        match res {
-            Ok(detail) => {
-                if self.selected_face_idx >= detail.faces.len() {
-                    self.selected_face_idx = 0;
-                }
-                self.open_family = Some(detail.family.clone());
-                self.detail = Some(detail);
-            }
-            Err(_) => {
-                self.open_family = None;
-                self.detail = None;
-            }
-        }
-        true
     }
 }
 
-/// Self-contained UI state for the resizable right Detail Panel.
+/// UI state shared by the loading and loaded preview.
 pub struct DetailPanelState {
     pub load: DetailLoadCoordinator,
-    pub width: f32,
-    pub resize_drag: Option<(f32, f32)>,
+    pub session: u64,
+    pub focus: FocusHandle,
+    scroll: ScrollHandle,
+    actions_focus: FocusHandle,
+    note_focus: FocusHandle,
     pub faces_expanded: bool,
     pub glyphs_expanded: bool,
     pub note_input: Entity<InputState>,
     pub exporting: bool,
+    pub notice: Option<String>,
+    pub error: Option<String>,
 }
 
 impl Deref for DetailPanelState {
@@ -209,14 +173,49 @@ impl DetailPanelState {
         let note_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(lang, StrKey::DetailNotePlaceholder))
         });
+        // Session activation and catalog refreshes can remove a focused control.
+        // Restore focus only when its surviving ancestor belongs to this preview.
+        cx.on_focus_lost(window, |shell, window, cx| {
+            if let Some(target) = window.focus_lost_restore_target(cx)
+                && shell.detail_state.focus.contains(&target, window)
+            {
+                window.focus(&target, cx);
+                // Focus changes in this listener do not schedule a repaint.
+                window.defer(cx, |window, _| window.refresh());
+            }
+        })
+        .detach();
+        // The editable row and the action strip are at opposite ends of the
+        // scroll area. Keep them in view when Tab wraps past the pinned header.
+        let actions_focus = cx.focus_handle();
+        let note_focus = cx.focus_handle();
+        cx.on_focus_in(&actions_focus, window, |shell, window, cx| {
+            if window.last_input_was_keyboard() {
+                shell.detail_state.scroll.set_offset(Point::default());
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.on_focus_in(&note_focus, window, |shell, window, cx| {
+            if window.last_input_was_keyboard() {
+                shell.detail_state.scroll.scroll_to_bottom();
+                cx.notify();
+            }
+        })
+        .detach();
         Self {
             load: DetailLoadCoordinator::default(),
-            width: DEFAULT_DETAIL_WIDTH,
-            resize_drag: None,
+            session: 0,
+            actions_focus,
+            note_focus,
+            focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
             faces_expanded: true,
             glyphs_expanded: true,
             note_input,
             exporting: false,
+            notice: None,
+            error: None,
         }
     }
 
@@ -246,21 +245,46 @@ impl DetailPanelState {
     }
 }
 
-/// Open (or refresh) the right Detail Panel for `family` asynchronously off the UI thread.
+/// Open (or refresh) the preview for `family` asynchronously off the UI thread.
 pub fn open_detail_for_family(
     shell: &mut AppShell,
     family: &str,
     window: &mut Window,
     cx: &mut Context<AppShell>,
 ) {
+    load_detail(shell, family, cx);
+    if shell.detail_state.is_open() {
+        window.focus(&shell.detail_state.focus, cx);
+    }
+}
+
+/// Reload the open Family without taking focus from an editor or higher overlay.
+pub fn refresh_open_detail(shell: &mut AppShell, cx: &mut Context<AppShell>) {
+    if let Some(family) = shell.detail_state.open_family.clone() {
+        load_detail(shell, &family, cx);
+    }
+}
+
+fn load_detail(shell: &mut AppShell, family: &str, cx: &mut Context<AppShell>) {
     let Some(svc) = shell.service_arc() else {
         return;
     };
     let (req_gen, switching_family) = shell.detail_state.begin_open(family);
-    let target_family = family.to_owned();
+    if switching_family {
+        shell.detail_state.session = req_gen;
+        shell.detail_state.scroll = ScrollHandle::new();
+        shell.detail_state.notice = None;
+        shell.detail_state.error = None;
+    }
     cx.notify();
-
-    cx.spawn_in(window, async move |this, cx| {
+    // A still-visible card may have lost its last Face in a just-moved TTC.
+    // The pending catalog will resume or dismiss this preview.
+    if let Some(trash) = &shell.pending_trash {
+        shell.detail_state.moved_file = trash.moved_families.contains(family);
+        return;
+    }
+    let target_family = family.to_owned();
+    cx.spawn(async move |this, cx| {
         let res = cx
             .background_executor()
             .spawn(async move {
@@ -270,10 +294,7 @@ pub fn open_detail_for_family(
             .await;
 
         let _ = this.update_in(cx, |shell, window, cx| {
-            match shell
-                .detail_state
-                .apply_open_result(req_gen, switching_family, res)
-            {
+            match shell.detail_state.apply_open_result(req_gen, res) {
                 DetailApplyOutcome::StaleDiscarded => {}
                 DetailApplyOutcome::Applied { note_to_sync } => {
                     if let Some(note_val) = note_to_sync {
@@ -285,36 +306,8 @@ pub fn open_detail_for_family(
                     cx.notify();
                 }
                 DetailApplyOutcome::Failed(err) => {
-                    shell.set_error(Some(err));
-                    cx.notify();
+                    shell.dismiss_unavailable_preview(Some(err), window, cx);
                 }
-            }
-        });
-    })
-    .detach();
-}
-
-/// Reload the currently open Detail Panel asynchronously without resetting scroll/input unless removed.
-pub fn refresh_open_detail(shell: &mut AppShell, cx: &mut Context<AppShell>) {
-    let Some(svc) = shell.service_arc() else {
-        return;
-    };
-    let Some((req_gen, open_name)) = shell.detail_state.begin_refresh() else {
-        return;
-    };
-
-    cx.spawn(async move |this, cx| {
-        let res = cx
-            .background_executor()
-            .spawn(async move {
-                svc.get_family_detail(&open_name, true)
-                    .map_err(|e| e.to_string())
-            })
-            .await;
-
-        let _ = this.update(cx, |shell, cx| {
-            if shell.detail_state.apply_refresh_result(req_gen, res) {
-                cx.notify();
             }
         });
     })
@@ -328,12 +321,15 @@ pub fn trigger_export_family_dialog(
     as_zip: bool,
     cx: &mut Context<AppShell>,
 ) {
-    if shell.detail_state.exporting {
+    // Keyboard regression tests must never open an OS picker, even if the
+    // tab order changes and Enter lands on Export instead of a Face.
+    if cx.is_test() || shell.detail_state.exporting {
         return;
     }
     let Some(svc) = shell.service_arc() else {
         return;
     };
+    let owner = shell.feedback_owner();
     shell.detail_state.exporting = true;
     cx.notify();
 
@@ -406,12 +402,9 @@ pub fn trigger_export_family_dialog(
                             )
                         }
                     };
-                    shell.set_notice(Some(msg));
-                    shell.set_error(None);
+                    shell.report_feedback(owner, Some(msg), None);
                 }
-                Err(err) => {
-                    shell.set_error(Some(err.to_string()));
-                }
+                Err(err) => shell.report_feedback(owner, None, Some(err.to_string())),
             }
             cx.notify();
         });
@@ -456,22 +449,153 @@ fn format_file_size(bytes: u64) -> String {
     }
 }
 
-/// Render the resizable right-side Detail Panel when a Family is open (or loading).
-pub fn render_detail_panel(
+/// Keep one fixed header and the same footprint through loading and display.
+pub fn render_detail_modal(
     shell: &mut AppShell,
-    window: &Window,
+    window: &mut Window,
     cx: &mut Context<AppShell>,
 ) -> Option<AnyElement> {
-    let width = shell.detail_state.width;
-    let resizing = shell.detail_state.resize_drag.is_some();
-    let lang = shell.language();
-
-    let Some(detail) = shell.detail_state.detail.clone() else {
-        let open_name = shell.detail_state.open_family.clone()?;
-        return Some(render_loading_detail_panel(
-            open_name, width, resizing, lang, cx,
-        ));
+    let family = shell.detail_state.open_family.clone()?;
+    let t = cx.global::<UiTheme>().tokens;
+    let viewport = window.viewport_size();
+    let width = (f32::from(viewport.width) - 2.0 * theme::SPACE_XL).min(theme::PREVIEW_MAX_WIDTH);
+    let height =
+        (f32::from(viewport.height) - 2.0 * theme::SPACE_XL).min(theme::PREVIEW_MAX_HEIGHT);
+    let detail = shell
+        .detail_state
+        .detail
+        .as_ref()
+        .filter(|_| !shell.detail_state.moved_file)
+        .cloned();
+    let title = render_title(
+        family.clone(),
+        detail.as_ref().and_then(|d| d.localized_family.clone()),
+        shell.language(),
+        cx,
+    );
+    let body = if let Some(detail) = detail {
+        render_detail_body(shell, &detail, width, window, cx)
+    } else {
+        v_flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .type_body()
+            .text_color(t.muted.color())
+            .child(tr(shell.language(), StrKey::DetailLoading))
+            .into_any_element()
     };
+    let error = shell.last_error();
+    let notice = shell.last_notice();
+    let role = if error.is_some() {
+        Role::Alert
+    } else {
+        Role::Status
+    };
+    let panel = opaque_panel("family-preview", t)
+        .occlude()
+        .role(Role::Dialog)
+        .aria_label(family)
+        .flex()
+        .flex_col()
+        .w(px(width))
+        .h(px(height))
+        .overflow_hidden()
+        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            let state = &this.detail_state;
+            if state.note_input.focus_handle(cx).is_focused(window) {
+                return;
+            }
+            let page = state.scroll.bounds().size.height;
+            let y = state.scroll.offset().y;
+            let bottom = -state.scroll.max_offset().y;
+            let target = match event.keystroke.key.as_str() {
+                "home" => px(0.),
+                "end" => bottom,
+                "pageup" => y + page,
+                "pagedown" => y - page,
+                "up" => y + px(theme::SPACE_XL),
+                "down" => y - px(theme::SPACE_XL),
+                _ => return,
+            };
+            state
+                .scroll
+                .set_offset(point(px(0.), target.clamp(bottom, px(0.))));
+            cx.stop_propagation();
+            cx.notify();
+        }))
+        .child(title)
+        .when(error.is_some() || notice.is_some(), |panel| {
+            // Keep failures in sight even when the specimen is scrolled to
+            // the note editor. A long path cannot push the body off screen.
+            panel.child(
+                v_flex()
+                    .id("preview-feedback")
+                    .font_features(theme::tnum_features())
+                    .role(role)
+                    .flex_shrink_0()
+                    .max_h(px(height / 4.))
+                    .overflow_y_scroll()
+                    .px(px(SPACE_LG))
+                    .pb(px(SPACE_SM))
+                    .when_some(error, |el, err| {
+                        el.child(
+                            Label::new(fmt_error_banner(shell.language(), err))
+                                .flex_shrink_0()
+                                .type_meta()
+                                .text_color(t.danger.color()),
+                        )
+                    })
+                    .when_some(notice, |el, msg| {
+                        el.child(
+                            Label::new(msg.to_owned())
+                                .flex_shrink_0()
+                                .type_meta()
+                                .text_color(t.accent_text.color()),
+                        )
+                    }),
+            )
+        })
+        .child(div().h(px(1.)).flex_shrink_0().bg(t.divider.color()))
+        .child(body)
+        .test_support()
+        .tab_group()
+        .focus_trap("preview-scope", &shell.detail_state.focus);
+    Some(
+        div()
+            .id("preview-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .occlude()
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, _| {
+                        window.paint_quad(fill(bounds, theme::dimming_mask(t.mode).color()));
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                this.close_detail_panel(window, cx);
+            }))
+            .child(panel)
+            .into_any_element(),
+    )
+}
+
+fn render_detail_body(
+    shell: &mut AppShell,
+    detail: &FamilyDetail,
+    width: f32,
+    window: &mut Window,
+    cx: &mut Context<AppShell>,
+) -> AnyElement {
     let selected_face_idx = shell.detail_state.selected_face_idx;
     let faces_expanded = shell.detail_state.faces_expanded;
     let glyphs_expanded = shell.detail_state.glyphs_expanded;
@@ -479,16 +603,17 @@ pub fn render_detail_panel(
     let exporting = shell.detail_state.exporting;
     let all_tags = shell.all_tags().to_vec();
     let in_compare = shell.is_in_compare(&detail.family);
-    let preview_text = resolve_detail_preview_text(shell, &detail);
+    let preview_text = resolve_detail_preview_text(shell, detail);
     let lang = shell.language();
 
     let t = cx.global::<UiTheme>().tokens;
     let dpi = window.scale_factor();
     let ink_channels = ink_channels_from_tint(t.ink);
-    let max_preview_w = (width - 96.0).clamp(180.0, 560.0) as u32;
+    let max_preview_w =
+        (width - 2.0 * SPACE_LG - SPACE_SM - theme::PREVIEW_SIZE_LABEL_WIDTH - 2.0).max(1.0) as u32;
 
     // Pre-fetch waterfall previews from PreviewCache (needs &mut shell).
-    let active_face_id = shell.detail_state.active_face_id(&detail);
+    let active_face_id = shell.detail_state.active_face_id(detail);
     let mut waterfall_rows = Vec::with_capacity(WATERFALL_SIZES.len());
     for size_px in WATERFALL_SIZES {
         let slot_height = (size_px * 1.45 + 10.0).clamp(28.0, 96.0);
@@ -504,176 +629,75 @@ pub fn render_detail_panel(
         waterfall_rows.push((size_px, slot_height, lookup));
     }
 
-    let handle = render_resize_handle(resizing, cx);
-    let header = render_header(&detail, in_compare, exporting, lang, cx);
-
     let mut body = v_flex()
-        .id("detail-panel-scroll")
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
+        .flex_shrink_0()
+        .child(
+            div()
+                .id("preview-actions")
+                .track_focus(&shell.detail_state.actions_focus)
+                .child(render_actions(detail, in_compare, exporting, lang, cx)),
+        )
         .px(px(SPACE_LG))
         .py(px(SPACE_MD))
         .gap(px(SPACE_LG));
 
     if !detail.duplicate_conflicts.is_empty() {
-        body = body.child(render_duplicate_conflict_banner(&detail, lang, cx));
+        body = body.child(render_duplicate_conflict_banner(detail, lang, cx));
     }
 
     body = body
         .child(render_waterfall_section(
-            &detail,
+            detail,
             selected_face_idx,
             waterfall_rows,
             lang,
             cx,
         ))
         .child(div().h(px(1.)).bg(t.divider.color()))
-        .child(render_metadata_section(
-            &detail,
+        .child(render_metadata_section(detail, selected_face_idx, lang, cx))
+        .child(div().h(px(1.)).bg(t.divider.color()))
+        .child(render_license_section(
+            detail,
             selected_face_idx,
             lang,
+            window,
             cx,
         ))
         .child(div().h(px(1.)).bg(t.divider.color()))
-        .child(render_license_section(&detail, selected_face_idx, lang, cx))
-        .child(div().h(px(1.)).bg(t.divider.color()))
         .child(render_faces_section(
-            &detail,
+            detail,
             selected_face_idx,
             faces_expanded,
             lang,
+            window,
             cx,
         ))
         .child(div().h(px(1.)).bg(t.divider.color()))
         .child(render_glyph_grid_section(
-            &detail,
+            detail,
             glyphs_expanded,
             lang,
+            window,
             cx,
         ))
         .child(div().h(px(1.)).bg(t.divider.color()))
         .child(render_curation_section(
-            &detail,
+            detail,
             &all_tags,
             &note_input,
+            &shell.detail_state.note_focus,
             lang,
+            window,
             cx,
         ));
 
-    let drawer = h_flex()
-        .id("detail-panel-drawer")
-        .w(px(width))
-        .h_full()
-        .flex_shrink_0()
-        .bg(t.bar_bg.color())
-        .border_l_1()
-        .border_color(if resizing {
-            t.accent.color()
-        } else {
-            t.border.color()
-        })
-        .shadow_none()
-        .child(handle)
-        .child(
-            v_flex()
-                .flex_1()
-                .h_full()
-                .min_w_0()
-                .child(header)
-                .child(div().h(px(1.)).bg(t.divider.color()))
-                .child(body),
-        );
-
-    Some(drawer.into_any_element())
-}
-
-fn render_loading_detail_panel(
-    family_name: String,
-    width: f32,
-    resizing: bool,
-    lang: LanguagePref,
-    cx: &mut Context<AppShell>,
-) -> AnyElement {
-    let t = cx.global::<UiTheme>().tokens;
-    let hover = t.hover.color();
-    let handle = render_resize_handle(resizing, cx);
-
-    let header = h_flex()
-        .id("detail-panel-header")
-        .px(px(SPACE_LG))
-        .py(px(SPACE_MD))
-        .items_center()
-        .justify_between()
-        .gap(px(SPACE_SM))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .type_title()
-                .text_color(t.ink.color())
-                .child(family_name),
-        )
-        .child(
-            div()
-                .id("detail-close-btn")
-                .w(px(26.))
-                .h(px(26.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .flex_shrink_0()
-                .rounded(px(RADIUS_CONTROL))
-                .type_body()
-                .text_color(t.muted.color())
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.close_detail_panel(cx);
-                }))
-                .child("×"),
-        );
-
-    let body = v_flex()
-        .id("detail-panel-loading")
+    div()
+        .id("detail-panel-scroll")
+        .track_scroll(&shell.detail_state.scroll)
         .flex_1()
         .min_h_0()
-        .items_center()
-        .justify_center()
-        .px(px(SPACE_LG))
-        .child(
-            div()
-                .type_body()
-                .text_color(t.muted.color())
-                .child(tr(lang, StrKey::DetailLoading)),
-        );
-
-    h_flex()
-        .id("detail-panel-drawer")
-        .w(px(width))
-        .h_full()
-        .flex_shrink_0()
-        .bg(t.bar_bg.color())
-        .border_l_1()
-        .border_color(if resizing {
-            t.accent.color()
-        } else {
-            t.border.color()
-        })
-        .shadow_none()
-        .child(handle)
-        .child(
-            v_flex()
-                .flex_1()
-                .h_full()
-                .min_w_0()
-                .child(header)
-                .child(div().h(px(1.)).bg(t.divider.color()))
-                .child(body),
-        )
+        .overflow_y_scroll()
+        .child(body)
         .into_any_element()
 }
 
@@ -689,52 +713,31 @@ fn resolve_detail_preview_text(shell: &AppShell, detail: &FamilyDetail) -> Strin
     }
 }
 
-fn render_resize_handle(resizing: bool, cx: &mut Context<AppShell>) -> impl IntoElement + use<> {
-    let t = cx.global::<UiTheme>().tokens;
-    let accent = t.accent.color();
-    let hover = t.hover.color();
-
-    div()
-        .id("detail-resize-handle")
-        .w(px(6.))
-        .h_full()
-        .flex_shrink_0()
-        .cursor_col_resize()
-        .when(resizing, |el| el.bg(accent))
-        .when(!resizing, |el| el.hover(move |s| s.bg(hover)))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                cx.stop_propagation();
-                if event.click_count >= 2 {
-                    this.reset_detail_width(cx);
-                } else {
-                    this.begin_detail_resize(f32::from(event.position.x), cx);
-                }
-            }),
-        )
-}
-
-fn render_header(
-    detail: &FamilyDetail,
-    in_compare: bool,
-    exporting: bool,
+fn render_title(
+    family: String,
+    localized: Option<String>,
     lang: LanguagePref,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement + use<> {
-    let t = cx.global::<UiTheme>().tokens;
+    let t = cx.global::<UiTheme>().tokens.opaque();
     let hover = t.hover.color();
-    let star_fg = t.tag_tint(TagColorKey::Amber).fg.color();
-
-    let ctx_family = detail.family.clone();
-    let fav_family = detail.family.clone();
-    let fav_on = detail.curation.favorite;
-    let cmp_family = detail.family.clone();
-    let zip_family = detail.family.clone();
-    let dir_family = detail.family.clone();
-
-    let title_row = h_flex()
-        .items_start()
+    let ctx_family = family.clone();
+    h_flex()
+        .id("detail-panel-header")
+        .test_support()
+        .flex_shrink_0()
+        .px(px(SPACE_LG))
+        .py(px(SPACE_MD))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                if !this.detail_state.moved_file {
+                    this.open_family_context_menu(ctx_family.clone(), ev.position, window, cx);
+                }
+            }),
+        )
+        .items_center()
         .justify_between()
         .gap(px(SPACE_SM))
         .child(
@@ -750,9 +753,9 @@ fn render_header(
                         .text_ellipsis()
                         .type_title()
                         .text_color(t.ink.color())
-                        .child(detail.family.clone()),
+                        .child(family),
                 )
-                .when_some(detail.localized_family.clone(), |el, loc| {
+                .when_some(localized, |el, loc| {
                     el.child(
                         div()
                             .w_full()
@@ -766,8 +769,9 @@ fn render_header(
                 }),
         )
         .child(
-            div()
-                .id("detail-close-btn")
+            dialog_action("detail-close-btn", t)
+                .aria_label(tr(lang, StrKey::DetailClose))
+                .test_support()
                 .w(px(26.))
                 .h(px(26.))
                 .flex()
@@ -779,19 +783,33 @@ fn render_header(
                 .text_color(t.muted.color())
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.close_detail_panel(cx);
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.close_detail_panel(window, cx);
                 }))
                 .child("×"),
-        );
+        )
+}
 
+fn render_actions(
+    detail: &FamilyDetail,
+    in_compare: bool,
+    exporting: bool,
+    lang: LanguagePref,
+    cx: &mut Context<AppShell>,
+) -> impl IntoElement + use<> {
+    let t = cx.global::<UiTheme>().tokens;
+    let hover = t.hover.color();
+    let star_fg = t.tag_tint(TagColorKey::Amber).fg.color();
+    let fav_family = detail.family.clone();
+    let fav_on = detail.curation.favorite;
+    let cmp_family = detail.family.clone();
     let mut actions = h_flex()
         .flex_wrap()
         .gap(px(SPACE_XS))
         .items_center()
         .child(
-            div()
-                .id("detail-fav-btn")
+            dialog_action("detail-fav-btn", t)
+                .test_support()
                 .px(px(SPACE_SM))
                 .py(px(2.))
                 .rounded(px(RADIUS_CONTROL))
@@ -835,8 +853,8 @@ fn render_header(
         let active = detail.is_active();
         let act_family = detail.family.clone();
         actions = actions.child(
-            div()
-                .id("detail-act-toggle")
+            dialog_action("detail-act-toggle", t)
+                .test_support()
                 .px(px(SPACE_SM))
                 .py(px(2.))
                 .rounded(px(RADIUS_CONTROL))
@@ -876,8 +894,8 @@ fn render_header(
         if !active {
             let sess_family = detail.family.clone();
             actions = actions.child(
-                div()
-                    .id("detail-session-toggle")
+                dialog_action("detail-session-toggle", t)
+                    .test_support()
                     .px(px(SPACE_SM))
                     .py(px(2.))
                     .rounded(px(RADIUS_CONTROL))
@@ -901,10 +919,36 @@ fn render_header(
         }
     }
 
-    actions = actions
+    let export_action = |id: &'static str, label, as_zip| {
+        let family = detail.family.clone();
+        dialog_action(id, t)
+            .test_support()
+            .tab_stop(!exporting)
+            .px(px(SPACE_SM))
+            .py(px(SPACE_XS / 2.))
+            .rounded(px(RADIUS_CONTROL))
+            .bg(t.tile_bg.color())
+            .border_1()
+            .border_color(t.border.color())
+            .type_meta()
+            .text_color(if exporting {
+                t.muted.color()
+            } else {
+                t.ink.color()
+            })
+            .when(!exporting, |el| {
+                el.cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        trigger_export_family_dialog(this, family.clone(), as_zip, cx);
+                    }))
+            })
+            .child(tr(lang, label))
+    };
+    actions
         .child(
-            div()
-                .id("detail-compare-toggle")
+            dialog_action("detail-compare-toggle", t)
+                .test_support()
                 .px(px(SPACE_SM))
                 .py(px(2.))
                 .rounded(px(RADIUS_CONTROL))
@@ -936,73 +980,20 @@ fn render_header(
                     tr(lang, StrKey::DetailCompareAdd)
                 }),
         )
-        .child(
-            div()
-                .id("detail-export-zip")
-                .px(px(SPACE_SM))
-                .py(px(2.))
-                .rounded(px(RADIUS_CONTROL))
-                .bg(t.tile_bg.color())
-                .border_1()
-                .border_color(t.border.color())
-                .type_meta()
-                .text_color(if exporting {
-                    t.muted.color()
-                } else {
-                    t.ink.color()
-                })
-                .when(!exporting, |el| {
-                    el.cursor_pointer()
-                        .hover(move |s| s.bg(hover))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            trigger_export_family_dialog(this, zip_family.clone(), true, cx);
-                        }))
-                })
-                .child(if exporting {
-                    tr(lang, StrKey::DetailExporting)
-                } else {
-                    tr(lang, StrKey::DetailExportZip)
-                }),
-        )
-        .child(
-            div()
-                .id("detail-export-dir")
-                .px(px(SPACE_SM))
-                .py(px(2.))
-                .rounded(px(RADIUS_CONTROL))
-                .bg(t.tile_bg.color())
-                .border_1()
-                .border_color(t.border.color())
-                .type_meta()
-                .text_color(if exporting {
-                    t.muted.color()
-                } else {
-                    t.ink.color()
-                })
-                .when(!exporting, |el| {
-                    el.cursor_pointer()
-                        .hover(move |s| s.bg(hover))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            trigger_export_family_dialog(this, dir_family.clone(), false, cx);
-                        }))
-                })
-                .child(tr(lang, StrKey::DetailExportDir)),
-        );
-
-    v_flex()
-        .id("detail-panel-header")
-        .px(px(SPACE_LG))
-        .py(px(SPACE_MD))
-        .gap(px(SPACE_SM))
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                this.open_family_context_menu(ctx_family.clone(), ev.position, window, cx);
-            }),
-        )
-        .child(title_row)
-        .child(actions)
+        .child(export_action(
+            "detail-export-zip",
+            if exporting {
+                StrKey::DetailExporting
+            } else {
+                StrKey::DetailExportZip
+            },
+            true,
+        ))
+        .child(export_action(
+            "detail-export-dir",
+            StrKey::DetailExportDir,
+            false,
+        ))
 }
 
 fn render_duplicate_conflict_banner(
@@ -1010,10 +1001,12 @@ fn render_duplicate_conflict_banner(
     lang: LanguagePref,
     cx: &App,
 ) -> impl IntoElement {
-    let t = cx.global::<UiTheme>().tokens;
+    let t = cx.global::<UiTheme>().tokens.opaque();
     let danger = t.danger_badge();
 
     let mut banner = v_flex()
+        .id("detail-conflicts")
+        .test_support()
         .p(px(SPACE_MD))
         .gap(px(SPACE_XS))
         .rounded(px(RADIUS_CARD))
@@ -1025,6 +1018,7 @@ fn render_duplicate_conflict_banner(
             div()
                 .type_body()
                 .font_weight(FontWeight::SEMIBOLD)
+                .font_features(theme::tnum_features())
                 .text_color(danger.fg.color())
                 .child(fmt_detail_conflicts_banner(
                     lang,
@@ -1096,19 +1090,21 @@ fn render_waterfall_section(
                 .items_center()
                 .child(
                     div()
-                        .w(px(40.))
+                        .w(px(theme::PREVIEW_SIZE_LABEL_WIDTH))
                         .flex_shrink_0()
                         .type_meta()
                         .font_features(tnum.clone())
                         .text_color(t.muted.color())
                         .child(format!("{} px", size_px.round() as u32)),
                 )
-                .child(div().flex_1().min_w_0().child(render_preview_slot(
-                    lookup,
-                    slot_height,
-                    lang,
-                    cx,
-                ))),
+                .child(
+                    div()
+                        .id(("specimen-line", size_px as usize))
+                        .test_support()
+                        .flex_1()
+                        .min_w_0()
+                        .child(render_preview_slot(lookup, slot_height, lang, cx)),
+                ),
         );
     }
 
@@ -1332,10 +1328,53 @@ fn kv_row(label: &str, value: &str, mono: bool, t: theme::Tokens) -> Div {
         .child(val_el)
 }
 
+/// Reveal a keyboard-focused action inside the long preview, including individual
+/// rows in Families too large to fit on one page. The keyed subscription expires
+/// with its row; mouse clicks and subsequent manual scrolling never snap back.
+fn scrollable_action(
+    id: impl Into<ElementId>,
+    window: &mut Window,
+    cx: &mut Context<AppShell>,
+) -> Stateful<Div> {
+    let id = id.into();
+    let shell = cx.weak_entity();
+    let state = window.use_keyed_state(id.clone(), cx, |window, cx| {
+        let focus = cx.focus_handle().tab_stop(true);
+        let row = ScrollHandle::new();
+        let tracked = row.clone();
+        let subscription = cx.on_focus_in(&focus, window, move |_, window, cx| {
+            if !window.last_input_was_keyboard() {
+                return;
+            }
+            let Ok(scroll) = shell.read_with(cx, |shell, _| shell.detail_state.scroll.clone())
+            else {
+                return;
+            };
+            let viewport = scroll.bounds();
+            let bounds = tracked.bounds();
+            let dy = if bounds.top() < viewport.top() {
+                viewport.top() - bounds.top()
+            } else if bounds.bottom() > viewport.bottom() {
+                viewport.bottom() - bounds.bottom()
+            } else {
+                return;
+            };
+            scroll.set_offset(scroll.offset() + point(px(0.), dy));
+            cx.notify();
+        });
+        (focus, row, subscription)
+    });
+    let (focus, row, _) = state.read(cx);
+    dialog_action(id, cx.global::<UiTheme>().tokens)
+        .track_focus(focus)
+        .track_scroll(row)
+}
+
 fn render_license_section(
     detail: &FamilyDetail,
     selected_face_idx: usize,
     lang: LanguagePref,
+    window: &mut Window,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
     let t = cx.global::<UiTheme>().tokens;
@@ -1373,8 +1412,7 @@ fn render_license_section(
         };
         let fam = detail.family.clone();
         overrides = overrides.child(
-            div()
-                .id(("detail-lic-override", ix))
+            scrollable_action(("detail-lic-override", ix), window, cx)
                 .px(px(SPACE_SM))
                 .py(px(2.))
                 .rounded(px(RADIUS_CONTROL))
@@ -1456,6 +1494,7 @@ fn render_faces_section(
     selected_face_idx: usize,
     expanded: bool,
     lang: LanguagePref,
+    window: &mut Window,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
     let t = cx.global::<UiTheme>().tokens;
@@ -1464,8 +1503,9 @@ fn render_faces_section(
     let chevron = if expanded { "▾" } else { "▸" };
 
     let mut section = v_flex().gap(px(SPACE_XS)).child(
-        h_flex()
-            .id("detail-faces-toggle")
+        scrollable_action("detail-faces-toggle", window, cx)
+            .flex()
+            .aria_expanded(expanded)
             .py(px(2.))
             .items_center()
             .justify_between()
@@ -1497,6 +1537,7 @@ fn render_faces_section(
             ix == selected_face_idx,
             tnum.clone(),
             lang,
+            window,
             cx,
         ));
     }
@@ -1510,9 +1551,12 @@ fn render_face_row(
     selected: bool,
     tnum: FontFeatures,
     lang: LanguagePref,
+    window: &mut Window,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
-    let t = cx.global::<UiTheme>().tokens;
+    // The preview sits on an opaque card, not the Mica window ground used
+    // to calibrate the translucent selection wash.
+    let t = cx.global::<UiTheme>().tokens.opaque();
     let hover = t.hover.color();
     let status_text = if face.session_only {
         tr(lang, StrKey::BadgeSessionActive)
@@ -1526,8 +1570,18 @@ fn render_face_row(
         .map(format_file_size)
         .unwrap_or_else(|| "—".to_owned());
 
-    v_flex()
-        .id(("detail-face-row", idx))
+    // The focus handle and the row must follow the file and TTC index,
+    // not the position occupied by this Face before a catalog refresh.
+    let row_id = (
+        ElementId::Path(face.id.path.clone().into()),
+        format!("detail-face-row-{}", face.id.index),
+    );
+    scrollable_action(row_id, window, cx)
+        .test_support()
+        .aria_label(face.style.clone())
+        .flex()
+        .flex_col()
+        .aria_selected(selected)
         .px(px(SPACE_SM))
         .py(px(SPACE_XS))
         .gap(px(2.))
@@ -1539,7 +1593,7 @@ fn render_face_row(
         })
         .border_1()
         .border_color(if selected {
-            t.accent.color()
+            t.accent_text.color()
         } else {
             t.border.color()
         })
@@ -1607,6 +1661,7 @@ fn render_glyph_grid_section(
     detail: &FamilyDetail,
     expanded: bool,
     lang: LanguagePref,
+    window: &mut Window,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
     let t = cx.global::<UiTheme>().tokens;
@@ -1617,8 +1672,9 @@ fn render_glyph_grid_section(
     let row_count = total_chars.div_ceil(GLYPHS_PER_ROW);
 
     let mut section = v_flex().gap(px(SPACE_XS)).child(
-        h_flex()
-            .id("detail-glyphs-toggle")
+        scrollable_action("detail-glyphs-toggle", window, cx)
+            .flex()
+            .aria_expanded(expanded)
             .py(px(2.))
             .items_center()
             .justify_between()
@@ -1766,7 +1822,9 @@ fn render_curation_section(
     detail: &FamilyDetail,
     all_tags: &[TagRecord],
     note_input: &Entity<InputState>,
+    note_focus: &FocusHandle,
     lang: LanguagePref,
+    window: &mut Window,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
     let t = cx.global::<UiTheme>().tokens;
@@ -1795,8 +1853,7 @@ fn render_curation_section(
                 tag.name.clone()
             };
             tag_row = tag_row.child(
-                div()
-                    .id(("detail-tag-toggle", ix))
+                scrollable_action(("detail-tag-toggle", ix), window, cx)
                     .px(px(SPACE_SM))
                     .py(px(2.))
                     .rounded_full()
@@ -1852,7 +1909,11 @@ fn render_curation_section(
                 .text_color(t.muted.color())
                 .child(tr(lang, StrKey::DetailNote)),
         )
-        .child(render_note_editor_row(&detail.family, note_input, lang, cx))
+        .child(
+            render_note_editor_row(&detail.family, note_input, lang, cx)
+                .id("preview-note-row")
+                .track_focus(note_focus),
+        )
 }
 
 #[cfg(test)]
@@ -1863,10 +1924,7 @@ mod tests {
     use font_core::license::LicenseSource;
     use font_core::model::{FaceId, FontFormat, LicenseVerdict, Source};
 
-    use super::{
-        DEFAULT_DETAIL_WIDTH, DetailApplyOutcome, DetailLoadCoordinator, MAX_DETAIL_WIDTH,
-        MIN_DETAIL_WIDTH, clamp_detail_width, resized_detail_width, sanitize_export_stem,
-    };
+    use super::{DetailApplyOutcome, DetailLoadCoordinator, sanitize_export_stem};
 
     fn sample_detail(family: &str, note: Option<&str>) -> FamilyDetail {
         FamilyDetail {
@@ -1927,20 +1985,6 @@ mod tests {
     }
 
     #[test]
-    fn detail_width_clamping_and_drag_math_stay_within_bounds() {
-        assert_eq!(clamp_detail_width(120.0), MIN_DETAIL_WIDTH);
-        assert_eq!(clamp_detail_width(420.0), DEFAULT_DETAIL_WIDTH);
-        assert_eq!(clamp_detail_width(900.0), MAX_DETAIL_WIDTH);
-
-        // Dragging left edge further left (current_x < start_x) widens the right drawer.
-        assert_eq!(resized_detail_width(500.0, 420.0, 440.0), 480.0);
-        // Dragging right narrows the drawer, clamped at 320 px.
-        assert_eq!(resized_detail_width(500.0, 420.0, 700.0), MIN_DETAIL_WIDTH);
-        // Dragging far left clamps at 640 px.
-        assert_eq!(resized_detail_width(500.0, 420.0, 100.0), MAX_DETAIL_WIDTH);
-    }
-
-    #[test]
     fn sanitize_export_stem_strips_windows_illegal_chars() {
         assert_eq!(
             sanitize_export_stem("Source Han: Sans/CN"),
@@ -1967,7 +2011,6 @@ mod tests {
         // Fast Family B finishes first.
         let outcome_b = coord.apply_open_result(
             gen_b,
-            switch_b,
             Ok(sample_detail("Fast Latin Family", Some("fast note"))),
         );
         assert_eq!(
@@ -1985,7 +2028,6 @@ mod tests {
         // Slow Family A finishes afterwards out-of-order: MUST be discarded!
         let outcome_a = coord.apply_open_result(
             gen_a,
-            switch_a,
             Ok(sample_detail("Slow CJK Family", Some("stale note"))),
         );
         assert_eq!(outcome_a, DetailApplyOutcome::StaleDiscarded);
@@ -1994,13 +2036,12 @@ mod tests {
             Some("Fast Latin Family")
         );
 
-        // User clicks Family C and closes the drawer before Family C finishes loading.
-        let (gen_c, switch_c) = coord.begin_open("Cancelled Family");
+        // User clicks Family C and closes the preview before Family C finishes loading.
+        let (gen_c, _) = coord.begin_open("Cancelled Family");
         coord.close();
         assert!(!coord.is_open());
 
-        let outcome_c =
-            coord.apply_open_result(gen_c, switch_c, Ok(sample_detail("Cancelled Family", None)));
+        let outcome_c = coord.apply_open_result(gen_c, Ok(sample_detail("Cancelled Family", None)));
         assert_eq!(outcome_c, DetailApplyOutcome::StaleDiscarded);
         assert!(!coord.is_open());
         assert!(coord.detail.is_none());

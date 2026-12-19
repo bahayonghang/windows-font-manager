@@ -14,6 +14,7 @@ use std::time::Duration;
 use font_core::activator::ActivationMode;
 use font_core::curation::{CollectionRecord, TagRecord};
 use font_core::db::{DesktopCatalogQuery, FamilyScope};
+use font_core::export::FamilyDetail;
 use font_core::model::{
     Config, FamilySummary, FontFormat, LanguagePref, LicenseVerdict, StatusSummary, SystemConfig,
     TagColorKey,
@@ -27,6 +28,7 @@ use font_core::raster::{DEFAULT_CJK_PREVIEW_TEXT, DEFAULT_LATIN_PREVIEW_TEXT};
 pub(crate) const STOCK_MIXED_PREVIEW_TEXT: &str =
     "Sphinx of black quartz, judge my vow. 永和九年，岁在癸丑。";
 use font_core::snapshot::{SnapshotApplyMode, SnapshotSummary};
+use gpui_kit::base::TestTextExt;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{TitleBar, h_flex, v_flex};
@@ -35,8 +37,9 @@ use gpui_kit::*;
 use wfm::{FontService, HttpServerHandle, IpcServerHandle, ServiceError, generate_bearer_token};
 
 use crate::i18n::{
-    StrKey, fmt_ctx_add_to_collection, fmt_error_banner, fmt_material_status,
-    fmt_selected_families, fmt_status_summary, fmt_tray_status, tr,
+    StrKey, fmt_compare_added, fmt_compare_limit, fmt_compare_removed, fmt_ctx_add_to_collection,
+    fmt_error_banner, fmt_material_status, fmt_missing_family, fmt_selected_families,
+    fmt_status_summary, fmt_tray_status, tr,
 };
 use crate::material;
 use crate::overlays::{ContextMenu, ContextMenuItem, ContextSearchCandidate};
@@ -54,8 +57,7 @@ use crate::views::compare::{
     CompareState, CompareToggleOutcome, MAX_COMPARE_FAMILIES, render_compare_view,
 };
 use crate::views::detail_panel::{
-    DEFAULT_DETAIL_WIDTH, DetailPanelState, open_detail_for_family, refresh_open_detail,
-    render_detail_panel, resized_detail_width,
+    DetailPanelState, open_detail_for_family, refresh_open_detail, render_detail_modal,
 };
 use crate::views::filter_popover::{FilterState, render_filter_popover, render_sort_popover};
 use crate::views::settings::{
@@ -167,6 +169,13 @@ pub(crate) struct LoadedCatalog {
     coverage: LicenseCoverage,
 }
 
+impl LoadedCatalog {
+    // Only the unfiltered catalog distinguishes removal from a filter change.
+    fn contains_family(&self, name: &str) -> bool {
+        self.jump_candidates.iter().any(|f| f.family == name)
+    }
+}
+
 /// Load a consistent desktop UI catalog view in a single read-only connection checkout.
 #[cfg_attr(not(test), allow(dead_code))]
 fn load_catalog(
@@ -232,17 +241,22 @@ pub(crate) fn reconcile_family_selection(
     selection_anchor: &mut Option<String>,
     selected_families: &mut HashSet<String>,
 ) {
-    selected_families.retain(|sel| families.iter().any(|f| &f.family == sel));
-    let current_valid = selected_family
-        .as_deref()
-        .is_some_and(|sel| families.iter().any(|f| f.family == sel));
-    if !current_valid {
-        *selected_family = families.first().map(|f| f.family.clone());
-    }
-    if selected_families.is_empty()
-        && let Some(ref sel) = *selected_family
+    // Initialize a newly populated browser, never a just-emptied selection.
+    if selected_family.is_none()
+        && selected_families.is_empty()
+        && let Some(first) = families.first()
     {
-        selected_families.insert(sel.clone());
+        selected_families.insert(first.family.clone());
+    }
+    selected_families.retain(|sel| families.iter().any(|f| &f.family == sel));
+    if !families
+        .iter()
+        .any(|f| Some(&f.family) == selected_family.as_ref())
+    {
+        *selected_family = families
+            .iter()
+            .find(|f| selected_families.contains(&f.family))
+            .map(|f| f.family.clone());
     }
     let anchor_valid = selection_anchor
         .as_deref()
@@ -320,6 +334,62 @@ impl CatalogLoadCoordinator {
     }
 }
 
+/// A preview session survives detail refreshes, but not closing and reopening.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FeedbackOwner {
+    Browser,
+    Preview(u64),
+}
+
+struct PreviewReadError {
+    family: String,
+    message: String,
+}
+
+pub(crate) struct TrashFeedback {
+    pub moved_families: HashSet<String>,
+    pub owner: FeedbackOwner,
+    pub notice: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Facts available from the displayed row or comparison column. An unloaded
+/// column has no target; absence is not evidence of a System font.
+struct FamilyTarget<'a> {
+    family: &'a str,
+    system: bool,
+    active: bool,
+    favorite: bool,
+}
+
+impl<'a> FamilyTarget<'a> {
+    fn summary(f: &'a FamilySummary) -> Self {
+        Self {
+            family: &f.family,
+            system: f.is_system(),
+            active: f.is_active(),
+            favorite: f.favorite,
+        }
+    }
+
+    fn detail(f: &'a FamilyDetail) -> Self {
+        Self {
+            family: &f.family,
+            system: f.is_system(),
+            active: f.is_active(),
+            favorite: f.curation.favorite,
+        }
+    }
+}
+
+/// The unfiltered list may arrive after the user has dismissed the preview.
+struct PendingJump {
+    family: String,
+    view: ViewMode,
+    offset: Pixels,
+    sort: SortOrder,
+}
+
 pub struct AppShell {
     nav: Nav,
     view_mode: ViewMode,
@@ -359,7 +429,8 @@ pub struct AppShell {
     selected_family: Option<String>,
     selection_anchor: Option<String>,
     selected_families: HashSet<String>,
-    pending_jump_family: Option<String>,
+    selection_from_compare: bool,
+    pending_jump: Option<PendingJump>,
     cached_search_candidates: Vec<ContextSearchCandidate>,
     catalog_coord: CatalogLoadCoordinator,
     input_debounce: InputDebounceCoordinator,
@@ -373,7 +444,11 @@ pub struct AppShell {
     scan_progress: Option<font_core::scanner::ScanProgress>,
     last_notice: Option<String>,
     last_error: Option<String>,
+    preview_error: Option<PreviewReadError>,
+    catalog_error: Option<String>,
+    scan_error: Option<String>,
     pub(crate) trash_state: TrashAndLibraryState,
+    pub(crate) pending_trash: Option<TrashFeedback>,
     pub(crate) detail_state: DetailPanelState,
     pub(crate) specimen_state: SpecimenWallState,
     pub(crate) compare_state: CompareState,
@@ -394,23 +469,28 @@ pub struct AppShell {
 }
 
 impl AppShell {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        initial_language: LanguagePref,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         // Moment 1: sync DWM immersive dark mode before the first frame paints.
         let initial_dark = cx.global::<UiTheme>().tokens.mode.is_dark();
-        material::sync_dwm_dark_mode(window, initial_dark);
+        // GPUI's deterministic test platform has no HWND or desktop services. Its
+        // scheduler must never run a blocking queue or open the user's data root.
+        let desktop = !cx.is_test();
+        if desktop {
+            material::sync_dwm_dark_mode(window, initial_dark);
+        }
         window.set_rem_size(px(cx.global::<UiTheme>().typography.rem_size_px));
 
         let initial_filter = FilterState::default();
-        let initial_config = load_initial_config_nonblocking();
+        let initial_config = desktop.then(load_initial_config_nonblocking).flatten();
         let service: Option<Arc<FontService>> = None;
         let last_error: Option<String> = None;
         let initial_appearance = initial_config
             .as_ref()
             .map(|c| c.appearance.clone())
-            .unwrap_or_default();
-        let initial_language = initial_config
-            .as_ref()
-            .map(|c| c.language)
             .unwrap_or_default();
         let initial_system = initial_config
             .as_ref()
@@ -423,8 +503,6 @@ impl AppShell {
         let tags: Vec<TagRecord> = Vec::new();
         let snapshots: Vec<SnapshotSummary> = Vec::new();
         let coverage = LicenseCoverage::default();
-
-        crate::i18n::apply_gpui_locale(initial_language);
 
         let initial_preview_text =
             if initial_appearance.preview_text.trim() == STOCK_MIXED_PREVIEW_TEXT {
@@ -477,7 +555,10 @@ impl AppShell {
             theme::apply_appearance(window, cx, &config, &facts);
         });
         // Moment 3: re-sync DWM dark mode whenever window activation changes.
-        let activation = cx.observe_window_activation(window, |this, window, cx| {
+        let activation = cx.observe_window_activation(window, move |this, window, cx| {
+            if !desktop {
+                return;
+            }
             let is_dark = cx.global::<UiTheme>().tokens.mode.is_dark();
             material::sync_dwm_dark_mode(window, is_dark);
             this.refresh_tray_snapshot(cx);
@@ -539,6 +620,9 @@ impl AppShell {
 
         // Single event-driven completion bridge: parks on Condvar when idle (zero polling timers).
         cx.spawn(async move |this, cx| {
+            if !desktop {
+                return;
+            }
             loop {
                 let batch = cx
                     .background_executor()
@@ -589,7 +673,7 @@ impl AppShell {
         );
         let command_palette = CommandPaletteState::new(initial_language, window, cx);
 
-        let window_hwnd = platform_win::window_hwnd(window);
+        let window_hwnd = desktop.then(|| platform_win::window_hwnd(window)).flatten();
         let close_to_tray_flag = Arc::new(AtomicBool::new(initial_system.close_to_tray));
         let quitting_flag = Arc::new(AtomicBool::new(false));
 
@@ -630,8 +714,9 @@ impl AppShell {
             scope_counts.session_active,
             initial_http_enabled,
         );
-        let tray_handle = match TrayHandle::start(initial_tray_snapshot) {
-            Ok((handle, tray_rx)) => {
+        let tray = desktop.then(|| TrayHandle::start(initial_tray_snapshot));
+        let tray_handle = match tray {
+            Some(Ok((handle, tray_rx))) => {
                 let tray_rx = Arc::new(std::sync::Mutex::new(tray_rx));
                 let tray_hwnd = window_hwnd;
                 cx.spawn_in(window, async move |this, cx| {
@@ -671,7 +756,7 @@ impl AppShell {
                 .detach();
                 Some(handle)
             }
-            Err(_) => None,
+            _ => None,
         };
 
         let shell = Self {
@@ -713,7 +798,8 @@ impl AppShell {
             selected_family,
             selection_anchor,
             selected_families,
-            pending_jump_family: None,
+            selection_from_compare: false,
+            pending_jump: None,
             cached_search_candidates: Vec::new(),
             catalog_coord: CatalogLoadCoordinator::default(),
             input_debounce: InputDebounceCoordinator::default(),
@@ -722,12 +808,16 @@ impl AppShell {
             shortcuts_modal_open: false,
             shortcuts_return_focus: None,
             preview_cache,
-            initializing_service: true,
+            initializing_service: desktop,
             scanning: false,
             scan_progress: None,
             last_notice: None,
             last_error,
+            preview_error: None,
+            catalog_error: None,
+            scan_error: None,
             trash_state,
+            pending_trash: None,
             detail_state,
             specimen_state,
             compare_state,
@@ -746,6 +836,9 @@ impl AppShell {
             _contains_chars_sub: contains_chars_sub,
             _opentype_feature_sub: opentype_feature_sub,
         };
+        if !desktop {
+            return shell;
+        }
         // Open `FontService` (SQLite WAL pool + bootstrap) asynchronously off the UI thread so the
         // first window frame paints immediately with zero synchronous database lock contention.
         cx.spawn_in(window, async move |this, cx| {
@@ -889,7 +982,7 @@ impl AppShell {
             }
             InputEvent::PressEnter { .. } => {
                 *slot(self) = next;
-                self.reload_cached(cx);
+                self.reload_for_filter(cx);
                 cx.notify();
             }
             _ => {}
@@ -902,6 +995,14 @@ impl AppShell {
 
     pub fn snapshots(&self) -> &[SnapshotSummary] {
         &self.snapshots
+    }
+
+    pub(crate) fn browser_or_preview_focus(&self) -> &FocusHandle {
+        if self.detail_state.is_open() {
+            &self.detail_state.focus
+        } else {
+            &self.root_focus
+        }
     }
 
     pub fn focus_root(&self, window: &mut Window, cx: &mut App) {
@@ -927,7 +1028,7 @@ impl AppShell {
     }
 
     /// Persist and immediately apply a new display language across all views, inputs,
-    /// GPUI Kit component locale, and system tray menu.
+    /// native window title, GPUI Kit component locale, and system tray menu.
     pub fn apply_language(
         &mut self,
         lang: LanguagePref,
@@ -956,7 +1057,7 @@ impl AppShell {
             self.language = lang;
         }
 
-        crate::i18n::apply_gpui_locale(self.language);
+        crate::i18n::apply_window_language(self.language, |title| window.set_window_title(title));
         self.search.update(cx, |s, cx| {
             s.set_placeholder(
                 tr(self.language, StrKey::ToolbarSearchPlaceholder),
@@ -1061,8 +1162,61 @@ impl AppShell {
         &mut self.preview_cache
     }
 
+    fn has_current_selection(&self) -> bool {
+        if self.compare_state.active {
+            return self.selection_from_compare
+                && (self.detail_state.is_open()
+                    || self
+                        .compare_state
+                        .cached_details()
+                        .any(|d| self.selected_families.contains(&d.family)));
+        }
+        !self.selected_families.is_empty()
+            && (self.pending_jump.is_none() || self.detail_state.is_open())
+    }
+
     pub fn is_family_selected(&self, family: &str) -> bool {
-        self.selected_families.contains(family)
+        self.has_current_selection() && self.selected_families.contains(family)
+    }
+
+    fn select_only(&mut self, family: &str) {
+        self.pending_jump = None;
+        self.selected_families.clear();
+        self.selected_families.insert(family.to_owned());
+        self.selected_family = Some(family.to_owned());
+        self.selection_anchor = Some(family.to_owned());
+        self.selection_from_compare = self.compare_state.active;
+    }
+
+    fn owns_preview_target(&self, name: &str) -> bool {
+        self.detail_state.open_family.as_deref() == Some(name)
+            || (self.selection_from_compare && self.is_in_compare(name))
+    }
+
+    fn clear_selection(&mut self) {
+        self.selected_families.clear();
+        self.selected_family = None;
+        self.selection_anchor = None;
+        self.selection_from_compare = false;
+    }
+
+    // A removed column cannot fall back to a matching card behind Compare.
+    fn release_hidden_selection(&mut self) {
+        if self.selected_families.len() == 1
+            && let Some(name) = self.selected_families.iter().next()
+            && !self.owns_preview_target(name)
+            && (self.selection_from_compare || !self.families.iter().any(|f| &f.family == name))
+        {
+            self.clear_selection();
+        }
+    }
+
+    // A new selection starts in the list the user actually sees. Ctrl/Shift
+    // must not extend it with a pending jump outside that list.
+    fn cancel_pending_jump(&mut self) {
+        if self.pending_jump.take().is_some() {
+            self.release_hidden_selection();
+        }
     }
 
     pub fn handle_family_click(
@@ -1073,6 +1227,7 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         self.close_context_menu(cx);
+        self.cancel_pending_jump();
         if modifiers.shift {
             let anchor_name = self
                 .selection_anchor
@@ -1110,12 +1265,7 @@ impl AppShell {
             window.focus(&self.root_focus, cx);
             cx.notify();
         } else {
-            self.selected_families.clear();
-            self.selected_families.insert(family.clone());
-            self.selected_family = Some(family.clone());
-            self.selection_anchor = Some(family.clone());
-            window.focus(&self.root_focus, cx);
-            open_detail_for_family(self, &family, window, cx);
+            self.open_detail_panel(family, window, cx);
         }
     }
 
@@ -1126,10 +1276,10 @@ impl AppShell {
             || self.compare_state.active
         {
             self.nav = nav;
-            self.compare_state.active = false;
+            self.leave_compare();
             self.active_collection_filter = None;
             self.active_tag_filter = None;
-            self.reload_cached(cx);
+            self.reload_for_filter(cx);
             self.preview_cache.bump_generation();
             cx.notify();
         }
@@ -1196,20 +1346,26 @@ impl AppShell {
     ) {
         self.close_popovers(cx);
         if !self.selected_families.contains(&family) {
-            self.selected_families.clear();
-            self.selected_families.insert(family.clone());
-            self.selected_family = Some(family.clone());
-            self.selection_anchor = Some(family.clone());
+            self.select_only(&family);
         }
 
-        let summary = self
-            .families
-            .iter()
-            .find(|f| f.family.eq_ignore_ascii_case(&family))
-            .cloned();
-        let is_system = summary.as_ref().is_some_and(FamilySummary::is_system);
-        let is_active = summary.as_ref().is_some_and(FamilySummary::is_active);
-        let is_fav = summary.as_ref().is_some_and(|f| f.favorite);
+        // Compare can pin a Family outside the current search/filter. Prefer
+        // its full preview and keep font mutations disabled until known.
+        let target = self
+            .detail_state
+            .detail
+            .as_ref()
+            .filter(|d| d.family == family)
+            .map(FamilyTarget::detail)
+            .or_else(|| {
+                self.families
+                    .iter()
+                    .find(|f| f.family == family)
+                    .map(FamilyTarget::summary)
+            });
+        let read_only = target.as_ref().is_none_or(|f| f.system);
+        let is_active = target.as_ref().is_some_and(|f| f.active);
+        let is_fav = target.map(|f| f.favorite);
         let in_compare = self.is_in_compare(&family);
         let lang = self.language;
 
@@ -1223,19 +1379,20 @@ impl AppShell {
                 },
             )
             .shortcut("Space")
-            .disabled(is_system),
+            .disabled(read_only),
             ContextMenuItem::action("ctx-session-activate", tr(lang, StrKey::CtxSessionActivate))
-                .disabled(is_system || is_active),
+                .disabled(read_only || is_active),
             ContextMenuItem::divider(),
-            ContextMenuItem::action(
-                "ctx-favorite",
-                if is_fav {
-                    tr(lang, StrKey::CtxFavoriteRemove)
-                } else {
-                    tr(lang, StrKey::CtxFavoriteAdd)
-                },
-            )
-            .shortcut("F"),
+        ];
+        if let Some(favorite) = is_fav {
+            let key = if favorite {
+                StrKey::CtxFavoriteRemove
+            } else {
+                StrKey::CtxFavoriteAdd
+            };
+            items.push(ContextMenuItem::action("ctx-favorite", tr(lang, key)).shortcut("F"));
+        }
+        items.extend([
             ContextMenuItem::action(
                 "ctx-compare",
                 if in_compare {
@@ -1246,7 +1403,7 @@ impl AppShell {
             )
             .shortcut("C"),
             ContextMenuItem::action("ctx-open-detail", tr(lang, StrKey::CtxOpenDetail)),
-        ];
+        ]);
 
         if !self.collections.is_empty() {
             items.push(ContextMenuItem::divider());
@@ -1262,7 +1419,7 @@ impl AppShell {
         items.push(
             ContextMenuItem::danger("ctx-trash", tr(lang, StrKey::CtxMoveToTrash))
                 .shortcut("Del")
-                .disabled(is_system),
+                .disabled(read_only),
         );
 
         let candidates = self.collect_context_search_candidates();
@@ -1270,7 +1427,7 @@ impl AppShell {
         let weak_select = cx.entity().downgrade();
         let weak_jump = cx.entity().downgrade();
         let weak_dismiss = cx.entity().downgrade();
-        let return_focus = Some(self.root_focus.clone());
+        let return_focus = Some(self.browser_or_preview_focus().clone());
 
         let menu = cx.new(|cx| {
             ContextMenu::new("family-context-menu", anchor, items, window, cx)
@@ -1351,19 +1508,15 @@ impl AppShell {
         if self.settings_state.open {
             close_settings(self, window, cx);
         }
-        self.compare_state.active = false;
+        self.leave_compare();
         if let Some(idx) = self
             .families
             .iter()
             .position(|f| f.family.eq_ignore_ascii_case(&family))
         {
             let exact = self.families[idx].family.clone();
-            self.selected_families.clear();
-            self.selected_families.insert(exact.clone());
-            self.selected_family = Some(exact.clone());
-            self.selection_anchor = Some(exact.clone());
             self.scroll_to_family_index(idx);
-            open_detail_for_family(self, &exact, window, cx);
+            self.open_detail_panel(exact, window, cx);
         } else {
             self.nav = Nav::Library;
             self.active_collection_filter = None;
@@ -1375,35 +1528,52 @@ impl AppShell {
                 .update(cx, |s, cx| s.set_value("", window, cx));
             self.opentype_feature_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
-            self.selected_families.clear();
-            self.selected_families.insert(family.clone());
-            self.selected_family = Some(family.clone());
-            self.selection_anchor = Some(family.clone());
-            self.pending_jump_family = Some(family.clone());
             self.reload_cached(cx);
             self.preview_cache.bump_generation();
-            open_detail_for_family(self, &family, window, cx);
+            self.open_detail_panel(family.clone(), window, cx);
+            self.pending_jump = Some(PendingJump {
+                family,
+                view: self.view_mode,
+                offset: self.browser_offset(),
+                sort: self.filter_state.sort,
+            });
+        }
+    }
+
+    fn browser_rows(&self) -> (&UniformListScrollHandle, usize) {
+        match self.view_mode {
+            ViewMode::Grid => (&self.grid_scroll_handle, font_grid::CARDS_PER_ROW),
+            ViewMode::List => (&self.list_scroll_handle, 1),
+            ViewMode::Specimen => (&self.specimen_scroll_handle, SPECIMEN_WALL_COLS),
+        }
+    }
+
+    fn browser_offset(&self) -> Pixels {
+        use gpui_kit::base::ScrollbarHandle;
+        self.browser_rows().0.offset().y
+    }
+
+    fn reveal_pending_jump(&mut self) {
+        if let Some(jump) = self.pending_jump.take()
+            && self.selected_families.len() == 1
+            && self.is_family_selected(&jump.family)
+            && self.nav == Nav::Library
+            && self.view_mode == jump.view
+            && self.search_query.is_empty()
+            && !self.filter_state.has_active_filters()
+            && self.filter_state.sort == jump.sort
+            && self.active_collection_filter.is_none()
+            && self.active_tag_filter.is_none()
+            && self.browser_offset() == jump.offset
+            && let Some(idx) = self.families.iter().position(|f| f.family == jump.family)
+        {
+            self.scroll_to_family_index(idx);
         }
     }
 
     fn scroll_to_family_index(&self, idx: usize) {
-        match self.view_mode {
-            ViewMode::Grid => {
-                let cols = font_grid::grid_columns(self.detail_state.is_open());
-                let row = idx / cols;
-                self.grid_scroll_handle
-                    .scroll_to_item(row, ScrollStrategy::Nearest);
-            }
-            ViewMode::List => {
-                self.list_scroll_handle
-                    .scroll_to_item(idx, ScrollStrategy::Nearest);
-            }
-            ViewMode::Specimen => {
-                let row = idx / SPECIMEN_WALL_COLS;
-                self.specimen_scroll_handle
-                    .scroll_to_item(row, ScrollStrategy::Nearest);
-            }
-        }
+        let (handle, cols) = self.browser_rows();
+        handle.scroll_to_item(idx / cols, ScrollStrategy::Nearest);
     }
 
     fn is_text_input_focused(&self, window: &Window, cx: &App) -> bool {
@@ -1426,18 +1596,23 @@ impl AppShell {
     }
 
     fn selected_target_families(&self) -> Vec<String> {
-        let mut targets: Vec<String> = self
-            .families
-            .iter()
-            .filter(|f| self.selected_families.contains(&f.family))
-            .map(|f| f.family.clone())
-            .collect();
-        if targets.is_empty()
-            && let Some(ref single) = self.selected_family
-        {
-            targets.push(single.clone());
-        }
-        targets
+        self.selected_targets()
+            .into_iter()
+            .map(|f| f.family.to_owned())
+            .collect()
+    }
+
+    // Ctrl can deselect the cursor without moving the Shift range anchor.
+    fn primary_selection(&self) -> Option<&String> {
+        self.selected_family
+            .as_ref()
+            .filter(|name| self.is_family_selected(name))
+            .or_else(|| {
+                self.families
+                    .iter()
+                    .map(|f| &f.family)
+                    .find(|name| self.is_family_selected(name))
+            })
     }
 
     pub fn activate_selected_families(&mut self, mode: ActivationMode, cx: &mut Context<Self>) {
@@ -1462,26 +1637,40 @@ impl AppShell {
         }
     }
 
+    fn selected_targets(&self) -> Vec<FamilyTarget<'_>> {
+        if self.compare_state.active {
+            // Use exactly the columns Compare can draw, never the filtered
+            // summaries behind it or an unresolved pin.
+            return self
+                .compare_state
+                .cached_details()
+                .filter(|d| {
+                    self.selection_from_compare && self.selected_families.contains(&d.family)
+                })
+                .map(FamilyTarget::detail)
+                .collect();
+        }
+        self.families
+            .iter()
+            .filter(|f| self.is_family_selected(&f.family))
+            .map(FamilyTarget::summary)
+            .collect()
+    }
+
     pub fn toggle_activation_for_selection(&mut self, cx: &mut Context<Self>) {
-        let selected_summaries: Vec<FamilySummary> = self
-            .families
-            .iter()
-            .filter(|f| self.selected_families.contains(&f.family))
-            .cloned()
-            .collect();
-        let non_sys: Vec<&FamilySummary> = selected_summaries
-            .iter()
-            .filter(|f| !f.is_system())
+        let non_sys: Vec<_> = self
+            .selected_targets()
+            .into_iter()
+            .filter(|f| !f.system)
             .collect();
         if non_sys.is_empty() {
             return;
         }
-        let any_inactive = non_sys.iter().any(|f| !f.is_active());
-        if non_sys.len() == 1 {
-            let fam = non_sys[0];
+        let any_inactive = non_sys.iter().any(|f| !f.active);
+        if let [fam] = non_sys.as_slice() {
             self.toggle_family_activation(
-                fam.family.clone(),
-                fam.is_active(),
+                fam.family.to_owned(),
+                fam.active,
                 ActivationMode::Persistent,
                 cx,
             );
@@ -1519,7 +1708,7 @@ impl AppShell {
     }
 
     fn handle_compare_shortcut(&mut self, cx: &mut Context<Self>) {
-        let Some(family) = self.selected_family.clone() else {
+        let Some(family) = self.primary_selection().cloned() else {
             if self.compare_state.count() >= 2 {
                 self.toggle_compare_view(cx);
             }
@@ -1530,6 +1719,14 @@ impl AppShell {
         } else {
             self.toggle_compare_family(family, cx);
         }
+    }
+
+    pub(crate) fn selected_trash_targets(&self) -> Vec<String> {
+        self.selected_targets()
+            .into_iter()
+            .filter(|f| !f.system)
+            .map(|f| f.family.to_owned())
+            .collect()
     }
 
     fn handle_delete_shortcut(&mut self, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1544,12 +1741,7 @@ impl AppShell {
             }
             return;
         }
-        let non_sys_targets: Vec<String> = self
-            .families
-            .iter()
-            .filter(|f| self.selected_families.contains(&f.family) && !f.is_system())
-            .map(|f| f.family.clone())
-            .collect();
+        let non_sys_targets = self.selected_trash_targets();
         if non_sys_targets.is_empty() {
             return;
         }
@@ -1568,15 +1760,12 @@ impl AppShell {
         if self.families.is_empty() || self.nav == Nav::Trash || self.compare_state.active {
             return false;
         }
+        self.cancel_pending_jump();
         let current = self
             .selected_family
             .as_deref()
             .and_then(|sel| self.families.iter().position(|f| f.family == sel));
-        let cols = match self.view_mode {
-            ViewMode::Grid => font_grid::grid_columns(self.detail_state.is_open()),
-            ViewMode::List => 1,
-            ViewMode::Specimen => SPECIMEN_WALL_COLS,
-        };
+        let (_, cols) = self.browser_rows();
         let Some(next_idx) = compute_next_cursor_index(current, self.families.len(), cols, key)
         else {
             return false;
@@ -1588,8 +1777,11 @@ impl AppShell {
                 .selection_anchor
                 .as_deref()
                 .and_then(|a| self.families.iter().position(|f| f.family == a))
-                .or(current)
-                .unwrap_or(0);
+                .unwrap_or_else(|| {
+                    let start = current.unwrap_or(0);
+                    self.selection_anchor = Some(self.families[start].family.clone());
+                    start
+                });
             let (lo, hi) = if anchor_idx <= next_idx {
                 (anchor_idx, next_idx)
             } else {
@@ -1606,10 +1798,7 @@ impl AppShell {
             self.selected_families.insert(next_family.clone());
             self.selected_family = Some(next_family);
         } else {
-            self.selected_families.clear();
-            self.selected_families.insert(next_family.clone());
-            self.selected_family = Some(next_family.clone());
-            self.selection_anchor = Some(next_family);
+            self.select_only(&next_family);
         }
 
         self.scroll_to_family_index(next_idx);
@@ -1632,7 +1821,7 @@ impl AppShell {
         }
         if self.trash_state.pending_confirm.is_some() {
             self.trash_state.pending_confirm = None;
-            window.focus(&self.root_focus, cx);
+            window.focus(self.browser_or_preview_focus(), cx);
             cx.notify();
             return true;
         }
@@ -1657,8 +1846,7 @@ impl AppShell {
             return true;
         }
         if self.detail_state.is_open() {
-            self.close_detail_panel(cx);
-            window.focus(&self.root_focus, cx);
+            self.close_detail_panel(window, cx);
             return true;
         }
         if self.settings_state.open {
@@ -1694,8 +1882,12 @@ impl AppShell {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
 
-        // `Ctrl+K` ALWAYS toggles Command Palette (even inside an Input or Settings).
-        if mods.control && !mods.alt && key.eq_ignore_ascii_case("k") {
+        // Global palette shortcuts must not steal focus from the Family preview.
+        if !self.detail_state.is_open()
+            && mods.control
+            && !mods.alt
+            && key.eq_ignore_ascii_case("k")
+        {
             toggle_command_palette(self, window, cx);
             return true;
         }
@@ -1705,12 +1897,10 @@ impl AppShell {
             return true;
         }
 
-        // Context Menu owns type-to-search & Esc (first clears query, second closes).
-        if let Some(menu) = self.context_menu.clone() {
-            let handled = menu.update(cx, |m, cx| m.handle_key_from_shell(event, window, cx));
-            if handled {
-                return true;
-            }
+        // The focused menu captures its own keys. Its actions update this shell,
+        // so dispatching them here would recursively borrow the same entity.
+        if self.context_menu.is_some() {
+            return false;
         }
 
         // Shortcuts Modal closes on Esc or `?`.
@@ -1748,7 +1938,8 @@ impl AppShell {
         if self.settings_state.open {
             return handle_settings_key_down(self, event, window, cx);
         }
-        if self.command_palette.open
+        if self.detail_state.is_open()
+            || self.command_palette.open
             || self.shortcuts_modal_open
             || self.context_menu.is_some()
             || self.modal_kind.is_some()
@@ -1784,7 +1975,7 @@ impl AppShell {
 
         if !mods.control && !mods.alt {
             match key {
-                "space" => {
+                "space" if self.has_current_selection() => {
                     self.toggle_activation_for_selection(cx);
                     return true;
                 }
@@ -1813,29 +2004,46 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.selected_families.clear();
-        self.selected_families.insert(family.clone());
-        self.selected_family = Some(family.clone());
+        self.close_popovers(cx);
+        self.trash_state.library_picker_open = false;
+        self.select_only(&family);
         open_detail_for_family(self, &family, window, cx);
     }
 
-    pub fn close_detail_panel(&mut self, cx: &mut Context<Self>) {
+    pub fn close_detail_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.detail_state.is_open() {
+            self.close_context_menu(cx);
             self.detail_state.close();
-            self.detail_state.resize_drag = None;
+            // A cross-filter jump selected a Family not in the old list yet.
+            if self.pending_jump.is_none() {
+                self.release_hidden_selection();
+            }
+            self.focus_root(window, cx);
             cx.notify();
         }
     }
 
-    pub fn begin_detail_resize(&mut self, start_x: f32, cx: &mut Context<Self>) {
-        self.detail_state.resize_drag = Some((start_x, self.detail_state.width));
-        cx.notify();
-    }
-
-    pub fn reset_detail_width(&mut self, cx: &mut Context<Self>) {
-        self.detail_state.resize_drag = None;
-        self.detail_state.width = DEFAULT_DETAIL_WIDTH;
-        cx.notify();
+    pub(crate) fn dismiss_unavailable_preview(
+        &mut self,
+        load_error: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A forced dismissal must not replace the operation's file paths with
+        // a secondary read failure. Keep any partial success with its error.
+        if let Some(error) = self.detail_state.error.take() {
+            self.last_notice = self.detail_state.notice.take();
+            self.last_error = Some(error);
+        }
+        // A concurrent move may finish after dismissal. Only a move of this
+        // Family can explain the failure; keep file errors separate.
+        if let Some(message) = load_error
+            && let Some(family) = self.detail_state.open_family.clone()
+        {
+            self.preview_error = Some(PreviewReadError { family, message });
+        }
+        self.pending_jump = None;
+        self.close_detail_panel(window, cx);
     }
 
     pub fn set_family_license_override(
@@ -1931,91 +2139,70 @@ impl AppShell {
         self.compare_state.contains(family)
     }
 
-    pub fn toggle_compare_family(&mut self, family: String, cx: &mut Context<Self>) {
+    fn compare_notice(&self, family: &str, outcome: CompareToggleOutcome) -> String {
         let lang = self.language;
-        match self.compare_state.toggle_family(family.clone()) {
-            CompareToggleOutcome::Added => {
-                let count = self.compare_state.count();
-                self.last_notice = Some(match lang {
-                    LanguagePref::ZhCn => {
-                        format!("已将「{family}」加入对比（{count}/{MAX_COMPARE_FAMILIES}）")
-                    }
-                    LanguagePref::En => {
-                        format!("Added \"{family}\" to Compare ({count}/{MAX_COMPARE_FAMILIES})")
-                    }
-                });
-                self.last_error = None;
-            }
-            CompareToggleOutcome::Removed => {
-                self.last_notice = Some(match lang {
-                    LanguagePref::ZhCn => format!("已将「{family}」移出对比"),
-                    LanguagePref::En => format!("Removed \"{family}\" from Compare"),
-                });
-                self.last_error = None;
-            }
-            CompareToggleOutcome::LimitReached => {
-                self.last_notice = Some(match lang {
-                    LanguagePref::ZhCn => {
-                        format!("最多同时对比 {MAX_COMPARE_FAMILIES} 个字族，请先移除一个后再添加")
-                    }
-                    LanguagePref::En => format!(
-                        "Compare supports up to {MAX_COMPARE_FAMILIES} families — remove one first"
-                    ),
-                });
-            }
+        match outcome {
+            CompareToggleOutcome::Added => fmt_compare_added(
+                lang,
+                family,
+                self.compare_state.count(),
+                MAX_COMPARE_FAMILIES,
+            ),
+            CompareToggleOutcome::Removed => fmt_compare_removed(lang, family),
+            CompareToggleOutcome::LimitReached => fmt_compare_limit(lang, MAX_COMPARE_FAMILIES),
         }
+    }
+
+    pub fn toggle_compare_family(&mut self, family: String, cx: &mut Context<Self>) {
+        let outcome = self.compare_state.toggle_family(family.clone());
+        let mut message = self.compare_notice(&family, outcome);
+        if outcome == CompareToggleOutcome::Removed {
+            self.release_hidden_selection();
+        } else if outcome == CompareToggleOutcome::LimitReached {
+            message.push_str(tr(self.language, StrKey::CompareRemoveFirst));
+        }
+        self.report_feedback(self.feedback_owner(), Some(message), None);
         cx.notify();
     }
 
     pub fn add_compare_family(&mut self, family: String, cx: &mut Context<Self>) {
-        let lang = self.language;
-        match self.compare_state.add_family(family.clone()) {
-            CompareToggleOutcome::Added => {
-                let count = self.compare_state.count();
-                self.last_notice = Some(match lang {
-                    LanguagePref::ZhCn => {
-                        format!("已将「{family}」加入对比（{count}/{MAX_COMPARE_FAMILIES}）")
-                    }
-                    LanguagePref::En => {
-                        format!("Added \"{family}\" to Compare ({count}/{MAX_COMPARE_FAMILIES})")
-                    }
-                });
-                self.last_error = None;
-            }
-            CompareToggleOutcome::LimitReached => {
-                self.last_notice = Some(match lang {
-                    LanguagePref::ZhCn => format!("最多同时对比 {MAX_COMPARE_FAMILIES} 个字族"),
-                    LanguagePref::En => {
-                        format!("Compare supports up to {MAX_COMPARE_FAMILIES} families")
-                    }
-                });
-            }
-            CompareToggleOutcome::Removed => {}
+        let outcome = self.compare_state.add_family(family.clone());
+        self.last_notice = Some(self.compare_notice(&family, outcome));
+        if outcome == CompareToggleOutcome::Added {
+            self.last_error = None;
         }
         cx.notify();
     }
 
     pub fn remove_compare_family(&mut self, family: String, cx: &mut Context<Self>) {
         if self.compare_state.remove_family(&family) {
-            self.last_notice = Some(match self.language {
-                LanguagePref::ZhCn => format!("已将「{family}」移出对比"),
-                LanguagePref::En => format!("Removed \"{family}\" from Compare"),
-            });
+            self.release_hidden_selection();
+            self.last_notice = Some(self.compare_notice(&family, CompareToggleOutcome::Removed));
             cx.notify();
         }
     }
 
     pub fn clear_compare_families(&mut self, cx: &mut Context<Self>) {
         self.compare_state.clear();
-        self.last_notice = Some(
-            crate::i18n::pick(self.language, "已清空对比列表", "Cleared Compare list").to_owned(),
-        );
+        self.release_hidden_selection();
+        self.last_notice = Some(tr(self.language, StrKey::CompareCleared).to_owned());
         cx.notify();
     }
 
+    fn leave_compare(&mut self) {
+        if self.compare_state.active {
+            self.compare_state.active = false;
+            self.selection_from_compare = false;
+            self.release_hidden_selection();
+        }
+    }
+
     pub fn toggle_compare_view(&mut self, cx: &mut Context<Self>) {
-        self.compare_state.active = !self.compare_state.active;
-        if self.compare_state.active && self.nav == Nav::Trash {
+        if self.compare_state.active {
+            return self.exit_compare_view(cx);
+        }
+        self.compare_state.active = true;
+        if self.nav == Nav::Trash {
             self.nav = Nav::Library;
         }
         self.preview_cache.bump_generation();
@@ -2024,7 +2211,7 @@ impl AppShell {
 
     pub fn exit_compare_view(&mut self, cx: &mut Context<Self>) {
         if self.compare_state.active {
-            self.compare_state.active = false;
+            self.leave_compare();
             self.preview_cache.bump_generation();
             cx.notify();
         }
@@ -2039,6 +2226,7 @@ impl AppShell {
         let Some(svc) = self.service.clone() else {
             return;
         };
+        let owner = self.feedback_owner();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -2048,18 +2236,19 @@ impl AppShell {
                 match res {
                     Ok(notice) => {
                         if notice.is_some() {
-                            shell.last_notice = notice;
+                            shell.report_feedback(owner, notice, None);
                         }
-                        shell.last_error = None;
                         shell.compare_state.invalidate_cache();
                         shell.reload_cached(cx);
                         if refresh_tray {
                             shell.refresh_tray_snapshot(cx);
                         }
                     }
-                    Err(err) => {
-                        shell.last_error = Some(err.to_string());
-                    }
+                    Err(err) => shell.report_feedback(
+                        owner,
+                        None,
+                        Some(crate::i18n::fmt_service_error(shell.language(), &err)),
+                    ),
                 }
                 cx.notify();
             });
@@ -2080,7 +2269,7 @@ impl AppShell {
             move |svc| {
                 let targets = [family];
                 if currently_active {
-                    svc.deactivate_fonts(&targets).map(|r| {
+                    svc.deactivate_selected_families(&targets).map(|r| {
                         if !r.skipped_system.is_empty() {
                             Some(match lang {
                                 LanguagePref::ZhCn => format!(
@@ -2097,7 +2286,7 @@ impl AppShell {
                         }
                     })
                 } else {
-                    svc.activate_fonts(&targets, mode).map(|r| {
+                    svc.activate_selected_families(&targets, mode).map(|r| {
                         if !r.skipped_system.is_empty() {
                             Some(match lang {
                                 LanguagePref::ZhCn => format!(
@@ -2134,12 +2323,7 @@ impl AppShell {
         mode: ActivationMode,
         cx: &mut Context<Self>,
     ) {
-        let targets: Vec<String> = self
-            .families
-            .iter()
-            .filter(|f| self.selected_families.contains(&f.family))
-            .map(|f| f.family.clone())
-            .collect();
+        let targets = self.selected_target_families();
         if targets.is_empty() {
             return;
         }
@@ -2148,7 +2332,7 @@ impl AppShell {
             cx,
             move |svc| {
                 let msg = if activate {
-                    svc.activate_fonts(&targets, mode).map(|r| match lang {
+                    svc.activate_selected_families(&targets, mode).map(|r| match lang {
                         LanguagePref::ZhCn => format!(
                             "批量激活完成：{} 项生效，{} 项已激活，{} 项系统跳过",
                             r.activated.len(),
@@ -2163,7 +2347,7 @@ impl AppShell {
                         ),
                     })?
                 } else {
-                    svc.deactivate_fonts(&targets).map(|r| match lang {
+                    svc.deactivate_selected_families(&targets).map(|r| match lang {
                         LanguagePref::ZhCn => format!(
                             "批量停用完成：{} 项停用，{} 项已停用，{} 项系统跳过",
                             r.deactivated.len(),
@@ -2185,10 +2369,9 @@ impl AppShell {
     }
 
     pub fn clear_multi_selection(&mut self, cx: &mut Context<Self>) {
-        self.selected_families.clear();
-        if let Some(ref f) = self.selected_family {
-            self.selected_families.insert(f.clone());
-        }
+        let primary = self.primary_selection().cloned();
+        self.selected_families
+            .retain(|f| Some(f) == primary.as_ref());
         cx.notify();
     }
 
@@ -2310,32 +2493,38 @@ impl AppShell {
                     })
             }
             CurationModalKind::TakePartialSnapshot => {
-                let selected: Vec<String> = self
-                    .families
-                    .iter()
-                    .filter(|f| self.selected_families.contains(&f.family))
-                    .map(|f| f.family.clone())
-                    .collect();
-                svc.take_snapshot(&name, Some(&selected), None).map(|r| {
-                    match (lang, r.overwritten) {
-                        (LanguagePref::ZhCn, true) => format!(
-                            "已覆盖部分快照「{}」（{} 个字重）",
-                            r.snapshot.name, r.snapshot.face_count
-                        ),
-                        (LanguagePref::ZhCn, false) => format!(
-                            "已保存部分快照「{}」（{} 个字重）",
-                            r.snapshot.name, r.snapshot.face_count
-                        ),
-                        (LanguagePref::En, true) => format!(
-                            "Overwrote partial Snapshot \"{}\" ({} face(s))",
-                            r.snapshot.name, r.snapshot.face_count
-                        ),
-                        (LanguagePref::En, false) => format!(
-                            "Saved partial Snapshot \"{}\" ({} face(s))",
-                            r.snapshot.name, r.snapshot.face_count
-                        ),
-                    }
-                })
+                let selected = self.selected_target_families();
+                if selected.is_empty() {
+                    self.close_curation_modal(cx);
+                    return;
+                }
+                self.close_curation_modal(cx);
+                self.spawn_service_mutation(
+                    cx,
+                    move |svc| {
+                        let r = svc.take_selection_snapshot(&name, &selected)?;
+                        Ok(Some(match (lang, r.overwritten) {
+                            (LanguagePref::ZhCn, true) => format!(
+                                "已覆盖部分快照「{}」（{} 个字重）",
+                                r.snapshot.name, r.snapshot.face_count
+                            ),
+                            (LanguagePref::ZhCn, false) => format!(
+                                "已保存部分快照「{}」（{} 个字重）",
+                                r.snapshot.name, r.snapshot.face_count
+                            ),
+                            (LanguagePref::En, true) => format!(
+                                "Overwrote partial Snapshot \"{}\" ({} face(s))",
+                                r.snapshot.name, r.snapshot.face_count
+                            ),
+                            (LanguagePref::En, false) => format!(
+                                "Saved partial Snapshot \"{}\" ({} face(s))",
+                                r.snapshot.name, r.snapshot.face_count
+                            ),
+                        }))
+                    },
+                    false,
+                );
+                return;
             }
         };
         match res {
@@ -2385,7 +2574,7 @@ impl AppShell {
             self.active_collection_filter = Some(collection_name);
             self.nav = Nav::Library;
         }
-        self.reload_cached(cx);
+        self.reload_for_filter(cx);
         self.preview_cache.bump_generation();
         cx.notify();
     }
@@ -2401,7 +2590,7 @@ impl AppShell {
             self.active_tag_filter = Some(tag_name);
             self.nav = Nav::Library;
         }
-        self.reload_cached(cx);
+        self.reload_for_filter(cx);
         self.preview_cache.bump_generation();
         cx.notify();
     }
@@ -2464,6 +2653,7 @@ impl AppShell {
                 };
                 self.last_notice = Some(msg);
                 self.last_error = None;
+                self.compare_state.invalidate_cache();
                 self.reload_cached(cx);
             }
             Err(err) => {
@@ -2556,6 +2746,7 @@ impl AppShell {
                 };
                 self.last_notice = Some(msg);
                 self.last_error = None;
+                self.compare_state.invalidate_cache();
                 self.reload_cached(cx);
             }
             Err(err) => {
@@ -2702,7 +2893,7 @@ impl AppShell {
     pub fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
         if self.view_mode != mode || self.compare_state.active {
             self.view_mode = mode;
-            self.compare_state.active = false;
+            self.leave_compare();
             self.preview_cache.bump_generation();
             cx.notify();
         }
@@ -2761,14 +2952,14 @@ impl AppShell {
         } else {
             Some(fmt)
         };
-        self.reload_cached(cx);
+        self.reload_for_filter(cx);
         self.preview_cache.bump_generation();
         cx.notify();
     }
 
     pub fn toggle_variable_filter(&mut self, cx: &mut Context<Self>) {
         self.filter_state.variable_only = !self.filter_state.variable_only;
-        self.reload_cached(cx);
+        self.reload_for_filter(cx);
         self.preview_cache.bump_generation();
         cx.notify();
     }
@@ -2784,7 +2975,7 @@ impl AppShell {
         } else {
             Some(script.to_owned())
         };
-        self.reload_cached(cx);
+        self.reload_for_filter(cx);
         self.preview_cache.bump_generation();
         cx.notify();
     }
@@ -2795,7 +2986,7 @@ impl AppShell {
         } else {
             Some(license)
         };
-        self.reload_cached(cx);
+        self.reload_for_filter(cx);
         self.preview_cache.bump_generation();
         cx.notify();
     }
@@ -2814,7 +3005,7 @@ impl AppShell {
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.opentype_feature_input
             .update(cx, |state, cx| state.set_value("", window, cx));
-        self.reload_cached(cx);
+        self.reload_for_filter(cx);
         self.preview_cache.bump_generation();
         cx.notify();
     }
@@ -2849,6 +3040,32 @@ impl AppShell {
         self.service.clone()
     }
 
+    pub(crate) fn feedback_owner(&self) -> FeedbackOwner {
+        if self.detail_state.is_open() {
+            FeedbackOwner::Preview(self.detail_state.session)
+        } else {
+            FeedbackOwner::Browser
+        }
+    }
+
+    // A completed operation still matters after dismissal, but belongs to
+    // the browser then, never to a later preview (even of the same Family).
+    pub(crate) fn report_feedback(
+        &mut self,
+        owner: FeedbackOwner,
+        notice: Option<String>,
+        error: Option<String>,
+    ) {
+        if owner != FeedbackOwner::Browser && owner == self.feedback_owner() {
+            self.detail_state.notice = notice;
+            self.detail_state.error = error;
+        } else {
+            self.last_notice = notice;
+            self.last_error = error;
+        }
+    }
+
+    // Browser-only actions (Settings, Library, Trash view) never target a preview.
     pub(crate) fn set_notice(&mut self, msg: Option<String>) {
         self.last_notice = msg;
     }
@@ -2858,11 +3075,28 @@ impl AppShell {
     }
 
     pub(crate) fn last_notice(&self) -> Option<&str> {
-        self.last_notice.as_deref()
+        if self.detail_state.is_open() {
+            self.detail_state.notice.as_deref()
+        } else {
+            self.last_notice.as_deref()
+        }
+    }
+
+    fn browser_errors(&self) -> impl Iterator<Item = &str> {
+        self.last_error
+            .iter()
+            .chain(self.preview_error.iter().map(|error| &error.message))
+            .chain(&self.catalog_error)
+            .chain(&self.scan_error)
+            .map(String::as_str)
     }
 
     pub(crate) fn last_error(&self) -> Option<&str> {
-        self.last_error.as_deref()
+        if self.detail_state.is_open() {
+            self.detail_state.error.as_deref()
+        } else {
+            self.browser_errors().next()
+        }
     }
 
     pub(crate) fn http_running_port(&self) -> Option<u16> {
@@ -2995,14 +3229,136 @@ impl AppShell {
             cx.background_executor().timer(INPUT_DEBOUNCE_DELAY).await;
             let _ = this.update(cx, |shell, cx| {
                 if shell.input_debounce.should_fire(token) {
-                    shell.reload_cached(cx);
+                    shell.reload_for_filter(cx);
                 }
             });
         })
         .detach();
     }
 
+    // One Trash item names only the primary Family of a file. Capture other
+    // Faces of a shared TTC before invalidating the old comparison columns.
+    pub(crate) fn families_in_moved_files(
+        &self,
+        moved: &[font_core::TrashItem],
+    ) -> HashSet<String> {
+        let paths: HashSet<_> = moved.iter().map(|item| &item.original_path).collect();
+        let mut names: HashSet<_> = moved.iter().map(|item| item.family_name.clone()).collect();
+        for detail in self
+            .detail_state
+            .detail
+            .iter()
+            .chain(self.compare_state.cached_details())
+        {
+            if detail
+                .faces
+                .iter()
+                .any(|face| paths.contains(&face.id.path))
+            {
+                names.insert(detail.family.clone());
+            }
+        }
+        // A still-loading preview can have only its old browser row.
+        for row in &self.families {
+            if paths.contains(&row.sample_face_id.path) {
+                names.insert(row.family.clone());
+            }
+        }
+        names
+    }
+
+    fn reconcile_preview(
+        &mut self,
+        catalog: Option<&LoadedCatalog>,
+        trash: Option<&TrashFeedback>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(open) = self.detail_state.open_family.clone() else {
+            return;
+        };
+        let moved = trash.is_some_and(|t| t.moved_families.contains(&open));
+        let missing = match catalog {
+            Some(cat) if cat.contains_family(&open) => return refresh_open_detail(self, cx),
+            Some(_) if !moved => Some(fmt_missing_family(self.language, &open)),
+            // A failed catalog read leaves the old rows in place. A confirmed
+            // move still invalidates the preview and its shortcut target.
+            None if moved => {
+                self.clear_selection();
+                None
+            }
+            None if trash.is_some() && self.detail_state.detail.is_some() => {
+                self.detail_state.loading = false;
+                return;
+            }
+            None if !self.detail_state.loading => return,
+            _ => None,
+        };
+        self.dismiss_unavailable_preview(missing, window, cx);
+    }
+
+    fn reconcile_catalog_targets(&mut self, cat: &LoadedCatalog, filtered: Option<&str>) {
+        // Removing a pin also drops its cached detail.
+        for name in self.compare_state.families.clone() {
+            if !cat.contains_family(&name) {
+                self.compare_state.remove_family(&name);
+            }
+        }
+        if self.selected_families.len() == 1
+            && let Some(name) = self.selected_families.iter().next()
+            && self.owns_preview_target(name)
+        {
+            if !cat.contains_family(name) {
+                self.clear_selection();
+            }
+            return;
+        }
+        // Only a user filter can transfer a still-existing, unchanged single
+        // selection. A mutation, removed column or dismissed jump never can.
+        if let Some(name) = filtered
+            && self.filter_selection() == Some(name)
+            && cat.contains_family(name)
+            && !cat.families.iter().any(|f| f.family == name)
+            && let Some(first) = cat.families.first()
+        {
+            self.select_only(&first.family);
+            return;
+        }
+        // An empty filtered view is not a cold start.
+        let initialize = self.cached_search_candidates.is_empty() && !self.compare_state.active;
+        if initialize || self.selected_family.is_some() || !self.selected_families.is_empty() {
+            reconcile_family_selection(
+                &cat.families,
+                &mut self.selected_family,
+                &mut self.selection_anchor,
+                &mut self.selected_families,
+            );
+        }
+    }
+
+    fn filter_selection(&self) -> Option<&str> {
+        if self.compare_state.active
+            || self.selection_from_compare
+            || self.detail_state.is_open()
+            || self.pending_jump.is_some()
+            || self.trash_state.moving_to_trash
+            || self.pending_trash.is_some()
+            || self.selected_families.len() != 1
+        {
+            return None;
+        }
+        self.primary_selection().map(String::as_str)
+    }
+
+    fn reload_for_filter(&mut self, cx: &mut Context<Self>) {
+        self.reload_catalog(self.filter_selection().map(str::to_owned), cx);
+    }
+
     pub(crate) fn reload_cached(&mut self, cx: &mut Context<Self>) {
+        self.reload_catalog(None, cx);
+    }
+
+    fn reload_catalog(&mut self, filtered: Option<String>, cx: &mut Context<Self>) {
         self.input_debounce.cancel_pending();
         let Some(svc) = self.service.clone() else {
             return;
@@ -3014,7 +3370,9 @@ impl AppShell {
         let col_filter = self.active_collection_filter.clone();
         let tag_filter = self.active_tag_filter.clone();
 
-        refresh_open_detail(self, cx);
+        let requested_by = self.feedback_owner();
+        let session = self.detail_state.session;
+        self.detail_state.invalidate_load();
 
         cx.spawn(async move |this, cx| {
             let (cat_res, libraries) = cx
@@ -3034,19 +3392,35 @@ impl AppShell {
                 })
                 .await;
 
-            let _ = this.update(cx, |shell, cx| {
+            let _ = this.update_in(cx, |shell, window, cx| {
                 let Some(outcome) = shell.catalog_coord.take_if_current(req_gen, cat_res) else {
                     return;
                 };
 
+                // A jump starts its catalog read before opening the preview.
+                // Its success cannot clear a newer detail failure, even when
+                // forced dismissal has already returned focus to the browser.
+                let same_session = shell.detail_state.session == session;
+                let trash = shell.pending_trash.take();
+                shell.catalog_error = None;
+                if let Some(error) = &shell.preview_error
+                    && match &trash {
+                        Some(t) => t.moved_families.contains(&error.family),
+                        None => same_session && outcome.is_ok(),
+                    }
+                {
+                    shell.preview_error = None;
+                }
+                if trash.is_some() || requested_by == shell.feedback_owner() {
+                    shell.reconcile_preview(outcome.as_ref().ok(), trash.as_ref(), window, cx);
+                }
+                if let Some(result) = trash {
+                    shell.report_feedback(result.owner, result.notice, result.error);
+                }
                 match outcome {
                     Ok(cat) => {
-                        reconcile_family_selection(
-                            &cat.families,
-                            &mut shell.selected_family,
-                            &mut shell.selection_anchor,
-                            &mut shell.selected_families,
-                        );
+                        let filtered = filtered.as_deref().filter(|_| same_session);
+                        shell.reconcile_catalog_targets(&cat, filtered);
                         shell
                             .trash_state
                             .apply_loaded(Some(cat.trash_items), libraries);
@@ -3058,24 +3432,12 @@ impl AppShell {
                         shell.tags = cat.tags;
                         shell.snapshots = cat.snapshots;
                         shell.coverage = cat.coverage;
-                        if let Some(jump_target) = shell.pending_jump_family.take()
-                            && let Some(idx) = shell
-                                .families
-                                .iter()
-                                .position(|f| f.family.eq_ignore_ascii_case(&jump_target))
-                        {
-                            let exact = shell.families[idx].family.clone();
-                            shell.selected_families.clear();
-                            shell.selected_families.insert(exact.clone());
-                            shell.selected_family = Some(exact.clone());
-                            shell.selection_anchor = Some(exact);
-                            shell.scroll_to_family_index(idx);
-                        }
-                        shell.last_error = None;
+                        shell.reveal_pending_jump();
                     }
                     Err(err) => {
+                        shell.cancel_pending_jump();
                         shell.trash_state.apply_loaded(None, libraries);
-                        shell.last_error = Some(err);
+                        shell.catalog_error = Some(err);
                     }
                 }
                 shell.refresh_tray_snapshot(cx);
@@ -3157,6 +3519,7 @@ impl AppShell {
                         shell.scan_progress = None;
                         match scan_res {
                             Ok(report) => {
+                                shell.scan_error = None;
                                 let action = coord.on_finish(&report);
                                 if action.invalidate_preview_bitmaps {
                                     shell.preview_cache.clear();
@@ -3168,9 +3531,7 @@ impl AppShell {
                                 }
                                 shell.refresh_tray_snapshot(cx);
                             }
-                            Err(err) => {
-                                shell.last_error = Some(err);
-                            }
+                            Err(err) => shell.scan_error = Some(err),
                         }
                     }
                     cx.notify();
@@ -3248,6 +3609,13 @@ impl AppShell {
         for nav in Nav::BROWSE {
             browse = browse.child(self.nav_item(nav, cx));
         }
+        // A bottom bar changes the virtual lists' maximum scroll offset.
+        // While batch actions are pinned, keep navigation reachable in the
+        // sidebar scroller even at minimum height and large UI scale.
+        let (pinned, scrolling_nav) = match self.render_batch_bar(cx) {
+            Some(bar) => (bar, Some(browse)),
+            None => (browse, None),
+        };
         v_flex()
             .w(px(theme::SIDEBAR_WIDTH))
             .h_full()
@@ -3261,7 +3629,7 @@ impl AppShell {
                     .child(render_library_switcher(self, cx))
                     .child(render_import_button(self, cx)),
             )
-            .child(browse)
+            .child(pinned)
             .child(
                 v_flex()
                     .id("sidebar-curation-scroll")
@@ -3269,6 +3637,7 @@ impl AppShell {
                     .min_h_0()
                     .overflow_y_scroll()
                     .gap(px(SPACE_LG))
+                    .when_some(scrolling_nav, |el, nav| el.child(nav.flex_shrink_0()))
                     .child(render_collections_section(
                         &self.collections,
                         self.active_collection_filter.as_deref(),
@@ -3283,7 +3652,7 @@ impl AppShell {
                     ))
                     .child(render_snapshots_section(
                         &self.snapshots,
-                        !self.selected_families.is_empty(),
+                        self.has_current_selection(),
                         lang,
                         cx,
                     )),
@@ -3362,10 +3731,7 @@ impl AppShell {
         }
         let count = self.families.len();
         let inner = match self.view_mode {
-            ViewMode::Grid => {
-                let cols = font_grid::grid_columns(self.detail_state.is_open());
-                font_grid::render_font_grid(count, cols, &self.grid_scroll_handle, cx)
-            }
+            ViewMode::Grid => font_grid::render_font_grid(count, &self.grid_scroll_handle, cx),
             ViewMode::List => font_list::render_font_list(count, &self.list_scroll_handle, cx),
             ViewMode::Specimen => render_specimen_wall(count, &self.specimen_scroll_handle, cx),
         };
@@ -3399,7 +3765,7 @@ impl AppShell {
             .into_any_element()
     }
     fn render_batch_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
-        if self.selected_families.len() <= 1 {
+        if !self.has_current_selection() || self.selected_families.len() <= 1 {
             return None;
         }
         let t = cx.global::<UiTheme>().tokens;
@@ -3408,20 +3774,22 @@ impl AppShell {
         let count = self.selected_families.len();
         Some(
             h_flex()
-                .px(px(SPACE_XL))
-                .py(px(SPACE_SM))
-                .gap(px(SPACE_SM))
+                .flex_shrink_0()
+                .flex_wrap()
+                .p(px(SPACE_XS))
+                .gap(px(SPACE_XS))
                 .items_center()
                 .bg(t.bar_bg.color())
-                .border_b_1()
+                .border_t_1()
                 .border_color(t.divider.color())
                 .child(
                     div()
+                        .w_full()
                         .type_body()
+                        .font_features(theme::tnum_features())
                         .text_color(t.ink.color())
                         .child(fmt_selected_families(lang, count)),
                 )
-                .child(div().flex_1())
                 .child(
                     div()
                         .id("batch-activate")
@@ -3491,12 +3859,7 @@ impl AppShell {
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                            let targets: Vec<String> = this
-                                .families
-                                .iter()
-                                .filter(|f| this.selected_families.contains(&f.family))
-                                .map(|f| f.family.clone())
-                                .collect();
+                            let targets = this.selected_target_families();
                             move_families_to_trash(this, targets, cx);
                         }))
                         .child(tr(lang, StrKey::BatchMoveToTrash)),
@@ -3504,6 +3867,7 @@ impl AppShell {
                 .child(
                     div()
                         .id("batch-clear")
+                        .test_support()
                         .accessibility_id("batch-clear")
                         .px(px(SPACE_SM))
                         .py(px(SPACE_XS))
@@ -3784,7 +4148,7 @@ impl Render for AppShell {
             cx,
         );
         let content = self.content_area(window, cx);
-        let detail_panel = render_detail_panel(self, window, cx);
+        let detail_modal = render_detail_modal(self, window, cx);
         let filter_popover = self.filter_popover_anchor.map(|anchor| {
             render_filter_popover(
                 anchor,
@@ -3829,39 +4193,10 @@ impl Render for AppShell {
                     cx.stop_propagation();
                 }
             }))
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                if let Some((start_x, start_width)) = this.detail_state.resize_drag {
-                    if !event.dragging() {
-                        this.detail_state.resize_drag = None;
-                        cx.notify();
-                    } else {
-                        let next =
-                            resized_detail_width(start_x, start_width, f32::from(event.position.x));
-                        if (next - this.detail_state.width).abs() >= 0.5 {
-                            this.detail_state.width = next;
-                            cx.notify();
-                        }
-                    }
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                    if this.detail_state.resize_drag.take().is_some() {
-                        cx.notify();
-                    }
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                    if this.detail_state.resize_drag.take().is_some() {
-                        cx.notify();
-                    }
-                }),
-            )
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                handle_external_paths_drop(this, paths, cx);
+                if !this.detail_state.is_open() {
+                    handle_external_paths_drop(this, paths, cx);
+                }
             }))
             .child(TitleBar::new().child(title_row))
             .child(
@@ -3881,27 +4216,28 @@ impl Render for AppShell {
                             .border_color(t.border.color())
                             .rounded_tl(px(theme::RADIUS_CARD))
                             .child(toolbar)
-                            .when_some(self.render_batch_bar(cx), |el, bar| el.child(bar))
                             .when_some(self.last_notice.clone(), |el, note| {
+                                let message = SharedString::from(note);
                                 el.child(
                                     div()
                                         .px(px(SPACE_XL))
                                         .pb(px(SPACE_SM))
                                         .type_meta()
+                                        .font_features(theme::tnum_features())
                                         .text_color(t.accent_text.color())
-                                        .child(note),
+                                        .child(message.clone().test_text(message)),
                                 )
                             })
-                            .when_some(self.last_error.clone(), |el, err| {
-                                el.child(
-                                    div()
-                                        .px(px(SPACE_XL))
-                                        .pb(px(SPACE_SM))
-                                        .type_meta()
-                                        .text_color(t.danger.color())
-                                        .child(fmt_error_banner(lang, &err)),
-                                )
-                            })
+                            .children(self.browser_errors().map(|err| {
+                                let message = SharedString::from(fmt_error_banner(lang, err));
+                                div()
+                                    .px(px(SPACE_XL))
+                                    .pb(px(SPACE_SM))
+                                    .type_meta()
+                                    .font_features(theme::tnum_features())
+                                    .text_color(t.danger.color())
+                                    .child(message.clone().test_text(message))
+                            }))
                             .child(div().h(px(1.)).bg(t.divider.color()))
                             .child(
                                 h_flex()
@@ -3909,11 +4245,11 @@ impl Render for AppShell {
                                     .min_h_0()
                                     .w_full()
                                     .items_start()
-                                    .child(content)
-                                    .when_some(detail_panel, |el, panel| el.child(panel)),
+                                    .child(content),
                             ),
                     ),
             )
+            .when_some(detail_modal, |el, dlg| el.child(dlg))
             .when_some(confirm_dialog, |el, dlg| el.child(dlg))
             .when_some(modal, |el, dialog| el.child(dialog))
             .when_some(filter_popover, |el, pop| el.child(pop))
@@ -4099,6 +4435,9 @@ impl Drop for ScanChannelCloseGuard {
         self.0.close();
     }
 }
+
+#[cfg(test)]
+mod preview_tests;
 
 #[cfg(test)]
 mod tests {

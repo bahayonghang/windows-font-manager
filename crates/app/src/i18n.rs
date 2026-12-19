@@ -18,6 +18,12 @@ pub fn apply_gpui_locale(lang: LanguagePref) {
     gpui_kit::component::set_locale(lang.as_str());
 }
 
+/// Apply the effective UI language to the existing main window.
+pub fn apply_window_language(lang: LanguagePref, set_title: impl FnOnce(&str)) {
+    apply_gpui_locale(lang);
+    set_title(tr(lang, StrKey::AppTitle));
+}
+
 macro_rules! define_strings {
     ($( $variant:ident => ($zh:literal, $en:literal) ),* $(,)?) => {
         /// Every static localizable string key across the application.
@@ -168,6 +174,7 @@ define_strings! {
 
     // --- Detail Panel ---
     DetailLoading => ("正在加载字族详情…", "Loading family details…"),
+    DetailClose => ("关闭预览", "Close preview"),
     DetailFavActive => ("★ 已收藏", "★ Favorited"),
     DetailFavAdd => ("☆ 收藏", "☆ Favorite"),
     DetailCompareAdded => ("已加入对比", "In Compare"),
@@ -221,6 +228,8 @@ define_strings! {
     // --- Compare View ---
     CompareBackToList => ("← 返回列表", "← Back to List"),
     CompareQuickAdd => ("快速添加：", "Quick add:"),
+    CompareRemoveFirst => ("，请先移除一个后再添加", " — remove one first"),
+    CompareCleared => ("已清空对比列表", "Cleared Compare list"),
     CompareEmptyTitle => ("尚未选择要对比的字族", "No families selected to compare"),
     CompareEmptyBody => (
         "可点击上方“快速添加”，或返回列表点击字体卡片上的“对比”按钮（支持 2–4 款字族并排对比）。",
@@ -238,6 +247,7 @@ define_strings! {
     TrashPurge => ("彻底删除", "Delete Forever"),
     TrashConfirmDeleteTitle => ("彻底删除字体", "Delete Font Permanently"),
     TrashConfirmEmptyTitle => ("清空回收站", "Empty Trash"),
+    TrashMoveBusy => ("上次移入回收站尚未完成，本次操作未执行，请稍后重试。", "The previous move to Trash is still in progress. This request was not queued. Please try again."),
     TrashConfirmMoveTitle => ("移入回收站", "Move to Trash"),
     TrashConfirmMoveButton => ("移入回收站", "Move to Trash"),
 
@@ -937,6 +947,27 @@ pub fn fmt_trash_confirm_move_body(lang: LanguagePref, count: usize) -> String {
     }
 }
 
+pub fn fmt_compare_added(lang: LanguagePref, family: &str, count: usize, max: usize) -> String {
+    match lang {
+        LanguagePref::ZhCn => format!("已将「{family}」加入对比（{count}/{max}）"),
+        LanguagePref::En => format!("Added \"{family}\" to Compare ({count}/{max})"),
+    }
+}
+
+pub fn fmt_compare_removed(lang: LanguagePref, family: &str) -> String {
+    match lang {
+        LanguagePref::ZhCn => format!("已将「{family}」移出对比"),
+        LanguagePref::En => format!("Removed \"{family}\" from Compare"),
+    }
+}
+
+pub fn fmt_compare_limit(lang: LanguagePref, max: usize) -> String {
+    match lang {
+        LanguagePref::ZhCn => format!("最多同时对比 {max} 个字族"),
+        LanguagePref::En => format!("Compare supports up to {max} families"),
+    }
+}
+
 pub fn fmt_compare_header(lang: LanguagePref, count: usize, max: usize) -> String {
     match lang {
         LanguagePref::ZhCn => format!("字族对比 ({count}/{max})"),
@@ -967,6 +998,26 @@ pub fn fmt_conflicts_count(lang: LanguagePref, count: usize) -> String {
     match lang {
         LanguagePref::ZhCn => format!("{count} 处冲突"),
         LanguagePref::En => format!("{count} conflicts"),
+    }
+}
+
+pub fn fmt_service_error(lang: LanguagePref, error: &wfm::ServiceError) -> String {
+    match error {
+        wfm::ServiceError::AmbiguousFamily(family) => match lang {
+            LanguagePref::ZhCn => format!("多个字族使用名称「{family}」，未执行操作"),
+            LanguagePref::En => {
+                format!("Multiple families use the name \"{family}\". No changes made.")
+            }
+        },
+        wfm::ServiceError::TargetNotFound(family) => fmt_missing_family(lang, family),
+        _ => error.to_string(),
+    }
+}
+
+pub fn fmt_missing_family(lang: LanguagePref, family: &str) -> String {
+    match lang {
+        LanguagePref::ZhCn => format!("目录中已找不到字族「{family}」"),
+        LanguagePref::En => format!("Family \"{family}\" is no longer in the catalog"),
     }
 }
 
@@ -1199,6 +1250,21 @@ mod tests {
         fmt_settings_typography_desc, fmt_tray_status, tr, ui_scale_label,
     };
     use font_core::model::UiScalePref;
+
+    #[test]
+    fn native_title_follows_the_widget_locale_in_both_directions() {
+        let original_locale = gpui_kit::component::locale().to_string();
+        super::apply_gpui_locale(LanguagePref::ZhCn);
+        let mut title = String::from("字体管理器");
+        let [english, chinese] = [LanguagePref::En, LanguagePref::ZhCn].map(|lang| {
+            super::apply_window_language(lang, |name| name.clone_into(&mut title));
+            (gpui_kit::component::locale().to_string(), title.clone())
+        });
+        gpui_kit::component::set_locale(&original_locale);
+
+        assert_eq!(english, ("en".to_owned(), "Font Manager".to_owned()));
+        assert_eq!(chinese, ("zh-CN".to_owned(), "字体管理器".to_owned()));
+    }
 
     #[test]
     fn every_string_key_has_non_empty_distinct_zh_and_en_translations() {
