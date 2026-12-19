@@ -1657,13 +1657,6 @@ impl AppShell {
             .collect()
     }
 
-    pub(crate) fn is_filtered_compare_selection(&self, family: &str) -> bool {
-        self.compare_state.active
-            && !self.detail_state.is_open()
-            && self.is_family_selected(family)
-            && !self.families.iter().any(|f| f.family == family)
-    }
-
     pub fn toggle_activation_for_selection(&mut self, cx: &mut Context<Self>) {
         let non_sys: Vec<_> = self
             .selected_targets()
@@ -2251,7 +2244,11 @@ impl AppShell {
                             shell.refresh_tray_snapshot(cx);
                         }
                     }
-                    Err(err) => shell.report_feedback(owner, None, Some(err.to_string())),
+                    Err(err) => shell.report_feedback(
+                        owner,
+                        None,
+                        Some(crate::i18n::fmt_service_error(shell.language(), &err)),
+                    ),
                 }
                 cx.notify();
             });
@@ -2267,16 +2264,12 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let lang = self.language;
-        let check_name = self.is_filtered_compare_selection(&family);
         self.spawn_service_mutation(
             cx,
             move |svc| {
-                if check_name {
-                    crate::views::compare::check_compare_name(svc, &family, lang)?;
-                }
                 let targets = [family];
                 if currently_active {
-                    svc.deactivate_fonts(&targets).map(|r| {
+                    svc.deactivate_selected_families(&targets).map(|r| {
                         if !r.skipped_system.is_empty() {
                             Some(match lang {
                                 LanguagePref::ZhCn => format!(
@@ -2293,7 +2286,7 @@ impl AppShell {
                         }
                     })
                 } else {
-                    svc.activate_fonts(&targets, mode).map(|r| {
+                    svc.activate_selected_families(&targets, mode).map(|r| {
                         if !r.skipped_system.is_empty() {
                             Some(match lang {
                                 LanguagePref::ZhCn => format!(
@@ -2339,7 +2332,7 @@ impl AppShell {
             cx,
             move |svc| {
                 let msg = if activate {
-                    svc.activate_fonts(&targets, mode).map(|r| match lang {
+                    svc.activate_selected_families(&targets, mode).map(|r| match lang {
                         LanguagePref::ZhCn => format!(
                             "批量激活完成：{} 项生效，{} 项已激活，{} 项系统跳过",
                             r.activated.len(),
@@ -2354,7 +2347,7 @@ impl AppShell {
                         ),
                     })?
                 } else {
-                    svc.deactivate_fonts(&targets).map(|r| match lang {
+                    svc.deactivate_selected_families(&targets).map(|r| match lang {
                         LanguagePref::ZhCn => format!(
                             "批量停用完成：{} 项停用，{} 项已停用，{} 项系统跳过",
                             r.deactivated.len(),
@@ -2505,37 +2498,33 @@ impl AppShell {
                     self.close_curation_modal(cx);
                     return;
                 }
-                let check_name = self.is_filtered_compare_selection(&selected[0]);
-                let save = move |svc: &FontService| {
-                    if check_name {
-                        crate::views::compare::check_compare_name(svc, &selected[0], lang)?;
-                    }
-                    let r = svc.take_snapshot(&name, Some(&selected), None)?;
-                    Ok(match (lang, r.overwritten) {
-                        (LanguagePref::ZhCn, true) => format!(
-                            "已覆盖部分快照「{}」（{} 个字重）",
-                            r.snapshot.name, r.snapshot.face_count
-                        ),
-                        (LanguagePref::ZhCn, false) => format!(
-                            "已保存部分快照「{}」（{} 个字重）",
-                            r.snapshot.name, r.snapshot.face_count
-                        ),
-                        (LanguagePref::En, true) => format!(
-                            "Overwrote partial Snapshot \"{}\" ({} face(s))",
-                            r.snapshot.name, r.snapshot.face_count
-                        ),
-                        (LanguagePref::En, false) => format!(
-                            "Saved partial Snapshot \"{}\" ({} face(s))",
-                            r.snapshot.name, r.snapshot.face_count
-                        ),
-                    })
-                };
-                if check_name {
-                    self.close_curation_modal(cx);
-                    self.spawn_service_mutation(cx, move |svc| save(svc).map(Some), false);
-                    return;
-                }
-                save(svc)
+                self.close_curation_modal(cx);
+                self.spawn_service_mutation(
+                    cx,
+                    move |svc| {
+                        let r = svc.take_selection_snapshot(&name, &selected)?;
+                        Ok(Some(match (lang, r.overwritten) {
+                            (LanguagePref::ZhCn, true) => format!(
+                                "已覆盖部分快照「{}」（{} 个字重）",
+                                r.snapshot.name, r.snapshot.face_count
+                            ),
+                            (LanguagePref::ZhCn, false) => format!(
+                                "已保存部分快照「{}」（{} 个字重）",
+                                r.snapshot.name, r.snapshot.face_count
+                            ),
+                            (LanguagePref::En, true) => format!(
+                                "Overwrote partial Snapshot \"{}\" ({} face(s))",
+                                r.snapshot.name, r.snapshot.face_count
+                            ),
+                            (LanguagePref::En, false) => format!(
+                                "Saved partial Snapshot \"{}\" ({} face(s))",
+                                r.snapshot.name, r.snapshot.face_count
+                            ),
+                        }))
+                    },
+                    false,
+                );
+                return;
             }
         };
         match res {

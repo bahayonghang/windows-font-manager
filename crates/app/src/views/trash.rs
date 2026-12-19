@@ -464,17 +464,10 @@ pub fn move_families_to_trash(
         return;
     }
     shell.trash_state.moving_to_trash = true;
-    let check_name = targets.len() == 1 && shell.is_filtered_compare_selection(&targets[0]);
-    let lang = shell.language();
     cx.spawn(async move |this, cx| {
         let res = cx
             .background_executor()
-            .spawn(async move {
-                if check_name {
-                    super::compare::check_compare_name(&svc, &targets[0], lang)?;
-                }
-                svc.move_to_trash(&targets)
-            })
+            .spawn(async move { svc.move_selected_families_to_trash(&targets) })
             .await;
         let _ = this.update_in(cx, |shell, window, cx| {
             shell.trash_state.moving_to_trash = false;
@@ -528,7 +521,11 @@ pub fn move_families_to_trash(
                     shell.reload_cached(cx);
                     shell.bump_preview_generation();
                 }
-                Err(err) => shell.report_feedback(owner, None, Some(err.to_string())),
+                Err(err) => shell.report_feedback(
+                    owner,
+                    None,
+                    Some(crate::i18n::fmt_service_error(lang, &err)),
+                ),
             }
             cx.notify();
         });

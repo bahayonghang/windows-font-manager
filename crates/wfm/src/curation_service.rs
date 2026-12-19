@@ -5,7 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use font_core::activator::{
-    ActivationMode, ActivationTarget, FontActivator, is_protected_target, is_system_font_path,
+    ActivationMode, ActivationTarget, FontActivator, ResolvedDbFace, is_protected_target,
+    is_system_font_path,
 };
 use font_core::curation::{
     CollectionRecord, CurationError, CurationList, FamilyCuration, TagRecord,
@@ -20,7 +21,7 @@ use font_core::snapshot::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::activation::resolve_targets;
+use crate::activation::{Targets, resolve_targets};
 use crate::service::ServiceError;
 
 /// Batched curation update payload shared by CLI (`wfm curation set`) and Agent surfaces.
@@ -245,13 +246,23 @@ pub(crate) fn take_snapshot(
     db_pool: &StateDbPool,
     activator: &dyn FontActivator,
     name: &str,
-    families: Option<&[String]>,
+    families: Option<Targets<'_>>,
     description: Option<&str>,
 ) -> Result<TakeSnapshotResult, ServiceError> {
     let entries: Vec<SnapshotFaceEntry> = match families {
-        Some(list) => db_pool.with_read(|db| {
+        Some(Targets::Lookup(list)) => db_pool.with_read(|db| {
             Ok::<_, ServiceError>(db.collect_non_system_faces_for_families(list)?)
         })?,
+        Some(selected) => resolve_targets(db_pool, selected)?
+            .into_iter()
+            .map(|face| face.target)
+            .filter(|target| !is_protected_target(target))
+            .map(|target| SnapshotFaceEntry {
+                face_id: target.face_id,
+                family: target.family,
+                style: target.style,
+            })
+            .collect(),
         None => collect_live_active_non_system_faces(db_pool, activator)?
             .into_iter()
             .map(|f| f.to_snapshot_entry())
@@ -651,11 +662,8 @@ pub(crate) fn apply_collection(
 pub(crate) fn maybe_capture_bulk_deactivate_safety_snapshot(
     db_pool: &StateDbPool,
     activator: &dyn FontActivator,
-    targets: &[String],
+    resolved: &[ResolvedDbFace],
 ) -> Result<Option<String>, ServiceError> {
-    let Ok(resolved) = resolve_targets(db_pool, targets) else {
-        return Ok(None);
-    };
     let live_active = collect_live_active_non_system_faces(db_pool, activator)?;
 
     let live_path_keys: HashSet<&str> = live_active.iter().map(|f| f.norm_path.as_str()).collect();

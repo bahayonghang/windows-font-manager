@@ -842,6 +842,7 @@ fn render_actions(
         let act_family = detail.family.clone();
         actions = actions.child(
             dialog_action("detail-act-toggle", t)
+                .test_support()
                 .px(px(SPACE_SM))
                 .py(px(2.))
                 .rounded(px(RADIUS_CONTROL))

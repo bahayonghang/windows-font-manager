@@ -24,7 +24,7 @@ use font_core::trash::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::activation::resolve_targets;
+use crate::activation::{Targets, resolve_targets};
 use crate::service::{FontService, ServiceError};
 
 /// Result returned by [`FontService::import_fonts`].
@@ -278,7 +278,7 @@ pub(crate) fn list_trash(service: &FontService) -> Result<Vec<TrashItem>, Servic
 /// 3. Removing `font_files` cascades to `faces` while keeping `family_curation` intact.
 pub(crate) fn move_to_trash(
     service: &FontService,
-    targets: &[String],
+    targets: Targets<'_>,
 ) -> Result<MoveToTrashResult, ServiceError> {
     let resolved = resolve_targets(service.db_pool(), targets)?;
     let system_dir = service.effective_system_dir();

@@ -152,50 +152,6 @@ impl CompareState {
     }
 }
 
-/// A filtered-out pin is a new shortcut target. The service also resolves
-/// localized names, and a Family summary exposes only one of its aliases.
-/// Check every matching Face off-thread before sending this name to a mutation.
-pub(crate) fn check_compare_name(
-    svc: &wfm::FontService,
-    family: &str,
-    lang: LanguagePref,
-) -> Result<(), wfm::ServiceError> {
-    let key = normalize_family_key(family);
-    let filter = font_core::db::FaceFilter {
-        search: Some(key.clone()),
-        ..Default::default()
-    };
-    let mut offset = None;
-    let mut found = false;
-    loop {
-        let page = svc.list_faces(&filter, wfm::PageParams::new(Some(wfm::MAX_LIMIT), offset))?;
-        for face in &page.items {
-            if face.family == family {
-                found = true;
-            } else if normalize_family_key(&face.family) == key
-                || face
-                    .localized_family
-                    .as_deref()
-                    .is_some_and(|alias| normalize_family_key(alias) == key)
-            {
-                return Err(wfm::ServiceError::InvalidTarget(
-                    crate::i18n::fmt_ambiguous_compare_name(lang, family),
-                ));
-            }
-        }
-        offset = page.next_offset;
-        if offset.is_none() {
-            break;
-        }
-    }
-    if !found {
-        return Err(wfm::ServiceError::NotFound(
-            crate::i18n::fmt_missing_family(lang, family),
-        ));
-    }
-    Ok(())
-}
-
 /// Render the 2–4 Family side-by-side Compare view inside the main content area.
 pub fn render_compare_view(
     shell: &mut AppShell,
@@ -596,6 +552,7 @@ fn render_compare_column(
                     let active = detail.is_active();
                     div()
                         .id(("compare-col-act", idx))
+                        .test_support()
                         .px(px(SPACE_SM))
                         .py(px(2.))
                         .rounded(px(RADIUS_CONTROL))

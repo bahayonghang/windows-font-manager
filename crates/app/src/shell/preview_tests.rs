@@ -650,12 +650,9 @@ fn space_uses_the_activation_applied_by_a_collection_or_snapshot_in_compare() {
     }
 }
 
-#[test]
-fn a_filtered_compare_shortcut_cannot_expand_a_primary_name_to_an_alias() {
-    let Library { ui, shell, _dir } = &mut Library::filtered_compare();
-    let svc = ui.update(|_, cx| shell.read(cx).service_arc().unwrap());
+fn add_family_alias(svc: &FontService, dir: &TempDir) {
     let alias = TestFontSpec::regular("Other").with_localized_family("Family 00");
-    fs::write(_dir.path().join("fonts/Other.ttf"), build_ttf(&alias)).unwrap();
+    fs::write(dir.path().join("fonts/Other.ttf"), build_ttf(&alias)).unwrap();
     svc.scan().unwrap();
     assert_eq!(
         svc.get_family_detail("Other", false)
@@ -664,6 +661,76 @@ fn a_filtered_compare_shortcut_cannot_expand_a_primary_name_to_an_alias() {
             .as_deref(),
         Some("Family 00")
     );
+}
+
+#[test]
+fn a_preview_cannot_activate_or_trash_a_family_through_an_ambiguous_name() {
+    for compare in [true, false] {
+        let Library { ui, shell, _dir } = &mut if compare {
+            Library::filtered_compare()
+        } else {
+            Library::new()
+        };
+        if !compare {
+            ui.update(|w, cx| w.click(("family-card", 0usize), cx));
+            ui.run_until_parked();
+        }
+        let svc = ui.update(|_, cx| shell.read(cx).service_arc().unwrap());
+        add_family_alias(&svc, _dir);
+        ui.update(|w, cx| w.click("detail-act-toggle", cx));
+        ui.run_until_parked();
+        for family in ["Family 00", "Other"] {
+            assert!(!svc.get_family_detail(family, false).unwrap().is_active());
+        }
+        ui.update(|w, _| assert_preview_feedback(w, "多个字族使用名称「Family 00」"));
+        ui.update(request_preview_trash);
+        ui.run_until_parked();
+        assert!(svc.list_trash().unwrap().is_empty());
+        ui.update(|w, _| assert_preview_feedback(w, "多个字族使用名称「Family 00」"));
+    }
+}
+
+#[test]
+fn a_compare_button_rejects_an_ambiguous_family_even_when_another_column_is_selected() {
+    let Library { ui, shell, _dir } = &mut Library::filtered_compare();
+    let svc = ui.update(|_, cx| shell.read(cx).service_arc().unwrap());
+    ui.simulate_keystrokes("escape");
+    ui.update(|w, cx| w.click(("compare-col-info", 1usize), cx));
+    ui.run_until_parked();
+    ui.simulate_keystrokes("escape");
+    add_family_alias(&svc, _dir);
+    ui.update(|w, cx| w.click(("compare-col-act", 0usize), cx));
+    ui.run_until_parked();
+    ui.update(|w, _| assert!(visible(w, "多个字族使用名称「Family 00」")));
+
+    // A free-form lookup still accepts localized aliases.
+    let active = svc
+        .activate_fonts(
+            &["Family 00".into()],
+            font_core::activator::ActivationMode::Persistent,
+        )
+        .unwrap();
+    assert_eq!(active.activated.len(), 2);
+    // Updating an unambiguous column also refreshes the active state for column 0.
+    ui.update(|w, cx| w.click(("compare-col-act", 1usize), cx));
+    ui.run_until_parked();
+    assert!(
+        svc.get_family_detail("Family 01", false)
+            .unwrap()
+            .is_active()
+    );
+    ui.update(|w, cx| w.click(("compare-col-act", 0usize), cx));
+    ui.run_until_parked();
+    for family in ["Family 00", "Other"] {
+        assert!(svc.get_family_detail(family, false).unwrap().is_active());
+    }
+}
+
+#[test]
+fn a_filtered_compare_shortcut_cannot_expand_a_primary_name_to_an_alias() {
+    let Library { ui, shell, _dir } = &mut Library::filtered_compare();
+    let svc = ui.update(|_, cx| shell.read(cx).service_arc().unwrap());
+    add_family_alias(&svc, _dir);
     ui.simulate_keystrokes("escape space");
     ui.run_until_parked();
     assert!(!svc.get_family_detail("Other", false).unwrap().is_active());

@@ -1001,12 +1001,16 @@ pub fn fmt_conflicts_count(lang: LanguagePref, count: usize) -> String {
     }
 }
 
-pub fn fmt_ambiguous_compare_name(lang: LanguagePref, family: &str) -> String {
-    match lang {
-        LanguagePref::ZhCn => format!("多个字族使用名称「{family}」，未执行操作"),
-        LanguagePref::En => {
-            format!("Multiple families use the name \"{family}\". No changes made.")
-        }
+pub fn fmt_service_error(lang: LanguagePref, error: &wfm::ServiceError) -> String {
+    match error {
+        wfm::ServiceError::AmbiguousFamily(family) => match lang {
+            LanguagePref::ZhCn => format!("多个字族使用名称「{family}」，未执行操作"),
+            LanguagePref::En => {
+                format!("Multiple families use the name \"{family}\". No changes made.")
+            }
+        },
+        wfm::ServiceError::TargetNotFound(family) => fmt_missing_family(lang, family),
+        _ => error.to_string(),
     }
 }
 
