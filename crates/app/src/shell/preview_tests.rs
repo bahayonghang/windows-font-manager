@@ -338,6 +338,36 @@ fn dragging_and_independent_controls_do_not_dispatch_a_family_click() {
 }
 
 #[test]
+fn ctrl_deselection_leaves_a_range_anchor_not_a_shortcut_target() {
+    let Library { ui, shell, .. } = &mut Library::new();
+    ui.update(|w, cx| {
+        assert!(shell.read(cx).is_family_selected("Family 00"));
+        w.click_with_modifiers(
+            ("family-card", 0usize),
+            Modifiers {
+                control: true,
+                ..Default::default()
+            },
+            cx,
+        );
+        assert!(!shell.read(cx).is_family_selected("Family 00"));
+        w.press("f", cx);
+        w.press("c", cx);
+        shell.update(cx, |app, cx| app.reload_cached(cx));
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        let app = shell.read(cx);
+        assert!(!app.families()[0].favorite);
+        assert!(!app.is_in_compare("Family 00"));
+        assert!(!app.is_family_selected("Family 00"));
+        w.press("shift-right", cx);
+        assert!(shell.read(cx).is_family_selected("Family 00"));
+        assert!(shell.read(cx).is_family_selected("Family 01"));
+    });
+}
+
+#[test]
 fn leaving_compare_does_not_extend_a_browser_selection_with_a_hidden_preview() {
     for exit in ["escape", "btn-compare", "view-grid"] {
         let Library { ui, shell, .. } = &mut Library::filtered_compare();
@@ -365,6 +395,79 @@ fn leaving_compare_does_not_extend_a_browser_selection_with_a_hidden_preview() {
             assert!(w.find("batch-clear").visible());
             assert!(shell.read(cx).is_family_selected("Family 13"));
         });
+    }
+}
+
+#[test]
+fn compare_shortcuts_cannot_use_the_range_in_the_background_grid() {
+    let Library { ui, shell, .. } = &mut Library::new();
+    ui.update(|w, cx| {
+        w.press("shift-right", cx);
+        for i in 0..3usize {
+            w.click(("card-cmp", i), cx);
+        }
+        w.click("btn-compare", cx);
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        w.click(("compare-col-remove", 1usize), cx);
+        w.press("shift-delete", cx);
+        assert!(shell.read(cx).trash_state.pending_confirm.is_none());
+        w.press("escape", cx);
+        w.press("shift-right", cx);
+        for name in ["Family 00", "Family 01", "Family 02"] {
+            assert!(shell.read(cx).is_family_selected(name));
+        }
+    });
+}
+
+#[test]
+fn removing_a_compared_preview_releases_shortcuts_even_when_the_card_still_matches() {
+    for remove in ["column", "clear", "preview"] {
+        let Library { ui, shell, .. } = &mut Library::new();
+        ui.update(|w, cx| {
+            for i in 0..3usize {
+                w.click(("card-cmp", i), cx);
+            }
+            w.click("btn-compare", cx);
+        });
+        ui.run_until_parked();
+        ui.update(|w, cx| {
+            w.click(("compare-col-info", 1usize), cx);
+            assert!(shell.read(cx).is_family_selected("Family 01"));
+        });
+        ui.run_until_parked();
+        ui.update(|w, cx| {
+            if remove == "preview" {
+                w.click("detail-compare-toggle", cx);
+            }
+            w.press("escape", cx);
+            match remove {
+                "column" => w.click(("compare-col-remove", 1usize), cx),
+                "clear" => w.click("compare-clear-all", cx),
+                _ => {}
+            }
+            shell.update(cx, |app, cx| app.reload_cached(cx));
+        });
+        ui.run_until_parked();
+        ui.simulate_keystrokes("shift-delete");
+        ui.update(|w, cx| {
+            assert!(
+                shell.read(cx).trash_state.pending_confirm.is_none(),
+                "{remove}"
+            );
+            w.press("f", cx);
+        });
+        ui.run_until_parked();
+        ui.update(|w, cx| {
+            let app = shell.read(cx);
+            assert_eq!(app.families()[1].family, "Family 01");
+            assert!(!app.families()[1].favorite && !app.is_family_selected("Family 01"));
+            w.press("escape", cx);
+            w.press("delete", cx);
+        });
+        ui.run_until_parked();
+        ui.update(|_, cx| assert!(shell.read(cx).trash_state.trash_items.is_empty()));
     }
 }
 
@@ -582,6 +685,32 @@ fn closing_a_loading_family_and_refreshing_the_next_only_shows_the_next_note() {
             app.detail_state.note_input.read(cx).value().as_str(),
             "unsaved"
         );
+    });
+}
+
+#[test]
+fn deleting_the_entire_range_does_not_arm_delete_for_the_first_survivor() {
+    let Library { ui, shell, .. } = &mut Library::new();
+    ui.update(|w, cx| {
+        w.press("right", cx);
+        w.press("shift-right", cx);
+        assert!(shell.read(cx).is_family_selected("Family 01"));
+        assert!(shell.read(cx).is_family_selected("Family 02"));
+        w.press("delete", cx);
+    });
+    ui.run_until_parked();
+    ui.update(|_, cx| {
+        assert_eq!(shell.read(cx).trash_state.trash_items.len(), 2);
+        shell.update(cx, |app, cx| app.reload_cached(cx));
+    });
+    ui.run_until_parked();
+    ui.simulate_keystrokes("delete");
+    ui.run_until_parked();
+    ui.update(|_, cx| {
+        let app = shell.read(cx);
+        assert_eq!(app.trash_state.trash_items.len(), 2);
+        assert_eq!(app.families()[0].family, "Family 00");
+        assert!(!app.is_family_selected("Family 00"));
     });
 }
 

@@ -232,17 +232,22 @@ pub(crate) fn reconcile_family_selection(
     selection_anchor: &mut Option<String>,
     selected_families: &mut HashSet<String>,
 ) {
-    selected_families.retain(|sel| families.iter().any(|f| &f.family == sel));
-    let current_valid = selected_family
-        .as_deref()
-        .is_some_and(|sel| families.iter().any(|f| f.family == sel));
-    if !current_valid {
-        *selected_family = families.first().map(|f| f.family.clone());
-    }
-    if selected_families.is_empty()
-        && let Some(ref sel) = *selected_family
+    // Initialize a newly populated browser, never a just-emptied selection.
+    if selected_family.is_none()
+        && selected_families.is_empty()
+        && let Some(first) = families.first()
     {
-        selected_families.insert(sel.clone());
+        selected_families.insert(first.family.clone());
+    }
+    selected_families.retain(|sel| families.iter().any(|f| &f.family == sel));
+    if !families
+        .iter()
+        .any(|f| Some(&f.family) == selected_family.as_ref())
+    {
+        *selected_family = families
+            .iter()
+            .find(|f| selected_families.contains(&f.family))
+            .map(|f| f.family.clone());
     }
     let anchor_valid = selection_anchor
         .as_deref()
@@ -359,6 +364,7 @@ pub struct AppShell {
     selected_family: Option<String>,
     selection_anchor: Option<String>,
     selected_families: HashSet<String>,
+    selection_from_compare: bool,
     pending_jump_family: Option<String>,
     cached_search_candidates: Vec<ContextSearchCandidate>,
     catalog_coord: CatalogLoadCoordinator,
@@ -723,6 +729,7 @@ impl AppShell {
             selected_family,
             selection_anchor,
             selected_families,
+            selection_from_compare: false,
             pending_jump_family: None,
             cached_search_candidates: Vec::new(),
             catalog_coord: CatalogLoadCoordinator::default(),
@@ -1082,8 +1089,13 @@ impl AppShell {
         &mut self.preview_cache
     }
 
+    fn has_current_selection(&self) -> bool {
+        !self.selected_families.is_empty()
+            && (!self.compare_state.active || self.selection_from_compare)
+    }
+
     pub fn is_family_selected(&self, family: &str) -> bool {
-        self.selected_families.contains(family)
+        self.has_current_selection() && self.selected_families.contains(family)
     }
 
     fn select_only(&mut self, family: &str) {
@@ -1091,26 +1103,27 @@ impl AppShell {
         self.selected_families.insert(family.to_owned());
         self.selected_family = Some(family.to_owned());
         self.selection_anchor = Some(family.to_owned());
+        self.selection_from_compare = self.compare_state.active;
     }
 
     fn owns_preview_target(&self, name: &str) -> bool {
         self.detail_state.open_family.as_deref() == Some(name)
-            || (self.compare_state.active && self.is_in_compare(name))
+            || (self.selection_from_compare && self.is_in_compare(name))
     }
 
     fn clear_selection(&mut self) {
         self.selected_families.clear();
         self.selected_family = None;
         self.selection_anchor = None;
+        self.selection_from_compare = false;
     }
 
-    // A preview can select a single Family outside the browser filter. Once
-    // its owning view is gone, neither it nor a substitute is a batch target.
+    // A removed column cannot fall back to a matching card behind Compare.
     fn release_hidden_selection(&mut self) {
         if self.selected_families.len() == 1
-            && let Some(name) = self.selected_family.as_deref()
+            && let Some(name) = self.selected_families.iter().next()
             && !self.owns_preview_target(name)
-            && !self.families.iter().any(|f| f.family == name)
+            && (self.selection_from_compare || !self.families.iter().any(|f| &f.family == name))
         {
             self.clear_selection();
         }
@@ -1479,18 +1492,27 @@ impl AppShell {
     }
 
     fn selected_target_families(&self) -> Vec<String> {
-        let mut targets: Vec<String> = self
-            .families
-            .iter()
-            .filter(|f| self.selected_families.contains(&f.family))
-            .map(|f| f.family.clone())
-            .collect();
-        if targets.is_empty()
-            && let Some(ref single) = self.selected_family
-        {
-            targets.push(single.clone());
+        if self.selection_from_compare {
+            return self.selected_families.iter().cloned().collect();
         }
-        targets
+        self.families
+            .iter()
+            .filter(|f| self.is_family_selected(&f.family))
+            .map(|f| f.family.clone())
+            .collect()
+    }
+
+    // Ctrl can deselect the cursor without moving the Shift range anchor.
+    fn primary_selection(&self) -> Option<&String> {
+        self.selected_family
+            .as_ref()
+            .filter(|name| self.is_family_selected(name))
+            .or_else(|| {
+                self.families
+                    .iter()
+                    .map(|f| &f.family)
+                    .find(|name| self.is_family_selected(name))
+            })
     }
 
     pub fn activate_selected_families(&mut self, mode: ActivationMode, cx: &mut Context<Self>) {
@@ -1572,7 +1594,7 @@ impl AppShell {
     }
 
     fn handle_compare_shortcut(&mut self, cx: &mut Context<Self>) {
-        let Some(family) = self.selected_family.clone() else {
+        let Some(family) = self.primary_selection().cloned() else {
             if self.compare_state.count() >= 2 {
                 self.toggle_compare_view(cx);
             }
@@ -1600,7 +1622,7 @@ impl AppShell {
         let non_sys_targets: Vec<String> = self
             .families
             .iter()
-            .filter(|f| self.selected_families.contains(&f.family) && !f.is_system())
+            .filter(|f| self.is_family_selected(&f.family) && !f.is_system())
             .map(|f| f.family.clone())
             .collect();
         if non_sys_targets.is_empty() {
@@ -1836,7 +1858,7 @@ impl AppShell {
 
         if !mods.control && !mods.alt {
             match key {
-                "space" => {
+                "space" if self.has_current_selection() => {
                     self.toggle_activation_for_selection(cx);
                     return true;
                 }
@@ -2068,6 +2090,7 @@ impl AppShell {
     fn leave_compare(&mut self) {
         if self.compare_state.active {
             self.compare_state.active = false;
+            self.selection_from_compare = false;
             self.release_hidden_selection();
         }
     }
@@ -2247,10 +2270,9 @@ impl AppShell {
     }
 
     pub fn clear_multi_selection(&mut self, cx: &mut Context<Self>) {
-        self.selected_families.clear();
-        if let Some(ref f) = self.selected_family {
-            self.selected_families.insert(f.clone());
-        }
+        let primary = self.primary_selection().cloned();
+        self.selected_families
+            .retain(|f| Some(f) == primary.as_ref());
         cx.notify();
     }
 
@@ -3105,21 +3127,18 @@ impl AppShell {
             }
         }
         if self.selected_families.len() == 1
-            && let Some(name) = self.selected_family.as_deref()
+            && let Some(name) = self.selected_families.iter().next()
+            && self.owns_preview_target(name)
         {
             if !exists(name) {
-                // Delete must not silently acquire the first unrelated result.
                 self.clear_selection();
-                return;
             }
-            if self.owns_preview_target(name) {
-                return;
-            }
+            return;
         }
         // Keep intentional deselection across refreshes. Only a newly
         // populated browser needs an initial cursor.
         let initialize = self.families.is_empty() && !self.compare_state.active;
-        if initialize || self.selected_family.is_some() {
+        if initialize || self.selected_family.is_some() || !self.selected_families.is_empty() {
             reconcile_family_selection(
                 &cat.families,
                 &mut self.selected_family,
@@ -3427,7 +3446,7 @@ impl AppShell {
                     ))
                     .child(render_snapshots_section(
                         &self.snapshots,
-                        !self.selected_families.is_empty(),
+                        self.has_current_selection(),
                         lang,
                         cx,
                     )),
@@ -3540,7 +3559,7 @@ impl AppShell {
             .into_any_element()
     }
     fn render_batch_bar(&self, cx: &mut Context<Self>) -> Option<Div> {
-        if self.selected_families.len() <= 1 {
+        if !self.has_current_selection() || self.selected_families.len() <= 1 {
             return None;
         }
         let t = cx.global::<UiTheme>().tokens;
