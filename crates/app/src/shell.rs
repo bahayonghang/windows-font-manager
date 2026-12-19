@@ -3055,12 +3055,23 @@ impl AppShell {
 
                 match outcome {
                     Ok(cat) => {
-                        reconcile_family_selection(
-                            &cat.families,
-                            &mut shell.selected_family,
-                            &mut shell.selection_anchor,
-                            &mut shell.selected_families,
-                        );
+                        // A preview (or its Compare column after dismissal) can
+                        // still own the selection outside the filtered browser.
+                        // Only the unfiltered catalog can confirm it still exists.
+                        let keep_target = shell.selected_families.len() == 1
+                            && shell.selected_family.as_ref().is_some_and(|name| {
+                                (shell.detail_state.open_family.as_ref() == Some(name)
+                                    || (shell.compare_state.active && shell.is_in_compare(name)))
+                                    && cat.jump_candidates.iter().any(|f| &f.family == name)
+                            });
+                        if !keep_target {
+                            reconcile_family_selection(
+                                &cat.families,
+                                &mut shell.selected_family,
+                                &mut shell.selection_anchor,
+                                &mut shell.selected_families,
+                            );
+                        }
                         shell
                             .trash_state
                             .apply_loaded(Some(cat.trash_items), libraries);

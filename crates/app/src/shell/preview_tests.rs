@@ -289,6 +289,17 @@ fn filtered_out_system_family_stays_read_only_in_compare_preview_menu() {
         assert_eq!(app.filter_state.format, Some(FontFormat::Ttf));
         assert_eq!(app.filter_state.sort, SortOrder::NameDesc);
         assert_eq!(app.families()[0].family, "Family 19");
+        assert!(app.is_family_selected("Read Only"));
+        w.press("f", cx);
+    });
+    ui.run_until_parked();
+    ui.update(|_, cx| {
+        let app = shell.read(cx);
+        assert!(!app.families()[0].favorite);
+        let svc = app.service_arc().unwrap();
+        let detail = svc.get_family_detail("Read Only", true).unwrap();
+        assert!(!detail.curation.favorite);
+        assert!(app.is_family_selected("Read Only"));
     });
 }
 
@@ -431,6 +442,7 @@ fn a_catalog_refresh_cannot_hide_a_concurrent_preview_failure() {
     ui.update(|w, cx| {
         let app = shell.read(cx);
         assert!(!app.detail_state.is_open());
+        assert!(!app.is_family_selected("Family 02"));
         assert!(app.root_focus.is_focused(w));
         assert!(
             app.last_error()
