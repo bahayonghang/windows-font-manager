@@ -173,6 +173,18 @@ impl DetailPanelState {
         let note_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(lang, StrKey::DetailNotePlaceholder))
         });
+        // Session activation and catalog refreshes can remove a focused control.
+        // Restore focus only when its surviving ancestor belongs to this preview.
+        cx.on_focus_lost(window, |shell, window, cx| {
+            if let Some(target) = window.focus_lost_restore_target(cx)
+                && shell.detail_state.focus.contains(&target, window)
+            {
+                window.focus(&target, cx);
+                // Focus changes in this listener do not schedule a repaint.
+                window.defer(cx, |window, _| window.refresh());
+            }
+        })
+        .detach();
         // The editable row and the action strip are at opposite ends of the
         // scroll area. Keep them in view when Tab wraps past the pinned header.
         let actions_focus = cx.focus_handle();
@@ -883,6 +895,7 @@ fn render_actions(
             let sess_family = detail.family.clone();
             actions = actions.child(
                 dialog_action("detail-session-toggle", t)
+                    .test_support()
                     .px(px(SPACE_SM))
                     .py(px(2.))
                     .rounded(px(RADIUS_CONTROL))

@@ -2559,7 +2559,7 @@ fn keyboard_focus_is_distinct_from_selection_without_resizing_a_face() {
 }
 
 #[test]
-fn keyboard_face_choice_stays_visible_and_survives_a_catalog_reorder() {
+fn keyboard_face_choice_survives_a_catalog_reorder_and_focus_recovers_on_removal() {
     let Library { ui, shell, _dir } = &mut Library::new();
     let svc = ui.update(|_, cx| shell.read(cx).service_arc().unwrap());
     let add_face = |style: &str, weight| {
@@ -2616,6 +2616,59 @@ fn keyboard_face_choice_stays_visible_and_survives_a_catalog_reorder() {
         w.press("enter", cx);
     });
     assert_eq!(selected(ui), bold, "Enter must still select Bold");
+
+    fs::remove_file(&bold.path).unwrap();
+    svc.scan().unwrap();
+    ui.update(|_, cx| shell.update(cx, |app, cx| app.reload_cached(cx)));
+    ui.run_until_parked();
+    assert_ne!(selected(ui), bold);
+    ui.simulate_keystrokes("tab");
+    ui.update(|w, cx| assert!(shell.read(cx).detail_state.focus.contains_focused(w, cx)));
+    ui.simulate_keystrokes("escape");
+    ui.update(|w, cx| assert!(shell.read(cx).root_focus.is_focused(w)));
+}
+
+fn focused_action(w: &gpui_kit::Window, id: &'static str) -> bool {
+    let button = w.find(id);
+    button.visible() && painted_control(w, button).2 == gpui_kit::BorderStyle::Dashed
+}
+
+fn tab_to_action(id: &'static str, w: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
+    for _ in 0..16 {
+        w.press("tab", cx);
+        if focused_action(w, id) {
+            return;
+        }
+    }
+    panic!("{id} was not keyboard accessible");
+}
+
+#[test]
+fn escape_still_closes_the_preview_when_session_activation_removes_the_focused_button() {
+    let Library { ui, shell, .. } = &mut Library::new();
+    ui.update(|w, cx| w.click(("family-card", 0usize), cx));
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        tab_to_action("detail-session-toggle", w, cx);
+        w.press("enter", cx);
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        let svc = shell.read(cx).service_arc().unwrap();
+        assert!(
+            svc.get_family_detail("Family 00", false)
+                .unwrap()
+                .is_active()
+        );
+        assert!(w.try_find("detail-session-toggle").is_none());
+        assert!(w.find("preview-scope").visible());
+    });
+    ui.simulate_keystrokes("escape");
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        assert!(w.try_find("preview-scope").is_none());
+        assert!(shell.read(cx).root_focus.is_focused(w));
+    });
 }
 
 #[test]
@@ -2633,28 +2686,20 @@ fn export_actions_are_two_tab_stops_after_compare_and_both_skipped_while_busy() 
             w.render_frame(cx);
             assert!(w.find("detail-export-zip").visible());
             assert!(w.find("detail-export-dir").visible());
-            let focused = |w: &gpui_kit::Window, id: &'static str| {
-                let button = w.find(id);
-                button.visible() && painted_control(w, button).2 == gpui_kit::BorderStyle::Dashed
-            };
-            for _ in 0..16 {
-                w.press("tab", cx);
-                if focused(w, "detail-compare-toggle") {
-                    break;
-                }
-            }
-            assert!(focused(w, "detail-compare-toggle"));
+            tab_to_action("detail-compare-toggle", w, cx);
             if !exporting {
                 for id in ["detail-export-zip", "detail-export-dir"] {
                     w.press("tab", cx);
-                    assert!(focused(w, id), "{id}");
+                    assert!(focused_action(w, id), "{id}");
                 }
             }
             w.press("tab", cx);
-            assert!(!focused(w, "detail-export-zip") && !focused(w, "detail-export-dir"));
+            assert!(
+                !focused_action(w, "detail-export-zip") && !focused_action(w, "detail-export-dir")
+            );
             assert!(shell.read(cx).detail_state.focus.contains_focused(w, cx));
             w.press("shift-tab", cx);
-            assert!(focused(
+            assert!(focused_action(
                 w,
                 if exporting {
                     "detail-compare-toggle"
