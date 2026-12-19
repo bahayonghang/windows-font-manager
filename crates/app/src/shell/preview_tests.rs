@@ -21,6 +21,7 @@ use super::AppShell;
 use crate::material::OsFacts;
 use crate::theme::{AccentPreset, Mode, Tint, Tokens, UiTheme, tests::ratio};
 
+/// A disposable Library with its headless browser, synthetic System source and test data root.
 struct Library {
     shell: Entity<AppShell>,
     ui: VisualTestContext,
@@ -964,6 +965,32 @@ fn late_specimen_bitmap_cannot_replace_the_next_familys_painted_face() {
     ui.update(|w, _| assert!(w.has_image_atlas_entry(&previous)));
 }
 
+fn request_preview_trash(w: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
+    w.right_click("detail-panel-header", cx);
+    w.press("end", cx);
+    w.press("enter", cx);
+}
+
+#[test]
+fn repeated_preview_trash_reports_busy_then_the_original_file_error_in_place() {
+    let Library { ui, shell, _dir } =
+        &mut Library::with_language(UiScalePref::Standard, LanguagePref::En);
+    ui.update(|w, cx| w.click(("card-info", 1usize), cx));
+    ui.run_until_parked();
+    fs::remove_file(_dir.path().join("fonts/Family 01.ttf")).unwrap();
+    ui.update(|w, cx| {
+        request_preview_trash(w, cx);
+        request_preview_trash(w, cx);
+        assert_preview_feedback(w, "This request was not queued");
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        assert_preview_feedback(w, "Family 01.ttf");
+        assert!(!visible(w, "This request was not queued"));
+        assert!(shell.read(cx).trash_state.trash_items.is_empty());
+    });
+}
+
 #[test]
 fn overlapping_delete_cannot_replace_the_first_trash_failure() {
     for during_refresh in [false, true] {
@@ -1031,11 +1058,7 @@ fn deleting_the_entire_range_does_not_arm_delete_for_the_first_survivor() {
 #[test]
 fn trash_from_compare_frees_the_slot_without_retargeting_delete() {
     let Library { ui, shell, .. } = &mut Library::filtered_compare();
-    ui.update(|w, cx| {
-        w.right_click("detail-panel-header", cx);
-        w.press("end", cx);
-        w.press("enter", cx);
-    });
+    ui.update(request_preview_trash);
     ui.run_until_parked();
     ui.update(|w, cx| {
         let app = shell.read(cx);
@@ -1075,9 +1098,7 @@ fn moving_a_preview_to_trash_dismisses_only_that_family_without_a_load_error() {
         ui.run_until_parked();
         let family = ui.update(|w, cx| {
             let family = shell.read(cx).families()[index].family.clone();
-            w.right_click("detail-panel-header", cx);
-            w.press("end", cx);
-            w.press("enter", cx);
+            request_preview_trash(w, cx);
             if switch {
                 w.press("escape", cx);
                 w.click(("family-card", 0usize), cx);
@@ -1135,11 +1156,7 @@ fn failed_trash_keeps_the_preview_and_reports_the_missing_file() {
     });
     ui.run_until_parked();
     fs::remove_file(_dir.path().join("fonts/Family 01.ttf")).unwrap();
-    ui.update(|w, cx| {
-        w.right_click("detail-panel-header", cx);
-        w.press("end", cx);
-        w.press("enter", cx);
-    });
+    ui.update(request_preview_trash);
     ui.run_until_parked();
     ui.update(|w, cx| {
         let app = shell.read(cx);
@@ -1167,11 +1184,7 @@ fn preview_with_failed_trash() -> Library {
     ui.update(|w, cx| w.click(("family-card", 1usize), cx));
     ui.run_until_parked();
     fs::remove_file(_dir.path().join("fonts/Family 01.ttf")).unwrap();
-    ui.update(|w, cx| {
-        w.right_click("detail-panel-header", cx);
-        w.press("end", cx);
-        w.press("enter", cx);
-    });
+    ui.update(request_preview_trash);
     ui.run_until_parked();
     ui.update(|w, _| assert_preview_feedback(w, "Family 01.ttf"));
     lib
@@ -1463,11 +1476,7 @@ fn partial_trash_keeps_the_surviving_face_and_shows_both_outcomes() {
     ui.run_until_parked();
     fs::remove_file(fonts.join("Bold.ttf")).unwrap();
     fs::remove_file(fonts.join("Light.ttf")).unwrap();
-    ui.update(|w, cx| {
-        w.right_click("detail-panel-header", cx);
-        w.press("end", cx);
-        w.press("enter", cx);
-    });
+    ui.update(request_preview_trash);
     ui.run_until_parked();
     ui.update(|w, cx| {
         let app = shell.read(cx);
