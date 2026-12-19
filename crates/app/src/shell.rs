@@ -1976,38 +1976,37 @@ impl AppShell {
 
     pub fn toggle_compare_family(&mut self, family: String, cx: &mut Context<Self>) {
         let lang = self.language;
-        match self.compare_state.toggle_family(family.clone()) {
+        let message = match self.compare_state.toggle_family(family.clone()) {
             CompareToggleOutcome::Added => {
                 let count = self.compare_state.count();
-                self.last_notice = Some(match lang {
+                self.set_error(None);
+                match lang {
                     LanguagePref::ZhCn => {
                         format!("已将「{family}」加入对比（{count}/{MAX_COMPARE_FAMILIES}）")
                     }
                     LanguagePref::En => {
                         format!("Added \"{family}\" to Compare ({count}/{MAX_COMPARE_FAMILIES})")
                     }
-                });
-                self.last_error = None;
+                }
             }
             CompareToggleOutcome::Removed => {
                 self.release_hidden_selection();
-                self.last_notice = Some(match lang {
+                self.set_error(None);
+                match lang {
                     LanguagePref::ZhCn => format!("已将「{family}」移出对比"),
                     LanguagePref::En => format!("Removed \"{family}\" from Compare"),
-                });
-                self.last_error = None;
+                }
             }
-            CompareToggleOutcome::LimitReached => {
-                self.last_notice = Some(match lang {
-                    LanguagePref::ZhCn => {
-                        format!("最多同时对比 {MAX_COMPARE_FAMILIES} 个字族，请先移除一个后再添加")
-                    }
-                    LanguagePref::En => format!(
-                        "Compare supports up to {MAX_COMPARE_FAMILIES} families — remove one first"
-                    ),
-                });
-            }
-        }
+            CompareToggleOutcome::LimitReached => match lang {
+                LanguagePref::ZhCn => {
+                    format!("最多同时对比 {MAX_COMPARE_FAMILIES} 个字族，请先移除一个后再添加")
+                }
+                LanguagePref::En => format!(
+                    "Compare supports up to {MAX_COMPARE_FAMILIES} families — remove one first"
+                ),
+            },
+        };
+        self.set_notice(Some(message));
         cx.notify();
     }
 
@@ -2104,9 +2103,9 @@ impl AppShell {
                 match res {
                     Ok(notice) => {
                         if notice.is_some() {
-                            shell.last_notice = notice;
+                            shell.set_notice(notice);
                         }
-                        shell.last_error = None;
+                        shell.set_error(None);
                         shell.compare_state.invalidate_cache();
                         shell.reload_cached(cx);
                         if refresh_tray {
@@ -2114,7 +2113,7 @@ impl AppShell {
                         }
                     }
                     Err(err) => {
-                        shell.last_error = Some(err.to_string());
+                        shell.set_error(Some(err.to_string()));
                     }
                 }
                 cx.notify();
@@ -2905,20 +2904,38 @@ impl AppShell {
         self.service.clone()
     }
 
+    // Feedback belongs to the foreground surface. Leave existing browser
+    // banners in place so even a long error cannot move the virtual list.
     pub(crate) fn set_notice(&mut self, msg: Option<String>) {
-        self.last_notice = msg;
+        if self.detail_state.is_open() {
+            self.detail_state.notice = msg;
+        } else {
+            self.last_notice = msg;
+        }
     }
 
     pub(crate) fn set_error(&mut self, msg: Option<String>) {
-        self.last_error = msg;
+        if self.detail_state.is_open() {
+            self.detail_state.error = msg;
+        } else {
+            self.last_error = msg;
+        }
     }
 
     pub(crate) fn last_notice(&self) -> Option<&str> {
-        self.last_notice.as_deref()
+        if self.detail_state.is_open() {
+            self.detail_state.notice.as_deref()
+        } else {
+            self.last_notice.as_deref()
+        }
     }
 
     pub(crate) fn last_error(&self) -> Option<&str> {
-        self.last_error.as_deref()
+        if self.detail_state.is_open() {
+            self.detail_state.error.as_deref()
+        } else {
+            self.last_error.as_deref()
+        }
     }
 
     pub(crate) fn http_running_port(&self) -> Option<u16> {
@@ -3106,7 +3123,7 @@ impl AppShell {
 
         refresh_open_detail(self, cx);
         let preview_generation = self.detail_state.generation;
-        let previous_error = self.last_error.clone();
+        let previous_error = self.last_error().map(str::to_owned);
 
         cx.spawn(async move |this, cx| {
             let (cat_res, libraries) = cx
@@ -3159,14 +3176,14 @@ impl AppShell {
                         // A successful read resolves only a pre-existing error,
                         // never a concurrent preview failure or Trash warning.
                         if shell.detail_state.generation == preview_generation
-                            && shell.last_error == previous_error
+                            && shell.last_error() == previous_error.as_deref()
                         {
-                            shell.last_error = None;
+                            shell.set_error(None);
                         }
                     }
                     Err(err) => {
                         shell.trash_state.apply_loaded(None, libraries);
-                        shell.last_error = Some(err);
+                        shell.set_error(Some(err));
                     }
                 }
                 shell.refresh_tray_snapshot(cx);

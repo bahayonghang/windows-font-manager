@@ -659,10 +659,28 @@ fn moving_a_preview_to_trash_dismisses_only_that_family_without_a_load_error() {
     }
 }
 
+fn assert_preview_feedback(w: &gpui_kit::Window, message: &str) {
+    let dialog = w.find("preview-scope").bounds();
+    let header = w.find("detail-panel-header").bounds();
+    let texts = gpui_kit::base::test_support::texts(w);
+    let text = texts
+        .iter()
+        .find(|t| t.visible() && t.text().contains(message))
+        .unwrap_or_else(|| panic!("no visible feedback containing {message}"));
+    let bounds = text.bounds();
+    assert!(bounds.top() >= header.bottom() && bounds.bottom() <= dialog.bottom());
+    assert!(bounds.left() >= dialog.left() && bounds.right() <= dialog.right());
+}
+
 #[test]
 fn failed_trash_keeps_the_preview_and_reports_the_missing_file() {
     let Library { ui, shell, _dir } = &mut Library::new();
-    ui.update(|w, cx| w.click(("family-card", 1usize), cx));
+    let card = ("family-card", 1usize);
+    let before = ui.update(|w, cx| {
+        let bounds = w.find(card).bounds();
+        w.click(card, cx);
+        bounds
+    });
     ui.run_until_parked();
     fs::remove_file(_dir.path().join("fonts/Family 01.ttf")).unwrap();
     ui.update(|w, cx| {
@@ -681,6 +699,41 @@ fn failed_trash_keeps_the_preview_and_reports_the_missing_file() {
             app.last_error()
                 .is_some_and(|msg| msg.contains("Family 01.ttf"))
         );
+        assert_eq!(w.find(card).bounds(), before);
+        assert_preview_feedback(w, "Family 01.ttf");
+        w.press("end", cx);
+        assert!(w.find("preview-note").visible());
+        assert_preview_feedback(w, "Family 01.ttf");
+        w.press("escape", cx);
+        assert_eq!(w.find(card).bounds(), before);
+    });
+}
+
+#[test]
+fn preview_actions_report_in_place_without_replacing_browser_feedback() {
+    let Library { ui, shell, .. } = &mut Library::new();
+    let card = ("family-card", 1usize);
+    let before = ui.update(|w, cx| {
+        w.click(("card-cmp", 0usize), cx);
+        let bounds = w.find(card).bounds();
+        w.click(card, cx);
+        bounds
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        w.click("detail-compare-toggle", cx);
+        assert_preview_feedback(w, "Family 01");
+        w.click("detail-fav-btn", cx);
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        assert!(shell.read(cx).families()[1].favorite);
+        assert_preview_feedback(w, "已收藏字族「Family 01」");
+        assert_eq!(w.find(card).bounds(), before);
+        w.press("escape", cx);
+        assert_eq!(w.find(card).bounds(), before);
+        w.click(("family-card", 2usize), cx);
+        assert!(shell.read(cx).last_notice().is_none());
     });
 }
 
@@ -858,6 +911,8 @@ fn minimum_window_can_reach_edit_and_save_a_note_without_moving_close() {
             Some("a b")
         );
         assert!(!app.families()[0].is_active());
+        assert_preview_feedback(w, "已更新字族备注");
+        assert!(w.find("preview-note").visible());
         w.click("detail-close-btn", cx);
         assert!(shell.read(cx).root_focus.is_focused(w));
     });

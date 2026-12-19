@@ -16,6 +16,7 @@ use font_core::model::{FaceId, LanguagePref, LicenseVerdict, TagColorKey};
 use font_core::raster::{DEFAULT_CJK_PREVIEW_TEXT, DEFAULT_LATIN_PREVIEW_TEXT};
 use gpui_kit::base::FocusTrapElement;
 use gpui_kit::component::input::InputState;
+use gpui_kit::component::label::Label;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -23,7 +24,7 @@ use gpui_kit::*;
 use crate::i18n::{
     StrKey, fmt_detail_active_style, fmt_detail_conflicts_banner, fmt_detail_face_chars,
     fmt_detail_faces_heading, fmt_detail_glyphs_heading, fmt_detail_opentype_heading,
-    license_verdict_label, tr,
+    fmt_error_banner, license_verdict_label, tr,
 };
 use crate::overlays::{dialog_action, opaque_panel};
 use crate::preview_cache::{PreviewLookup, PreviewRequest, ink_channels_from_tint};
@@ -140,6 +141,8 @@ pub struct DetailPanelState {
     pub glyphs_expanded: bool,
     pub note_input: Entity<InputState>,
     pub exporting: bool,
+    pub notice: Option<String>,
+    pub error: Option<String>,
 }
 
 impl Deref for DetailPanelState {
@@ -189,6 +192,8 @@ impl DetailPanelState {
             glyphs_expanded: true,
             note_input,
             exporting: false,
+            notice: None,
+            error: None,
         }
     }
 
@@ -245,6 +250,8 @@ fn load_detail(shell: &mut AppShell, family: &str, cx: &mut Context<AppShell>) {
     let (req_gen, switching_family) = shell.detail_state.begin_open(family);
     if switching_family {
         shell.detail_state.scroll = ScrollHandle::new();
+        shell.detail_state.notice = None;
+        shell.detail_state.error = None;
     }
     let target_family = family.to_owned();
     cx.notify();
@@ -452,6 +459,13 @@ pub fn render_detail_modal(
             .child(tr(shell.language(), StrKey::DetailLoading))
             .into_any_element()
     };
+    let error = shell.last_error();
+    let notice = shell.last_notice();
+    let role = if error.is_some() {
+        Role::Alert
+    } else {
+        Role::Status
+    };
     let panel = opaque_panel("family-preview", t)
         .occlude()
         .role(Role::Dialog)
@@ -485,6 +499,36 @@ pub fn render_detail_modal(
             cx.notify();
         }))
         .child(title)
+        .when(error.is_some() || notice.is_some(), |panel| {
+            // Keep failures in sight even when the specimen is scrolled to
+            // the note editor. A long path cannot push the body off screen.
+            panel.child(
+                v_flex()
+                    .id("preview-feedback")
+                    .role(role)
+                    .flex_shrink_0()
+                    .max_h(px(height / 4.))
+                    .overflow_y_scroll()
+                    .px(px(SPACE_LG))
+                    .pb(px(SPACE_SM))
+                    .when_some(error, |el, err| {
+                        el.child(
+                            Label::new(fmt_error_banner(shell.language(), err))
+                                .flex_shrink_0()
+                                .type_meta()
+                                .text_color(t.danger.color()),
+                        )
+                    })
+                    .when_some(notice, |el, msg| {
+                        el.child(
+                            Label::new(msg.to_owned())
+                                .flex_shrink_0()
+                                .type_meta()
+                                .text_color(t.accent_text.color()),
+                        )
+                    }),
+            )
+        })
         .child(div().h(px(1.)).flex_shrink_0().bg(t.divider.color()))
         .child(body)
         .test_support()
