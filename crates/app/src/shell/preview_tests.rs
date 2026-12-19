@@ -2234,6 +2234,54 @@ fn keyboard_face_choice_stays_visible_and_survives_a_catalog_reorder() {
 }
 
 #[test]
+fn export_actions_are_two_tab_stops_after_compare_and_both_skipped_while_busy() {
+    for exporting in [false, true] {
+        let Library { ui, shell, .. } = &mut Library::new();
+        ui.update(|w, cx| w.click(("family-card", 0usize), cx));
+        ui.run_until_parked();
+        ui.update(|w, cx| {
+            // Stand in for an in-flight native picker without opening a real dialog.
+            shell.update(cx, |app, cx| {
+                app.detail_state.exporting = exporting;
+                cx.notify();
+            });
+            w.render_frame(cx);
+            assert!(w.find("detail-export-zip").visible());
+            assert!(w.find("detail-export-dir").visible());
+            let focused = |w: &gpui_kit::Window, id: &'static str| {
+                let button = w.find(id);
+                button.visible() && painted_control(w, button).2 == gpui_kit::BorderStyle::Dashed
+            };
+            for _ in 0..16 {
+                w.press("tab", cx);
+                if focused(w, "detail-compare-toggle") {
+                    break;
+                }
+            }
+            assert!(focused(w, "detail-compare-toggle"));
+            if !exporting {
+                for id in ["detail-export-zip", "detail-export-dir"] {
+                    w.press("tab", cx);
+                    assert!(focused(w, id), "{id}");
+                }
+            }
+            w.press("tab", cx);
+            assert!(!focused(w, "detail-export-zip") && !focused(w, "detail-export-dir"));
+            assert!(shell.read(cx).detail_state.focus.contains_focused(w, cx));
+            w.press("shift-tab", cx);
+            assert!(focused(
+                w,
+                if exporting {
+                    "detail-compare-toggle"
+                } else {
+                    "detail-export-dir"
+                }
+            ));
+        });
+    }
+}
+
+#[test]
 fn tab_wraps_inside_preview_and_reveals_the_focused_note() {
     let Library { ui, shell, .. } = &mut Library::new();
     ui.update(|w, cx| w.click(("family-card", 2usize), cx));

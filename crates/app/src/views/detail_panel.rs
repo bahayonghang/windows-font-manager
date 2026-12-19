@@ -776,8 +776,6 @@ fn render_actions(
     let fav_family = detail.family.clone();
     let fav_on = detail.curation.favorite;
     let cmp_family = detail.family.clone();
-    let zip_family = detail.family.clone();
-    let dir_family = detail.family.clone();
     let mut actions = h_flex()
         .flex_wrap()
         .gap(px(SPACE_XS))
@@ -892,7 +890,33 @@ fn render_actions(
         }
     }
 
-    actions = actions
+    let export_action = |id: &'static str, label, as_zip| {
+        let family = detail.family.clone();
+        dialog_action(id, t)
+            .test_support()
+            .tab_stop(!exporting)
+            .px(px(SPACE_SM))
+            .py(px(2.))
+            .rounded(px(RADIUS_CONTROL))
+            .bg(t.tile_bg.color())
+            .border_1()
+            .border_color(t.border.color())
+            .type_meta()
+            .text_color(if exporting {
+                t.muted.color()
+            } else {
+                t.ink.color()
+            })
+            .when(!exporting, |el| {
+                el.cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        trigger_export_family_dialog(this, family.clone(), as_zip, cx);
+                    }))
+            })
+            .child(tr(lang, label))
+    };
+    actions
         .child(
             dialog_action("detail-compare-toggle", t)
                 .test_support()
@@ -927,60 +951,20 @@ fn render_actions(
                     tr(lang, StrKey::DetailCompareAdd)
                 }),
         )
-        .child(
-            dialog_action("detail-export-zip", t)
-                .tab_stop(!exporting)
-                .px(px(SPACE_SM))
-                .py(px(2.))
-                .rounded(px(RADIUS_CONTROL))
-                .bg(t.tile_bg.color())
-                .border_1()
-                .border_color(t.border.color())
-                .type_meta()
-                .text_color(if exporting {
-                    t.muted.color()
-                } else {
-                    t.ink.color()
-                })
-                .when(!exporting, |el| {
-                    el.cursor_pointer()
-                        .hover(move |s| s.bg(hover))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            trigger_export_family_dialog(this, zip_family.clone(), true, cx);
-                        }))
-                })
-                .child(if exporting {
-                    tr(lang, StrKey::DetailExporting)
-                } else {
-                    tr(lang, StrKey::DetailExportZip)
-                }),
-        )
-        .child(
-            dialog_action("detail-export-dir", t)
-                .tab_stop(!exporting)
-                .px(px(SPACE_SM))
-                .py(px(2.))
-                .rounded(px(RADIUS_CONTROL))
-                .bg(t.tile_bg.color())
-                .border_1()
-                .border_color(t.border.color())
-                .type_meta()
-                .text_color(if exporting {
-                    t.muted.color()
-                } else {
-                    t.ink.color()
-                })
-                .when(!exporting, |el| {
-                    el.cursor_pointer()
-                        .hover(move |s| s.bg(hover))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            trigger_export_family_dialog(this, dir_family.clone(), false, cx);
-                        }))
-                })
-                .child(tr(lang, StrKey::DetailExportDir)),
-        );
-
-    actions
+        .child(export_action(
+            "detail-export-zip",
+            if exporting {
+                StrKey::DetailExporting
+            } else {
+                StrKey::DetailExportZip
+            },
+            true,
+        ))
+        .child(export_action(
+            "detail-export-dir",
+            StrKey::DetailExportDir,
+            false,
+        ))
 }
 
 fn render_duplicate_conflict_banner(
