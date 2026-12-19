@@ -1219,14 +1219,28 @@ impl AppShell {
             self.selection_anchor = Some(family.clone());
         }
 
-        let summary = self
+        // Compare can pin a Family outside the current search/filter. Prefer
+        // its full preview and keep font mutations disabled until known.
+        let (is_system, is_active, is_fav) = if let Some(detail) = self
+            .detail_state
+            .detail
+            .as_ref()
+            .filter(|d| d.family.eq_ignore_ascii_case(&family))
+        {
+            (
+                detail.is_system(),
+                detail.is_active(),
+                detail.curation.favorite,
+            )
+        } else if let Some(summary) = self
             .families
             .iter()
             .find(|f| f.family.eq_ignore_ascii_case(&family))
-            .cloned();
-        let is_system = summary.as_ref().is_some_and(FamilySummary::is_system);
-        let is_active = summary.as_ref().is_some_and(FamilySummary::is_active);
-        let is_fav = summary.as_ref().is_some_and(|f| f.favorite);
+        {
+            (summary.is_system(), summary.is_active(), summary.favorite)
+        } else {
+            (true, false, false)
+        };
         let in_compare = self.is_in_compare(&family);
         let lang = self.language;
 

@@ -3,8 +3,9 @@ use std::fs;
 use std::sync::Arc;
 
 use font_core::activator::InMemoryFontActivator;
-use font_core::model::{AppearanceConfig, Source, UiScalePref};
+use font_core::model::{AppearanceConfig, FontFormat, Source, UiScalePref};
 use font_core::paths::DataRoot;
+use font_core::query::SortOrder;
 use font_core::scanner::ScanSourceDir;
 use font_core::test_fixtures::{TestFontSpec, build_ttf};
 use gpui_kit::base::Root;
@@ -44,12 +45,25 @@ impl Library {
             )
             .unwrap();
         }
+        let system = dir.path().join("synthetic-system");
+        fs::create_dir(&system).unwrap();
+        fs::write(
+            system.join("ReadOnly.ttf"),
+            build_ttf(&TestFontSpec::regular("Read Only")),
+        )
+        .unwrap();
         let svc = FontService::open_with_activator(
             DataRoot::new(dir.path().join("data"), true),
-            Some(vec![ScanSourceDir {
-                source: Source::Library,
-                path: fonts,
-            }]),
+            Some(vec![
+                ScanSourceDir {
+                    source: Source::Library,
+                    path: fonts,
+                },
+                ScanSourceDir {
+                    source: Source::System,
+                    path: system,
+                },
+            ]),
             Arc::new(InMemoryFontActivator::new()),
         )
         .unwrap();
@@ -226,6 +240,55 @@ fn dragging_and_independent_controls_do_not_dispatch_a_family_click() {
         w.click(("spec-size-val", 1usize), cx);
         assert!(!shell.read(cx).specimen_state.has_custom_size("Family 01"));
         assert!(!shell.read(cx).detail_state.is_open());
+    });
+}
+
+#[test]
+fn filtered_out_system_family_stays_read_only_in_compare_preview_menu() {
+    let Library { ui, shell, .. } = &mut Library::new();
+    ui.update(|w, cx| {
+        shell.update(cx, |app, cx| {
+            app.add_compare_family("Read Only".into(), cx);
+            app.add_compare_family("Family 12".into(), cx);
+        });
+        w.press("/", cx);
+        w.input("Family 1", cx);
+    });
+    ui.run_until_parked();
+    ui.update(|_, cx| {
+        shell.update(cx, |app, cx| {
+            app.toggle_format_filter(FontFormat::Ttf, cx);
+            app.set_sort_order(SortOrder::NameDesc, cx);
+        })
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        assert_eq!(shell.read(cx).families().len(), 10);
+        assert_eq!(shell.read(cx).families()[0].family, "Family 19");
+        w.click("btn-compare", cx);
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| w.click(("compare-col-info", 0usize), cx));
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        assert_eq!(w.find("preview-scope").label(), Some("Read Only"));
+        w.right_click("detail-panel-header", cx);
+        // Both activation modes are disabled, so Home must land on Favorite.
+        w.press("home", cx);
+        w.press("enter", cx);
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        let detail = shell.read(cx).detail_state.detail.as_ref().unwrap();
+        assert!(detail.is_system());
+        assert!(detail.curation.favorite);
+        w.press("escape", cx);
+        let app = shell.read(cx);
+        assert!(app.compare_state.active);
+        assert_eq!(app.search.read(cx).value().as_str(), "Family 1");
+        assert_eq!(app.filter_state.format, Some(FontFormat::Ttf));
+        assert_eq!(app.filter_state.sort, SortOrder::NameDesc);
+        assert_eq!(app.families()[0].family, "Family 19");
     });
 }
 
