@@ -104,19 +104,19 @@ impl DetailLoadCoordinator {
                 // A catalog refresh can supersede the initial request before
                 // the first detail arrives. Initialize the editor once, then
                 // leave the user's draft alone on subsequent refreshes.
-                let note_to_sync = if self.detail.is_none() {
-                    let sample_idx = detail
-                        .sample_face_id()
-                        .and_then(|sid| detail.faces.iter().position(|f| &f.id == sid))
-                        .unwrap_or(0);
-                    self.selected_face_idx = sample_idx;
-                    Some(detail.curation.note.clone().unwrap_or_default())
-                } else {
-                    if self.selected_face_idx >= detail.faces.len() {
-                        self.selected_face_idx = 0;
-                    }
-                    None
-                };
+                let note_to_sync = self
+                    .detail
+                    .is_none()
+                    .then(|| detail.curation.note.clone().unwrap_or_default());
+                // A rescan can insert another weight ahead of the selected Face.
+                let position = |id: &FaceId| detail.faces.iter().position(|face| &face.id == id);
+                self.selected_face_idx = self
+                    .detail
+                    .as_ref()
+                    .and_then(|old| old.faces.get(self.selected_face_idx))
+                    .and_then(|face| position(&face.id))
+                    .or_else(|| detail.sample_face_id().and_then(position))
+                    .unwrap_or(0);
                 self.open_family = Some(detail.family.clone());
                 self.detail = Some(detail);
                 DetailApplyOutcome::Applied { note_to_sync }
@@ -291,7 +291,9 @@ pub fn trigger_export_family_dialog(
     as_zip: bool,
     cx: &mut Context<AppShell>,
 ) {
-    if shell.detail_state.exporting {
+    // Keyboard regression tests must never open an OS picker, even if the
+    // tab order changes and Enter lands on Export instead of a Face.
+    if cx.is_test() || shell.detail_state.exporting {
         return;
     }
     let Some(svc) = shell.service_arc() else {
@@ -422,7 +424,7 @@ fn format_file_size(bytes: u64) -> String {
 /// Keep one fixed header and the same footprint through loading and display.
 pub fn render_detail_modal(
     shell: &mut AppShell,
-    window: &Window,
+    window: &mut Window,
     cx: &mut Context<AppShell>,
 ) -> Option<AnyElement> {
     let family = shell.detail_state.open_family.clone()?;
@@ -511,7 +513,7 @@ fn render_detail_body(
     shell: &mut AppShell,
     detail: &FamilyDetail,
     width: f32,
-    window: &Window,
+    window: &mut Window,
     cx: &mut Context<AppShell>,
 ) -> AnyElement {
     let selected_face_idx = shell.detail_state.selected_face_idx;
@@ -573,17 +575,30 @@ fn render_detail_body(
         .child(div().h(px(1.)).bg(t.divider.color()))
         .child(render_metadata_section(detail, selected_face_idx, lang, cx))
         .child(div().h(px(1.)).bg(t.divider.color()))
-        .child(render_license_section(detail, selected_face_idx, lang, cx))
+        .child(render_license_section(
+            detail,
+            selected_face_idx,
+            lang,
+            window,
+            cx,
+        ))
         .child(div().h(px(1.)).bg(t.divider.color()))
         .child(render_faces_section(
             detail,
             selected_face_idx,
             faces_expanded,
             lang,
+            window,
             cx,
         ))
         .child(div().h(px(1.)).bg(t.divider.color()))
-        .child(render_glyph_grid_section(detail, glyphs_expanded, lang, cx))
+        .child(render_glyph_grid_section(
+            detail,
+            glyphs_expanded,
+            lang,
+            window,
+            cx,
+        ))
         .child(div().h(px(1.)).bg(t.divider.color()))
         .child(render_curation_section(
             detail,
@@ -591,6 +606,7 @@ fn render_detail_body(
             &note_input,
             &shell.detail_state.note_focus,
             lang,
+            window,
             cx,
         ));
 
@@ -1236,10 +1252,53 @@ fn kv_row(label: &str, value: &str, mono: bool, t: theme::Tokens) -> Div {
         .child(val_el)
 }
 
+/// Reveal a keyboard-focused action inside the long preview, including individual
+/// rows in Families too large to fit on one page. The keyed subscription expires
+/// with its row; mouse clicks and subsequent manual scrolling never snap back.
+fn scrollable_action(
+    id: impl Into<ElementId>,
+    window: &mut Window,
+    cx: &mut Context<AppShell>,
+) -> Stateful<Div> {
+    let id = id.into();
+    let shell = cx.weak_entity();
+    let state = window.use_keyed_state(id.clone(), cx, |window, cx| {
+        let focus = cx.focus_handle().tab_stop(true);
+        let row = ScrollHandle::new();
+        let tracked = row.clone();
+        let subscription = cx.on_focus_in(&focus, window, move |_, window, cx| {
+            if !window.last_input_was_keyboard() {
+                return;
+            }
+            let Ok(scroll) = shell.read_with(cx, |shell, _| shell.detail_state.scroll.clone())
+            else {
+                return;
+            };
+            let viewport = scroll.bounds();
+            let bounds = tracked.bounds();
+            let dy = if bounds.top() < viewport.top() {
+                viewport.top() - bounds.top()
+            } else if bounds.bottom() > viewport.bottom() {
+                viewport.bottom() - bounds.bottom()
+            } else {
+                return;
+            };
+            scroll.set_offset(scroll.offset() + point(px(0.), dy));
+            cx.notify();
+        });
+        (focus, row, subscription)
+    });
+    let (focus, row, _) = state.read(cx);
+    dialog_action(id, cx.global::<UiTheme>().tokens)
+        .track_focus(focus)
+        .track_scroll(row)
+}
+
 fn render_license_section(
     detail: &FamilyDetail,
     selected_face_idx: usize,
     lang: LanguagePref,
+    window: &mut Window,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
     let t = cx.global::<UiTheme>().tokens;
@@ -1277,7 +1336,7 @@ fn render_license_section(
         };
         let fam = detail.family.clone();
         overrides = overrides.child(
-            dialog_action(("detail-lic-override", ix), t)
+            scrollable_action(("detail-lic-override", ix), window, cx)
                 .px(px(SPACE_SM))
                 .py(px(2.))
                 .rounded(px(RADIUS_CONTROL))
@@ -1359,6 +1418,7 @@ fn render_faces_section(
     selected_face_idx: usize,
     expanded: bool,
     lang: LanguagePref,
+    window: &mut Window,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
     let t = cx.global::<UiTheme>().tokens;
@@ -1367,7 +1427,7 @@ fn render_faces_section(
     let chevron = if expanded { "▾" } else { "▸" };
 
     let mut section = v_flex().gap(px(SPACE_XS)).child(
-        dialog_action("detail-faces-toggle", t)
+        scrollable_action("detail-faces-toggle", window, cx)
             .flex()
             .aria_expanded(expanded)
             .py(px(2.))
@@ -1401,6 +1461,7 @@ fn render_faces_section(
             ix == selected_face_idx,
             tnum.clone(),
             lang,
+            window,
             cx,
         ));
     }
@@ -1414,6 +1475,7 @@ fn render_face_row(
     selected: bool,
     tnum: FontFeatures,
     lang: LanguagePref,
+    window: &mut Window,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
     let t = cx.global::<UiTheme>().tokens;
@@ -1430,7 +1492,8 @@ fn render_face_row(
         .map(format_file_size)
         .unwrap_or_else(|| "—".to_owned());
 
-    dialog_action(("detail-face-row", idx), t)
+    scrollable_action(("detail-face-row", idx), window, cx)
+        .test_support()
         .flex()
         .flex_col()
         .aria_selected(selected)
@@ -1513,6 +1576,7 @@ fn render_glyph_grid_section(
     detail: &FamilyDetail,
     expanded: bool,
     lang: LanguagePref,
+    window: &mut Window,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
     let t = cx.global::<UiTheme>().tokens;
@@ -1523,7 +1587,7 @@ fn render_glyph_grid_section(
     let row_count = total_chars.div_ceil(GLYPHS_PER_ROW);
 
     let mut section = v_flex().gap(px(SPACE_XS)).child(
-        dialog_action("detail-glyphs-toggle", t)
+        scrollable_action("detail-glyphs-toggle", window, cx)
             .flex()
             .aria_expanded(expanded)
             .py(px(2.))
@@ -1675,6 +1739,7 @@ fn render_curation_section(
     note_input: &Entity<InputState>,
     note_focus: &FocusHandle,
     lang: LanguagePref,
+    window: &mut Window,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
     let t = cx.global::<UiTheme>().tokens;
@@ -1703,7 +1768,7 @@ fn render_curation_section(
                 tag.name.clone()
             };
             tag_row = tag_row.child(
-                dialog_action(("detail-tag-toggle", ix), t)
+                scrollable_action(("detail-tag-toggle", ix), window, cx)
                     .px(px(SPACE_SM))
                     .py(px(2.))
                     .rounded_full()

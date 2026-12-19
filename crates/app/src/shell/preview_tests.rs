@@ -494,6 +494,57 @@ fn context_details_and_search_jump_keep_focus_and_escape_on_the_top_layer() {
 }
 
 #[test]
+fn keyboard_face_choice_stays_visible_and_survives_a_catalog_reorder() {
+    let Library { ui, shell, _dir } = &mut Library::new();
+    let svc = ui.update(|_, cx| shell.read(cx).service_arc().unwrap());
+    let add_face = |style: &str, weight| {
+        let mut spec = TestFontSpec::regular("Family 02").with_style(style, weight, false);
+        spec.postscript_name = Some(format!("Family02-{style}"));
+        fs::write(
+            _dir.path().join(format!("fonts/Family 02 {style}.ttf")),
+            build_ttf(&spec),
+        )
+        .unwrap();
+        svc.scan().unwrap();
+    };
+    add_face("Bold", 700);
+    ui.update(|w, cx| w.click(("family-card", 2usize), cx));
+    ui.run_until_parked();
+    ui.simulate_resize(size(px(640.), px(520.)));
+    ui.run_until_parked();
+    // From Close, walk backwards through Save, Note and Glyphs to the last Face.
+    ui.update(|w, cx| {
+        for key in ["tab", "shift-tab", "shift-tab", "shift-tab", "shift-tab"] {
+            w.press(key, cx);
+        }
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        assert!(w.find(("detail-face-row", 1usize)).visible());
+        w.press("enter", cx);
+    });
+    ui.run_until_parked();
+    let selected = |ui: &mut VisualTestContext| {
+        ui.update(|_, cx| {
+            let app = shell.read(cx);
+            let detail = app.detail_state.detail.as_ref().unwrap();
+            assert!(!detail.is_active());
+            app.detail_state.active_face_id(detail)
+        })
+    };
+    let bold = selected(ui);
+    assert!(bold.path.ends_with("Family 02 Bold.ttf"), "{bold:?}");
+    add_face("Light", 300);
+    ui.update(|_, cx| shell.update(cx, |app, cx| app.reload_cached(cx)));
+    ui.run_until_parked();
+    assert_eq!(
+        selected(ui),
+        bold,
+        "keep the Face, not its previous list index"
+    );
+}
+
+#[test]
 fn tab_wraps_inside_preview_and_reveals_the_focused_note() {
     let Library { ui, shell, .. } = &mut Library::new();
     ui.update(|w, cx| w.click(("family-card", 2usize), cx));
