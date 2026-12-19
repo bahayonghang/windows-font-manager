@@ -27,6 +27,7 @@ use font_core::raster::{DEFAULT_CJK_PREVIEW_TEXT, DEFAULT_LATIN_PREVIEW_TEXT};
 pub(crate) const STOCK_MIXED_PREVIEW_TEXT: &str =
     "Sphinx of black quartz, judge my vow. 永和九年，岁在癸丑。";
 use font_core::snapshot::{SnapshotApplyMode, SnapshotSummary};
+use gpui_kit::base::TestTextExt;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{TitleBar, h_flex, v_flex};
@@ -1874,6 +1875,12 @@ impl AppShell {
     pub fn close_detail_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.detail_state.is_open() {
             self.pending_jump_family = None;
+            if self.detail_state.awaiting_trash_catalog {
+                // The batch may also have failed on another Family. Keep its
+                // result visible when the deleted target's preview goes away.
+                self.last_notice = self.detail_state.notice.take();
+                self.last_error = self.detail_state.error.take();
+            }
             self.detail_state.close();
             self.release_hidden_selection();
             self.focus_root(window, cx);
@@ -3075,10 +3082,23 @@ impl AppShell {
         .detach();
     }
 
-    fn reconcile_catalog_targets(&mut self, cat: &LoadedCatalog) {
+    fn reconcile_catalog_targets(
+        &mut self,
+        cat: &LoadedCatalog,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // Only the unfiltered catalog distinguishes a deleted Family from one
         // outside the current search. Removing a pin also drops its cached detail.
         let exists = |name: &str| cat.jump_candidates.iter().any(|f| f.family == name);
+        if self.detail_state.awaiting_trash_catalog {
+            if self.detail_state.open_family.as_deref().is_some_and(exists) {
+                refresh_open_detail(self, cx);
+            } else {
+                self.close_context_menu(cx);
+                self.close_detail_panel(window, cx);
+            }
+        }
         for name in self.compare_state.families.clone() {
             if !exists(&name) {
                 self.compare_state.remove_family(&name);
@@ -3121,7 +3141,9 @@ impl AppShell {
         let col_filter = self.active_collection_filter.clone();
         let tag_filter = self.active_tag_filter.clone();
 
-        refresh_open_detail(self, cx);
+        if !self.detail_state.awaiting_trash_catalog {
+            refresh_open_detail(self, cx);
+        }
         let preview_generation = self.detail_state.generation;
         let previous_error = self.last_error().map(str::to_owned);
 
@@ -3143,14 +3165,14 @@ impl AppShell {
                 })
                 .await;
 
-            let _ = this.update(cx, |shell, cx| {
+            let _ = this.update_in(cx, |shell, window, cx| {
                 let Some(outcome) = shell.catalog_coord.take_if_current(req_gen, cat_res) else {
                     return;
                 };
 
                 match outcome {
                     Ok(cat) => {
-                        shell.reconcile_catalog_targets(&cat);
+                        shell.reconcile_catalog_targets(&cat, window, cx);
                         shell
                             .trash_state
                             .apply_loaded(Some(cat.trash_items), libraries);
@@ -3183,7 +3205,13 @@ impl AppShell {
                     }
                     Err(err) => {
                         shell.trash_state.apply_loaded(None, libraries);
-                        shell.set_error(Some(err));
+                        if shell.detail_state.awaiting_trash_catalog {
+                            shell.close_context_menu(cx);
+                            shell.close_detail_panel(window, cx);
+                            shell.last_error.get_or_insert(err);
+                        } else {
+                            shell.set_error(Some(err));
+                        }
                     }
                 }
                 shell.refresh_tray_snapshot(cx);
@@ -3978,13 +4006,14 @@ impl Render for AppShell {
                                 )
                             })
                             .when_some(self.last_error.clone(), |el, err| {
+                                let message = SharedString::from(fmt_error_banner(lang, &err));
                                 el.child(
                                     div()
                                         .px(px(SPACE_XL))
                                         .pb(px(SPACE_SM))
                                         .type_meta()
                                         .text_color(t.danger.color())
-                                        .child(fmt_error_banner(lang, &err)),
+                                        .child(message.clone().test_text(message)),
                                 )
                             })
                             .child(div().h(px(1.)).bg(t.divider.color()))

@@ -59,6 +59,7 @@ pub struct DetailLoadCoordinator {
     pub loading: bool,
     pub generation: u64,
     pub selected_face_idx: usize,
+    pub awaiting_trash_catalog: bool,
 }
 
 impl DetailLoadCoordinator {
@@ -74,6 +75,7 @@ impl DetailLoadCoordinator {
             .is_none_or(|cur| !cur.eq_ignore_ascii_case(family));
         self.generation = self.generation.wrapping_add(1);
         self.open_family = Some(family.to_owned());
+        self.awaiting_trash_catalog = false;
         self.loading = true;
         if switching_family {
             self.detail = None;
@@ -82,9 +84,17 @@ impl DetailLoadCoordinator {
         (self.generation, switching_family)
     }
 
+    /// Invalidate even an initial load. Only the post-move catalog knows
+    /// whether this Family still has Faces after a partial batch.
+    pub fn wait_for_trash_catalog(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.awaiting_trash_catalog = true;
+    }
+
     /// Cancel any in-flight load and close the preview.
     pub fn close(&mut self) {
         self.generation = self.generation.wrapping_add(1);
+        self.awaiting_trash_catalog = false;
         self.open_family = None;
         self.detail = None;
         self.loading = false;

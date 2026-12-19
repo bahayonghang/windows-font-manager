@@ -459,28 +459,17 @@ pub fn move_families_to_trash(
             .background_executor()
             .spawn(async move { svc.move_to_trash(&targets) })
             .await;
-        let _ = this.update_in(cx, |shell, window, cx| {
+        let _ = this.update(cx, |shell, cx| {
             let lang = shell.language();
             match res {
                 Ok(res) => {
                     for item in &res.moved {
                         shell.evict_preview_path(&item.original_path);
                     }
-                    // Cancel the deleted target before reload_cached refreshes
-                    // the preview. A later preview or a partial move can remain.
                     if let Some(open) = &shell.detail_state.open_family
                         && res.moved.iter().any(|item| &item.family_name == open)
-                        && shell.detail_state.detail.as_ref().map_or_else(
-                            || res.skipped_system.is_empty() && res.errors.is_empty(),
-                            |detail| {
-                                detail.faces.iter().all(|face| {
-                                    res.moved.iter().any(|i| i.original_path == face.id.path)
-                                })
-                            },
-                        )
                     {
-                        shell.close_context_menu(cx);
-                        shell.close_detail_panel(window, cx);
+                        shell.detail_state.wait_for_trash_catalog();
                     }
                     let msg = match lang {
                         LanguagePref::ZhCn => {
