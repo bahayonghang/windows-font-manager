@@ -959,7 +959,7 @@ pub const SETTINGS_MIN_LABEL_WIDTH: f32 = 120.0;
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use font_core::model::{
         AccentPreset, AppearanceConfig, TagColorKey, ThemeModePref, UiScalePref,
     };
@@ -985,7 +985,7 @@ mod tests {
         0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
     }
 
-    fn ratio(fg: Tint, bg: Tint) -> f64 {
+    pub(crate) fn ratio(fg: Tint, bg: Tint) -> f64 {
         let (a, b) = (luminance(fg), luminance(bg));
         let (hi, lo) = if a > b { (a, b) } else { (b, a) };
         (hi + 0.05) / (lo + 0.05)
@@ -1087,6 +1087,7 @@ mod tests {
         for base in [Tokens::light(), Tokens::dark(), Tokens::oled()] {
             for t in [base, base.opaque()] {
                 let veil = t.preview_scrim();
+                assert!(veil.alpha > 0.0 && veil.alpha < 1.0);
                 let ink = veil.over(t.ink);
                 let card = veil.over(t.opaque().card_bg);
                 assert_ne!(

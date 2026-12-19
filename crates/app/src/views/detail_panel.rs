@@ -1478,7 +1478,9 @@ fn render_face_row(
     window: &mut Window,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
-    let t = cx.global::<UiTheme>().tokens;
+    // The preview sits on an opaque card, not the Mica window ground used
+    // to calibrate the translucent selection wash.
+    let t = cx.global::<UiTheme>().tokens.opaque();
     let hover = t.hover.color();
     let status_text = if face.session_only {
         tr(lang, StrKey::BadgeSessionActive)

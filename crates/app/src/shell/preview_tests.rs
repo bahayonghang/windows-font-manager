@@ -19,6 +19,7 @@ use wfm::FontService;
 
 use super::AppShell;
 use crate::material::OsFacts;
+use crate::theme::{AccentPreset, Mode, Tint, Tokens, UiTheme, tests::ratio};
 
 struct Library {
     shell: Entity<AppShell>,
@@ -764,6 +765,60 @@ fn context_details_and_search_jump_keep_focus_and_escape_on_the_top_layer() {
         assert!(shell.read(cx).root_focus.is_focused(w));
         assert!(w.find(("family-card", 17usize)).visible());
     });
+}
+
+// Read the painted fill and edge at the observed bounds, allowing GPUI's
+// snapping to device pixels. This also catches a view using the wrong tokens.
+fn painted_colors(w: &gpui_kit::Window, id: impl Into<gpui_kit::ElementId>) -> (Tint, Tint) {
+    let bounds = w.find(id).bounds().scale(w.scale_factor());
+    let quad = w
+        .painted_quads()
+        .into_iter()
+        .find(|q| {
+            let near = |a, b| (f64::from(a) - f64::from(b)).abs() <= 1.;
+            near(q.bounds.left(), bounds.left())
+                && near(q.bounds.top(), bounds.top())
+                && near(q.bounds.right(), bounds.right())
+                && near(q.bounds.bottom(), bounds.bottom())
+        })
+        .expect("painted control");
+    let tint = |color: gpui_kit::Hsla| {
+        let c = color.to_rgb();
+        let byte = |v: f32| (v * 255.).round() as u32;
+        Tint::alpha((byte(c.r) << 16) | (byte(c.g) << 8) | byte(c.b), c.a)
+    };
+    (
+        tint(quad.background.as_solid().unwrap()),
+        tint(quad.border_color),
+    )
+}
+
+#[test]
+fn selected_face_metadata_passes_aa_on_the_painted_preview_in_six_groups() {
+    let Library { ui, shell, .. } = &mut Library::new();
+    ui.update(|w, cx| w.click(("family-card", 0usize), cx));
+    ui.run_until_parked();
+    ui.simulate_keystrokes("tab shift-tab shift-tab shift-tab shift-tab");
+    ui.run_until_parked();
+    for preset in AccentPreset::ALL {
+        for mode in [Mode::Light, Mode::Dark, Mode::Oled] {
+            let base = Tokens::for_mode(mode, preset);
+            for t in [base, base.opaque()] {
+                ui.update(|w, cx| {
+                    cx.global_mut::<UiTheme>().tokens = t;
+                    shell.update(cx, |_, cx| cx.notify());
+                    w.render_frame(cx);
+                    let (card, _) = painted_colors(w, "preview-scope");
+                    let (fill, _) = painted_colors(w, ("detail-face-row", 0usize));
+                    assert_eq!(card.alpha, 1.);
+                    let bg = fill.over(card);
+                    let contrast = ratio(t.muted, bg);
+                    assert!(contrast >= 4.5, "{preset:?} {mode:?} {bg:?}: {contrast}");
+                    assert!(ratio(t.ink, bg) >= 4.5 && ratio(t.accent_text, bg) >= 4.5);
+                });
+            }
+        }
+    }
 }
 
 #[test]
