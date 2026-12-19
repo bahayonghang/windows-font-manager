@@ -925,7 +925,7 @@ impl AppShell {
     }
 
     /// Persist and immediately apply a new display language across all views, inputs,
-    /// GPUI Kit component locale, and system tray menu.
+    /// native window title, GPUI Kit component locale, and system tray menu.
     pub fn apply_language(
         &mut self,
         lang: LanguagePref,
@@ -954,7 +954,7 @@ impl AppShell {
             self.language = lang;
         }
 
-        crate::i18n::apply_gpui_locale(self.language);
+        crate::i18n::apply_window_language(self.language, |title| window.set_window_title(title));
         self.search.update(cx, |s, cx| {
             s.set_placeholder(
                 tr(self.language, StrKey::ToolbarSearchPlaceholder),
