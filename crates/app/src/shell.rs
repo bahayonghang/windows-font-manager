@@ -1913,6 +1913,7 @@ impl AppShell {
 
     pub fn close_detail_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.detail_state.is_open() {
+            self.close_context_menu(cx);
             self.pending_jump_family = None;
             self.detail_state.close();
             self.release_hidden_selection();
@@ -3155,7 +3156,6 @@ impl AppShell {
         } else if !self.detail_state.loading {
             return; // A failed read is not evidence that a loaded Family disappeared.
         }
-        self.close_context_menu(cx);
         self.close_detail_panel(window, cx);
     }
 

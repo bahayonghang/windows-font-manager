@@ -127,10 +127,8 @@ impl DetailLoadCoordinator {
                 self.detail = Some(detail);
                 DetailApplyOutcome::Applied { note_to_sync }
             }
-            Err(err) => {
-                self.close();
-                DetailApplyOutcome::Failed(err)
-            }
+            // The shell must still see the open session to release its shortcuts and focus.
+            Err(err) => DetailApplyOutcome::Failed(err),
         }
     }
 }
@@ -290,12 +288,8 @@ fn load_detail(shell: &mut AppShell, family: &str, cx: &mut Context<AppShell>) {
                     cx.notify();
                 }
                 DetailApplyOutcome::Failed(err) => {
-                    // A header menu would otherwise target the missing Family
-                    // and return focus to a scope that no longer exists.
-                    shell.close_context_menu(cx);
-                    shell.focus_root(window, cx);
                     shell.set_error(Some(err));
-                    cx.notify();
+                    shell.close_detail_panel(window, cx);
                 }
             }
         });

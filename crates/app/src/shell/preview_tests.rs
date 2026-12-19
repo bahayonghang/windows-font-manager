@@ -472,6 +472,46 @@ fn removing_a_compared_preview_releases_shortcuts_even_when_the_card_still_match
 }
 
 #[test]
+fn failed_detail_refresh_releases_a_removed_compare_column_before_delete() {
+    let Library { ui, shell, _dir } = &mut Library::new();
+    ui.update(|w, cx| {
+        for i in 0..3usize {
+            w.click(("card-cmp", i), cx);
+        }
+        w.click("btn-compare", cx);
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| w.click(("compare-col-info", 1usize), cx));
+    ui.run_until_parked();
+    let original = ui.update(|w, cx| {
+        w.click("detail-compare-toggle", cx);
+        assert!(!shell.read(cx).is_in_compare("Family 01"));
+        assert!(shell.read(cx).is_family_selected("Family 01"));
+        w.right_click("detail-panel-header", cx);
+        shell.update(cx, |app, cx| {
+            // The catalog still contains this Family. Only the detail reread fails.
+            app.reload_cached(cx);
+            app.service.replace(unreadable_catalog(_dir)).unwrap()
+        })
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        shell.update(cx, |app, _| app.service = Some(original));
+        let app = shell.read(cx);
+        assert!(app.compare_state.active && !app.detail_state.is_open());
+        assert!(app.root_focus.is_focused(w));
+        assert!(app.last_error().unwrap().contains("no such table"));
+        w.press("delete", cx);
+    });
+    ui.run_until_parked();
+    ui.update(|_, cx| {
+        let app = shell.read(cx);
+        assert!(app.trash_state.trash_items.is_empty());
+        assert!(!app.is_family_selected("Family 01"));
+    });
+}
+
+#[test]
 fn removing_a_hidden_compare_target_never_transfers_shortcuts_to_the_first_result() {
     for remove in ["column", "clear", "preview"] {
         let Library { ui, shell, .. } = &mut Library::filtered_compare();
@@ -1124,6 +1164,18 @@ fn missing_family_reports_failure_and_releases_focus_and_pointer() {
     });
 }
 
+// A read-only empty SQLite file fails reads without touching the Library.
+fn unreadable_catalog(dir: &TempDir) -> Arc<FontService> {
+    let empty = DataRoot::new(dir.path().join("empty"), true);
+    fs::create_dir(empty.root()).unwrap();
+    fs::write(empty.db_path(), []).unwrap();
+    Arc::new(
+        FontService::open_readonly_with_activator(empty, Arc::new(InMemoryFontActivator::new()))
+            .unwrap()
+            .with_os_font_dirs(None, None),
+    )
+}
+
 #[test]
 fn catalog_retry_clears_only_the_read_error_not_the_failed_trash_operation() {
     let Library { ui, shell, _dir } = &mut Library::new();
@@ -1135,17 +1187,11 @@ fn catalog_retry_clears_only_the_read_error_not_the_failed_trash_operation() {
             .iter()
             .any(|t| t.visible() && t.text().contains(text))
     };
-    // A read-only empty SQLite file fails the catalog query without touching the Library.
-    let empty = DataRoot::new(_dir.path().join("empty"), true);
-    fs::create_dir(empty.root()).unwrap();
-    fs::write(empty.db_path(), []).unwrap();
-    let broken =
-        FontService::open_readonly_with_activator(empty, Arc::new(InMemoryFontActivator::new()))
-            .unwrap();
+    let broken = unreadable_catalog(_dir);
     let original = ui.update(|w, cx| {
         assert!(visible(w, "Family 00.ttf"));
         shell.update(cx, |app, cx| {
-            let original = app.service.replace(Arc::new(broken)).unwrap();
+            let original = app.service.replace(broken).unwrap();
             app.reload_cached(cx);
             original
         })
