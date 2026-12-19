@@ -3555,6 +3555,15 @@ impl Render for AppShell {
         let title_row = h_flex()
             .items_center()
             .gap(px(SPACE_SM))
+            .when_some(crate::brand_icon::titlebar_icon_image(), |el, icon| {
+                el.child(
+                    img(icon)
+                        .w(px(18.))
+                        .h(px(18.))
+                        .flex_shrink_0()
+                        .object_fit(ObjectFit::Contain),
+                )
+            })
             .child(
                 div()
                     .type_body()
