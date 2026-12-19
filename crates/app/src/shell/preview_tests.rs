@@ -63,7 +63,10 @@ impl Library {
     }
 
     fn with_language(ui_scale: UiScalePref, language: LanguagePref) -> Self {
-        let mut cx = TestAppContext::single();
+        Self::with_context(ui_scale, language, TestAppContext::single())
+    }
+
+    fn with_context(ui_scale: UiScalePref, language: LanguagePref, mut cx: TestAppContext) -> Self {
         let exe = std::env::current_exe().unwrap();
         let dir = TempDir::new_in(exe.parent().unwrap()).unwrap();
         let fonts = dir.path().join("fonts");
@@ -1793,6 +1796,48 @@ fn missing_preview_and_unrelated_trash_failure_are_both_visible_after_refresh() 
             assert!(visible(w, message), "{message}");
         });
     }
+}
+
+#[test]
+fn an_earlier_catalog_success_cannot_erase_a_failed_jump_preview() {
+    // This schedule finishes the new detail request before the older catalog.
+    let Library { ui, shell, _dir } = &mut Library::with_context(
+        UiScalePref::Standard,
+        LanguagePref::ZhCn,
+        TestAppContext::build(gpui_kit::TestDispatcher::new(3), None),
+    );
+    ui.update(|w, cx| {
+        w.press("/", cx);
+        w.input("Family 0", cx);
+        w.press("enter", cx);
+    });
+    ui.run_until_parked();
+    fs::remove_file(_dir.path().join("fonts/Family 29.ttf")).unwrap();
+    ui.update(|w, cx| {
+        let app = shell.read(cx);
+        assert_eq!(app.families().len(), 10);
+        app.service_arc().unwrap().scan().unwrap();
+        w.right_click(("family-card", 1usize), cx);
+        for key in ["2", "9", "enter"] {
+            w.press(key, cx);
+        }
+        assert_eq!(w.find("preview-scope").label(), Some("Family 29"));
+    });
+    while ui.update(|_, cx| shell.read(cx).detail_state.is_open()) {
+        assert!(ui.dispatcher.tick(false));
+    }
+    ui.update(|_, cx| {
+        let app = shell.read(cx);
+        assert_eq!(app.families().len(), 10);
+        assert!(app.last_error().unwrap().contains("Family 29"));
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        let app = shell.read(cx);
+        assert_eq!(app.families().len(), 30);
+        assert!(app.root_focus.is_focused(w));
+        assert!(visible(w, "Family 29"));
+    });
 }
 
 #[test]

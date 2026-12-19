@@ -3374,9 +3374,13 @@ impl AppShell {
                     return;
                 };
 
-                // Clear the previous read failure before this very refresh can
-                // report that an open Family disappeared.
-                shell.catalog_error = None;
+                // A jump starts its catalog read before opening the preview.
+                // Its success cannot clear a newer detail failure, even when
+                // forced dismissal has already returned focus to the browser.
+                let same_session = shell.detail_state.session == session;
+                if same_session {
+                    shell.catalog_error = None;
+                }
                 let trash = shell.pending_trash.take();
                 if trash.is_some() || requested_by == shell.feedback_owner() {
                     shell.reconcile_preview(outcome.as_ref().ok(), trash.is_some(), window, cx);
@@ -3386,9 +3390,7 @@ impl AppShell {
                 }
                 match outcome {
                     Ok(cat) => {
-                        let filtered = filtered
-                            .as_deref()
-                            .filter(|_| shell.detail_state.session == session);
+                        let filtered = filtered.as_deref().filter(|_| same_session);
                         shell.reconcile_catalog_targets(&cat, filtered);
                         shell
                             .trash_state
