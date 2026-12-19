@@ -729,6 +729,41 @@ fn closing_a_loading_family_and_refreshing_the_next_only_shows_the_next_note() {
 }
 
 #[test]
+fn overlapping_delete_cannot_replace_the_first_trash_failure() {
+    for during_refresh in [false, true] {
+        let Library { ui, shell, _dir } = &mut Library::new();
+        fs::remove_file(_dir.path().join("fonts/Family 00.ttf")).unwrap();
+        ui.update(|w, cx| {
+            w.press("delete", cx);
+            w.press("right", cx);
+            assert!(shell.read(cx).is_family_selected("Family 01"));
+        });
+        if during_refresh {
+            // Stop after the move returns, before its catalog refresh completes.
+            while !ui.update(|_, cx| shell.read(cx).catalog_coord.is_loading()) {
+                assert!(ui.dispatcher.tick(false));
+            }
+        }
+        ui.update(|w, cx| w.press("delete", cx));
+        ui.run_until_parked();
+        ui.update(|w, cx| {
+            let app = shell.read(cx);
+            assert!(visible(w, "Family 00.ttf"), "{:?}", app.last_error());
+            assert!(app.trash_state.trash_items.is_empty());
+            assert!(app.is_family_selected("Family 01"));
+            w.press("delete", cx);
+        });
+        ui.run_until_parked();
+        ui.update(|_, cx| {
+            let app = shell.read(cx);
+            assert_eq!(app.trash_state.trash_items.len(), 1);
+            assert_eq!(app.trash_state.trash_items[0].family_name, "Family 01");
+            assert_eq!(app.last_error(), None);
+        });
+    }
+}
+
+#[test]
 fn deleting_the_entire_range_does_not_arm_delete_for_the_first_survivor() {
     let Library { ui, shell, .. } = &mut Library::new();
     ui.update(|w, cx| {

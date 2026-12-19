@@ -79,6 +79,7 @@ pub struct TrashAndLibraryState {
     pub pending_confirm: Option<TrashConfirmAction>,
     pub dialog_focus: FocusHandle,
     pub importing: bool,
+    moving_to_trash: bool,
     watch_manager: LibraryWatchManager,
     watch_signal: Arc<WatchSignal>,
 }
@@ -132,6 +133,7 @@ impl TrashAndLibraryState {
             pending_confirm: None,
             dialog_focus: cx.focus_handle(),
             importing: false,
+            moving_to_trash: false,
             watch_manager: LibraryWatchManager::new(),
             watch_signal,
         };
@@ -446,9 +448,11 @@ pub fn move_families_to_trash(
     let Some(svc) = shell.service_arc() else {
         return;
     };
-    if targets.is_empty() {
+    // One move at a time, including the catalog refresh that delivers its feedback.
+    if targets.is_empty() || shell.trash_state.moving_to_trash || shell.pending_trash.is_some() {
         return;
     }
+    shell.trash_state.moving_to_trash = true;
     let owner = shell.feedback_owner();
     cx.spawn(async move |this, cx| {
         let res = cx
@@ -456,6 +460,7 @@ pub fn move_families_to_trash(
             .spawn(async move { svc.move_to_trash(&targets) })
             .await;
         let _ = this.update(cx, |shell, cx| {
+            shell.trash_state.moving_to_trash = false;
             let lang = shell.language();
             match res {
                 Ok(res) => {
