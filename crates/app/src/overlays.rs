@@ -37,9 +37,8 @@ pub fn restore_focus(return_focus: Option<&FocusHandle>, window: &mut Window, cx
 /// GPUI synthesizes clicks for Enter/Space on a focused action. Reserve the
 /// focus border up front so traversing a dialog never shifts its content.
 pub fn dialog_action(id: impl Into<ElementId>, tokens: Tokens) -> Stateful<Div> {
-    // Selected actions already have a solid accent edge. Change both
-    // pattern and colour for keyboard focus without changing the box.
-    let ring = tokens.ink.color();
+    // A dashed accent ring distinguishes focus from solid selection edges.
+    let ring = tokens.accent.color();
     div()
         .id(id)
         .role(Role::Button)

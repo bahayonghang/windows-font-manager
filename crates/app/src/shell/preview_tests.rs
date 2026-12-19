@@ -1637,6 +1637,7 @@ fn conflict_paths_and_focused_action_pass_aa_on_the_painted_preview_in_six_group
                     let (fill, ring, style) = painted_control(w, w.find("detail-fav-btn"));
                     let button = fill.over(card);
                     assert_eq!(style, gpui_kit::BorderStyle::Dashed);
+                    assert_eq!(ring, t.accent, "{preset:?} {mode:?} focus ring");
                     assert!(ratio(t.muted, button) >= 4.5);
                     for surface in [button, card] {
                         assert!(ratio(ring.over(surface), surface) >= 3.0);
@@ -1663,7 +1664,9 @@ fn selected_face_metadata_passes_aa_on_the_painted_preview_in_six_groups() {
                     shell.update(cx, |_, cx| cx.notify());
                     w.render_frame(cx);
                     let (card, ..) = painted_control(w, w.find("preview-scope"));
-                    let (fill, edge, _) = painted_control(w, w.find_by_label("Regular"));
+                    let (fill, edge, style) = painted_control(w, w.find_by_label("Regular"));
+                    assert_eq!(style, gpui_kit::BorderStyle::Dashed);
+                    assert_eq!(edge, t.accent);
                     assert_eq!(card.alpha, 1.);
                     let bg = fill.over(card);
                     let contrast = ratio(t.muted, bg);

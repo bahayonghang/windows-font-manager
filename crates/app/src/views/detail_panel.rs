@@ -1568,7 +1568,7 @@ fn render_face_row(
         })
         .border_1()
         .border_color(if selected {
-            t.accent.color()
+            t.accent_text.color()
         } else {
             t.border.color()
         })
