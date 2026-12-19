@@ -1531,13 +1531,17 @@ impl AppShell {
         }
     }
 
+    fn browser_rows(&self) -> (&UniformListScrollHandle, usize) {
+        match self.view_mode {
+            ViewMode::Grid => (&self.grid_scroll_handle, font_grid::CARDS_PER_ROW),
+            ViewMode::List => (&self.list_scroll_handle, 1),
+            ViewMode::Specimen => (&self.specimen_scroll_handle, SPECIMEN_WALL_COLS),
+        }
+    }
+
     fn browser_offset(&self) -> Pixels {
-        let handle = match self.view_mode {
-            ViewMode::Grid => &self.grid_scroll_handle,
-            ViewMode::List => &self.list_scroll_handle,
-            ViewMode::Specimen => &self.specimen_scroll_handle,
-        };
-        handle.0.borrow().base_handle.offset().y
+        use gpui_kit::base::ScrollbarHandle;
+        self.browser_rows().0.offset().y
     }
 
     fn reveal_pending_jump(&mut self) {
@@ -1559,22 +1563,8 @@ impl AppShell {
     }
 
     fn scroll_to_family_index(&self, idx: usize) {
-        match self.view_mode {
-            ViewMode::Grid => {
-                let row = idx / font_grid::CARDS_PER_ROW;
-                self.grid_scroll_handle
-                    .scroll_to_item(row, ScrollStrategy::Nearest);
-            }
-            ViewMode::List => {
-                self.list_scroll_handle
-                    .scroll_to_item(idx, ScrollStrategy::Nearest);
-            }
-            ViewMode::Specimen => {
-                let row = idx / SPECIMEN_WALL_COLS;
-                self.specimen_scroll_handle
-                    .scroll_to_item(row, ScrollStrategy::Nearest);
-            }
-        }
+        let (handle, cols) = self.browser_rows();
+        handle.scroll_to_item(idx / cols, ScrollStrategy::Nearest);
     }
 
     fn is_text_input_focused(&self, window: &Window, cx: &App) -> bool {
@@ -1766,11 +1756,7 @@ impl AppShell {
             .selected_family
             .as_deref()
             .and_then(|sel| self.families.iter().position(|f| f.family == sel));
-        let cols = match self.view_mode {
-            ViewMode::Grid => font_grid::CARDS_PER_ROW,
-            ViewMode::List => 1,
-            ViewMode::Specimen => SPECIMEN_WALL_COLS,
-        };
+        let (_, cols) = self.browser_rows();
         let Some(next_idx) = compute_next_cursor_index(current, self.families.len(), cols, key)
         else {
             return false;
@@ -1782,8 +1768,11 @@ impl AppShell {
                 .selection_anchor
                 .as_deref()
                 .and_then(|a| self.families.iter().position(|f| f.family == a))
-                .or(current)
-                .unwrap_or(0);
+                .unwrap_or_else(|| {
+                    let start = current.unwrap_or(0);
+                    self.selection_anchor = Some(self.families[start].family.clone());
+                    start
+                });
             let (lo, hi) = if anchor_idx <= next_idx {
                 (anchor_idx, next_idx)
             } else {

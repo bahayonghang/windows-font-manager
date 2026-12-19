@@ -1963,6 +1963,31 @@ fn dismissed_jump_does_not_add_an_unseen_target_to_a_new_ctrl_selection() {
 }
 
 #[test]
+fn first_shift_after_dismissing_a_jump_anchors_the_new_visible_range() {
+    let mut lib = Library::new();
+    dismiss_cross_filter_jump(&mut lib);
+    let Library { ui, shell, .. } = &mut lib;
+    ui.update(|w, cx| {
+        for key in ["shift-right", "shift-right", "shift-right"] {
+            w.press(key, cx);
+        }
+        assert!(shell.read(cx).is_family_selected("Family 00"));
+        w.press("ctrl-shift-right", cx);
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        let app = shell.read(cx);
+        for name in ["Family 00", "Family 01", "Family 02", "Family 03"] {
+            assert!(app.is_family_selected(name), "{name}");
+        }
+        assert!(!app.is_family_selected("Family 29"));
+        w.press("shift-left", cx);
+        assert!(shell.read(cx).is_family_selected("Family 00"));
+        assert!(!shell.read(cx).is_family_selected("Family 03"));
+    });
+}
+
+#[test]
 fn a_dismissed_cross_filter_jump_cannot_replace_or_scroll_a_new_range() {
     let mut lib = Library::new();
     dismiss_cross_filter_jump(&mut lib);
