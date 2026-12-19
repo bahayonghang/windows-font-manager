@@ -283,6 +283,7 @@ pub fn render_compare_view(
                     el.child(
                         div()
                             .id("compare-clear-all")
+                            .test_support()
                             .h(px(28.))
                             .px(px(SPACE_MD))
                             .flex()
@@ -525,6 +526,7 @@ fn render_compare_column(
                 .child(
                     div()
                         .id(("compare-col-remove", idx))
+                        .test_support()
                         .px(px(6.))
                         .py(px(2.))
                         .rounded(px(RADIUS_CONTROL))

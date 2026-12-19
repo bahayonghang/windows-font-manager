@@ -1092,6 +1092,24 @@ impl AppShell {
         self.selection_anchor = Some(family.to_owned());
     }
 
+    fn owns_preview_target(&self, name: &str) -> bool {
+        self.detail_state.open_family.as_deref() == Some(name)
+            || (self.compare_state.active && self.is_in_compare(name))
+    }
+
+    // A preview can select a single Family outside the browser filter. Once
+    // its owning view is gone, neither it nor a substitute is a batch target.
+    fn release_hidden_selection(&mut self) {
+        if let Some(name) = self.selected_family.as_deref()
+            && !self.owns_preview_target(name)
+            && !self.families.iter().any(|f| f.family == name)
+        {
+            self.selected_families.remove(name);
+            self.selected_family = None;
+            self.selection_anchor = None;
+        }
+    }
+
     pub fn handle_family_click(
         &mut self,
         family: String,
@@ -1148,7 +1166,7 @@ impl AppShell {
             || self.compare_state.active
         {
             self.nav = nav;
-            self.compare_state.active = false;
+            self.leave_compare();
             self.active_collection_filter = None;
             self.active_tag_filter = None;
             self.reload_cached(cx);
@@ -1389,7 +1407,7 @@ impl AppShell {
         if self.settings_state.open {
             close_settings(self, window, cx);
         }
-        self.compare_state.active = false;
+        self.leave_compare();
         if let Some(idx) = self
             .families
             .iter()
@@ -1852,6 +1870,7 @@ impl AppShell {
         if self.detail_state.is_open() {
             self.pending_jump_family = None;
             self.detail_state.close();
+            self.release_hidden_selection();
             self.focus_root(window, cx);
             cx.notify();
         }
@@ -1966,6 +1985,7 @@ impl AppShell {
                 self.last_error = None;
             }
             CompareToggleOutcome::Removed => {
+                self.release_hidden_selection();
                 self.last_notice = Some(match lang {
                     LanguagePref::ZhCn => format!("已将「{family}」移出对比"),
                     LanguagePref::En => format!("Removed \"{family}\" from Compare"),
@@ -2016,6 +2036,7 @@ impl AppShell {
 
     pub fn remove_compare_family(&mut self, family: String, cx: &mut Context<Self>) {
         if self.compare_state.remove_family(&family) {
+            self.release_hidden_selection();
             self.last_notice = Some(match self.language {
                 LanguagePref::ZhCn => format!("已将「{family}」移出对比"),
                 LanguagePref::En => format!("Removed \"{family}\" from Compare"),
@@ -2026,15 +2047,26 @@ impl AppShell {
 
     pub fn clear_compare_families(&mut self, cx: &mut Context<Self>) {
         self.compare_state.clear();
+        self.release_hidden_selection();
         self.last_notice = Some(
             crate::i18n::pick(self.language, "已清空对比列表", "Cleared Compare list").to_owned(),
         );
         cx.notify();
     }
 
+    fn leave_compare(&mut self) {
+        if self.compare_state.active {
+            self.compare_state.active = false;
+            self.release_hidden_selection();
+        }
+    }
+
     pub fn toggle_compare_view(&mut self, cx: &mut Context<Self>) {
-        self.compare_state.active = !self.compare_state.active;
-        if self.compare_state.active && self.nav == Nav::Trash {
+        if self.compare_state.active {
+            return self.exit_compare_view(cx);
+        }
+        self.compare_state.active = true;
+        if self.nav == Nav::Trash {
             self.nav = Nav::Library;
         }
         self.preview_cache.bump_generation();
@@ -2043,7 +2075,7 @@ impl AppShell {
 
     pub fn exit_compare_view(&mut self, cx: &mut Context<Self>) {
         if self.compare_state.active {
-            self.compare_state.active = false;
+            self.leave_compare();
             self.preview_cache.bump_generation();
             cx.notify();
         }
@@ -2721,7 +2753,7 @@ impl AppShell {
     pub fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
         if self.view_mode != mode || self.compare_state.active {
             self.view_mode = mode;
-            self.compare_state.active = false;
+            self.leave_compare();
             self.preview_cache.bump_generation();
             cx.notify();
         }
@@ -3067,11 +3099,13 @@ impl AppShell {
                         // Only the unfiltered catalog can confirm it still exists.
                         let keep_target = shell.selected_families.len() == 1
                             && shell.selected_family.as_ref().is_some_and(|name| {
-                                (shell.detail_state.open_family.as_ref() == Some(name)
-                                    || (shell.compare_state.active && shell.is_in_compare(name)))
+                                shell.owns_preview_target(name)
                                     && cat.jump_candidates.iter().any(|f| &f.family == name)
                             });
-                        if !keep_target {
+                        // Keep intentional deselection across refreshes. Only a
+                        // newly populated browser needs an initial cursor.
+                        let initialize = shell.families.is_empty() && !shell.compare_state.active;
+                        if !keep_target && (initialize || shell.selected_family.is_some()) {
                             reconcile_family_selection(
                                 &cat.families,
                                 &mut shell.selected_family,

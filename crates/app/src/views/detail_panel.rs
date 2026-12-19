@@ -839,6 +839,7 @@ fn render_actions(
     actions = actions
         .child(
             dialog_action("detail-compare-toggle", t)
+                .test_support()
                 .px(px(SPACE_SM))
                 .py(px(2.))
                 .rounded(px(RADIUS_CONTROL))

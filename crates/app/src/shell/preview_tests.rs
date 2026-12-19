@@ -36,6 +36,31 @@ impl Library {
         Self::with_language(ui_scale, LanguagePref::ZhCn)
     }
 
+    fn filtered_compare() -> Self {
+        let mut lib = Self::new();
+        let Self { ui, shell, .. } = &mut lib;
+        ui.update(|w, cx| {
+            for i in 0..4usize {
+                w.click(("card-cmp", i), cx);
+            }
+            w.press("/", cx);
+            w.input("Family 1", cx);
+        });
+        ui.run_until_parked();
+        ui.update(|_, cx| shell.update(cx, |app, cx| app.reload_cached(cx)));
+        ui.run_until_parked();
+        ui.update(|w, cx| {
+            assert_eq!(shell.read(cx).families()[0].family, "Family 10");
+            assert_eq!(shell.read(cx).compare_state.count(), 4);
+            w.click("btn-compare", cx);
+        });
+        ui.run_until_parked();
+        ui.update(|w, cx| w.click(("compare-col-info", 0usize), cx));
+        ui.run_until_parked();
+        ui.update(|w, _| assert_eq!(w.find("preview-scope").label(), Some("Family 00")));
+        lib
+    }
+
     fn with_language(ui_scale: UiScalePref, language: LanguagePref) -> Self {
         let mut cx = TestAppContext::single();
         let exe = std::env::current_exe().unwrap();
@@ -310,6 +335,78 @@ fn dragging_and_independent_controls_do_not_dispatch_a_family_click() {
         assert!(!shell.read(cx).specimen_state.has_custom_size("Family 01"));
         assert!(!shell.read(cx).detail_state.is_open());
     });
+}
+
+#[test]
+fn leaving_compare_does_not_extend_a_browser_selection_with_a_hidden_preview() {
+    for exit in ["escape", "btn-compare", "view-grid"] {
+        let Library { ui, shell, .. } = &mut Library::filtered_compare();
+        ui.update(|w, cx| {
+            w.press("escape", cx);
+            assert!(shell.read(cx).is_family_selected("Family 00"));
+            if exit == "escape" {
+                w.press(exit, cx);
+            } else {
+                w.click(exit, cx);
+            }
+            w.click_with_modifiers(
+                ("family-card", 2usize),
+                Modifiers {
+                    control: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+            let app = shell.read(cx);
+            assert!(app.is_family_selected("Family 12"));
+            assert!(!app.is_family_selected("Family 00"), "{exit}");
+            assert!(w.try_find("batch-clear").is_none(), "{exit}");
+            w.press("shift-right", cx);
+            assert!(w.find("batch-clear").visible());
+            assert!(shell.read(cx).is_family_selected("Family 13"));
+        });
+    }
+}
+
+#[test]
+fn removing_a_hidden_compare_target_never_transfers_shortcuts_to_the_first_result() {
+    for remove in ["column", "clear", "preview"] {
+        let Library { ui, shell, .. } = &mut Library::filtered_compare();
+        ui.update(|w, cx| {
+            if remove == "preview" {
+                w.click("detail-compare-toggle", cx);
+                assert_eq!(w.find("preview-scope").label(), Some("Family 00"));
+            }
+            w.press("escape", cx);
+            match remove {
+                "column" => w.click(("compare-col-remove", 0usize), cx),
+                "clear" => w.click("compare-clear-all", cx),
+                _ => {}
+            }
+            assert!(!shell.read(cx).is_in_compare("Family 00"));
+            shell.update(cx, |app, cx| app.reload_cached(cx));
+        });
+        ui.run_until_parked();
+        ui.simulate_keystrokes("f");
+        ui.run_until_parked();
+        ui.update(|w, cx| {
+            let app = shell.read(cx);
+            assert!(app.compare_state.active);
+            assert!(!app.families()[0].favorite, "{remove}");
+            assert!(!app.is_family_selected("Family 00"));
+            w.press("escape", cx);
+            w.click_with_modifiers(
+                ("family-card", 2usize),
+                Modifiers {
+                    control: true,
+                    ..Default::default()
+                },
+                cx,
+            );
+            assert!(shell.read(cx).is_family_selected("Family 12"));
+            assert!(w.try_find("batch-clear").is_none());
+        });
+    }
 }
 
 #[test]
