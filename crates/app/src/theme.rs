@@ -6,11 +6,13 @@
 //! chromatic accent presets and all six contrast groups
 //! (`{light, dark, oled} x {translucent-reference, opaque-fallback}`).
 
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, RwLock};
 
-use font_core::model::TagColorKey;
 #[allow(unused_imports)]
-pub use font_core::model::{AccentPreset, AppearanceConfig, BackdropPref, ThemeModePref};
+pub use font_core::model::{
+    AccentPreset, AppearanceConfig, BackdropPref, ThemeModePref, UiScalePref,
+};
+use font_core::model::{TagColorKey, normalize_font_family};
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 
@@ -606,10 +608,11 @@ impl Tokens {
     }
 }
 
-/// The active token set, resolved material, persisted appearance config, and OS facts.
+/// The active token set, resolved material, resolved typography, persisted appearance config, and OS facts.
 pub struct UiTheme {
     pub tokens: Tokens,
     pub material: Material,
+    pub typography: ResolvedTypography,
     pub appearance: AppearanceConfig,
     pub facts: OsFacts,
 }
@@ -624,7 +627,7 @@ pub fn root_ground(ui: &UiTheme) -> Hsla {
     }
 }
 
-/// Resolve tokens and material from persisted [`AppearanceConfig`] + [`OsFacts`],
+/// Resolve tokens, material, and typography from persisted [`AppearanceConfig`] + [`OsFacts`],
 /// install [`UiTheme`], and map tokens once into `gpui_kit::component::Theme`.
 ///
 /// Used before the first window opens (when no `&mut Window` exists yet).
@@ -643,24 +646,30 @@ pub fn install_with_config(
     } else {
         base
     };
+    let typography = resolve_typography(cx, config);
+    {
+        let mut active = ACTIVE_TYPOGRAPHY.write().unwrap_or_else(|e| e.into_inner());
+        *active = typography.clone();
+    }
 
     cx.set_global(UiTheme {
         tokens,
         material,
+        typography: typography.clone(),
         appearance: config.clone(),
         facts: *facts,
     });
 
-    sync_component_theme(cx, tokens, material);
+    sync_component_theme(cx, tokens, material, &typography, config.ui_scale);
     material
 }
 
 /// Apply updated appearance settings to a live window without restart:
-/// 1. Resolves mode + material and updates `UiTheme` + `gpui_kit::component::Theme`.
+/// 1. Resolves mode + material + typography and updates `UiTheme` + `gpui_kit::component::Theme`.
 /// 2. Calls `window.set_background_appearance(...)` whenever the material changes
 ///    (so `Mica -> Solid/Opaque` immediately paints solid `window_bg`).
 /// 3. Synchronizes DWM dark mode (`DWMWA_USE_IMMERSIVE_DARK_MODE`).
-/// 4. Refreshes the window.
+/// 4. Updates the window `rem` root size and refreshes the window.
 pub fn apply_appearance(
     window: &mut Window,
     cx: &mut App,
@@ -675,11 +684,18 @@ pub fn apply_appearance(
         window.set_background_appearance(material.window_background());
     }
     material::sync_dwm_dark_mode(window, is_dark);
+    window.set_rem_size(px(cx.global::<UiTheme>().typography.rem_size_px));
     window.refresh();
     material
 }
 
-fn sync_component_theme(cx: &mut App, tokens: Tokens, material: Material) {
+fn sync_component_theme(
+    cx: &mut App,
+    tokens: Tokens,
+    material: Material,
+    typography: &ResolvedTypography,
+    scale: UiScalePref,
+) {
     let theme_mode = if tokens.mode.is_dark() {
         ThemeMode::Dark
     } else {
@@ -718,8 +734,11 @@ fn sync_component_theme(cx: &mut App, tokens: Tokens, material: Material) {
         theme.shadow = false;
         theme.radius = px(RADIUS_CONTROL);
         theme.radius_lg = px(RADIUS_CARD);
-        theme.font_size = px(TEXT_BODY);
-        theme.font_family = UI_FONT.into();
+        theme.font_family = typography.ui_font.clone();
+        theme.mono_font_family = typography.code_font.clone();
+        // Align with gpui-component's WindowState::prepare, which calls window.set_rem_size(cx.theme().font_size).
+        theme.font_size = px(typography.rem_size_px);
+        theme.mono_font_size = px(TEXT_CODE * scale.factor());
     });
 }
 
@@ -728,42 +747,148 @@ fn sync_component_theme(cx: &mut App, tokens: Tokens, material: Material) {
 // ---------------------------------------------------------------------------
 
 pub const UI_FONT: &str = "Segoe UI Variable Text";
-#[allow(dead_code)]
 pub const CODE_FONT: &str = "Cascadia Mono";
 pub const LINE_HEIGHT: f32 = 1.4;
 
-#[allow(dead_code)] // DESIGN.md display role; first used by the detail panel.
+pub const REM_BASE_PX: f32 = 16.0;
+
 const TEXT_DISPLAY: f32 = 24.0;
 const TEXT_TITLE: f32 = 15.0;
 const TEXT_BODY: f32 = 13.0;
 const TEXT_META: f32 = 12.0;
-#[allow(dead_code)]
 const TEXT_CODE: f32 = 12.0;
 
-/// UI fallback chain: Latin face, then the zh-CN UI face ahead of Japanese
-/// faces (avoids Han glyphs resolving to Yu Gothic), then symbols and emoji.
-pub fn ui_font_fallbacks() -> FontFallbacks {
-    FontFallbacks::from_fonts(
-        [
-            "Segoe UI",
-            "Microsoft YaHei UI",
-            "Yu Gothic UI",
-            "Segoe UI Symbol",
-            "Segoe UI Emoji",
-        ]
-        .map(String::from)
-        .to_vec(),
-    )
+pub const TEXT_DISPLAY_REM: f32 = TEXT_DISPLAY / REM_BASE_PX;
+pub const TEXT_TITLE_REM: f32 = TEXT_TITLE / REM_BASE_PX;
+pub const TEXT_BODY_REM: f32 = TEXT_BODY / REM_BASE_PX;
+pub const TEXT_META_REM: f32 = TEXT_META / REM_BASE_PX;
+pub const TEXT_CODE_REM: f32 = TEXT_CODE / REM_BASE_PX;
+
+/// Compute the root `rem` size in logical pixels for a [`UiScalePref`].
+pub const fn rem_size_px(scale: UiScalePref) -> f32 {
+    REM_BASE_PX * scale.factor()
+}
+
+/// Active resolved UI and monospace font stacks plus root `rem` size.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedTypography {
+    pub ui_font: SharedString,
+    pub ui_fallbacks: FontFallbacks,
+    #[allow(dead_code)]
+    pub ui_font_missing: Option<String>,
+    pub code_font: SharedString,
+    pub code_fallbacks: FontFallbacks,
+    #[allow(dead_code)]
+    pub code_font_missing: Option<String>,
+    pub rem_size_px: f32,
+}
+
+static ACTIVE_TYPOGRAPHY: LazyLock<RwLock<ResolvedTypography>> = LazyLock::new(|| {
+    RwLock::new(resolve_typography_with(
+        &AppearanceConfig::default(),
+        |_| false,
+    ))
+});
+
+const UI_FALLBACK_FONTS: [&str; 5] = [
+    "Segoe UI",
+    "Microsoft YaHei UI",
+    "Yu Gothic UI",
+    "Segoe UI Symbol",
+    "Segoe UI Emoji",
+];
+
+const CODE_FALLBACK_FONTS: [&str; 3] = ["Consolas", "Microsoft YaHei UI", "Segoe UI Symbol"];
+
+fn build_font_fallbacks(primary: Option<&str>, defaults: &[&str]) -> FontFallbacks {
+    let mut fonts = Vec::with_capacity(defaults.len() + usize::from(primary.is_some()));
+    if let Some(name) = primary.map(str::trim).filter(|s| !s.is_empty()) {
+        fonts.push(name.to_owned());
+    }
+    for fallback in defaults {
+        if !fonts
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(fallback))
+        {
+            fonts.push((*fallback).to_owned());
+        }
+    }
+    FontFallbacks::from_fonts(fonts)
+}
+
+/// UI fallback chain: optional custom primary, then Latin face, zh-CN UI face
+/// ahead of Japanese faces (avoids Han glyphs resolving to Yu Gothic), then symbols and emoji.
+pub fn build_ui_font_fallbacks(primary: Option<&str>) -> FontFallbacks {
+    build_font_fallbacks(primary, &UI_FALLBACK_FONTS)
 }
 
 /// Monospace fallback chain for `type_code()` (file paths, OpenType tags, codepoints).
-#[allow(dead_code)]
+pub fn build_code_font_fallbacks(primary: Option<&str>) -> FontFallbacks {
+    build_font_fallbacks(primary, &CODE_FALLBACK_FONTS)
+}
+
+/// Default UI fallback chain without a custom primary family.
+pub fn ui_font_fallbacks() -> FontFallbacks {
+    build_ui_font_fallbacks(None)
+}
+
+/// Default monospace fallback chain without a custom primary family.
 pub fn code_font_fallbacks() -> FontFallbacks {
-    FontFallbacks::from_fonts(
-        ["Consolas", "Microsoft YaHei UI", "Segoe UI Symbol"]
-            .map(String::from)
-            .to_vec(),
-    )
+    build_code_font_fallbacks(None)
+}
+
+/// Check whether `family` resolves directly in the platform text system rather than falling back.
+pub fn is_font_family_available(text_system: &TextSystem, family: &str) -> bool {
+    let trimmed = family.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let id = text_system.resolve_font(&font(trimmed.to_owned()));
+    text_system
+        .get_font_for_id(id)
+        .is_some_and(|resolved| resolved.family.eq_ignore_ascii_case(trimmed))
+}
+
+/// Pure typography resolution seam: validates custom families via `is_available` without mutating `config`.
+pub fn resolve_typography_with<F: FnMut(&str) -> bool>(
+    config: &AppearanceConfig,
+    mut is_available: F,
+) -> ResolvedTypography {
+    let (ui_font, ui_fallbacks, ui_font_missing) =
+        match normalize_font_family(config.ui_font_family.clone()) {
+            Some(req) if is_available(&req) => {
+                let fallbacks = build_ui_font_fallbacks(Some(&req));
+                (req.into(), fallbacks, None)
+            }
+            Some(req) => (UI_FONT.into(), ui_font_fallbacks(), Some(req)),
+            None => (UI_FONT.into(), ui_font_fallbacks(), None),
+        };
+    let (code_font, code_fallbacks, code_font_missing) =
+        match normalize_font_family(config.code_font_family.clone()) {
+            Some(req) if is_available(&req) => {
+                let fallbacks = build_code_font_fallbacks(Some(&req));
+                (req.into(), fallbacks, None)
+            }
+            Some(req) => (CODE_FONT.into(), code_font_fallbacks(), Some(req)),
+            None => (CODE_FONT.into(), code_font_fallbacks(), None),
+        };
+    ResolvedTypography {
+        ui_font,
+        ui_fallbacks,
+        ui_font_missing,
+        code_font,
+        code_fallbacks,
+        code_font_missing,
+        rem_size_px: rem_size_px(config.ui_scale),
+    }
+}
+
+/// Resolve UI/code font stacks and root `rem` size against the app's `TextSystem`.
+pub fn resolve_typography(cx: &App, config: &AppearanceConfig) -> ResolvedTypography {
+    let text_system = cx.text_system();
+    resolve_typography_with(config, |family| {
+        is_font_family_available(text_system, family)
+    })
 }
 
 /// OpenType tabular numerals (`tnum`) feature set for counters, metrics, and readouts.
@@ -778,26 +903,30 @@ pub fn tnum_features() -> FontFeatures {
 pub trait TypeScale: Styled + Sized {
     #[allow(dead_code)]
     fn type_display(self) -> Self {
-        self.text_size(px(TEXT_DISPLAY))
+        self.text_size(rems(TEXT_DISPLAY_REM))
             .font_weight(FontWeight::SEMIBOLD)
     }
     fn type_title(self) -> Self {
-        self.text_size(px(TEXT_TITLE))
+        self.text_size(rems(TEXT_TITLE_REM))
             .font_weight(FontWeight::SEMIBOLD)
     }
     fn type_body(self) -> Self {
-        self.text_size(px(TEXT_BODY))
+        self.text_size(rems(TEXT_BODY_REM))
             .font_weight(FontWeight::NORMAL)
     }
     fn type_meta(self) -> Self {
-        self.text_size(px(TEXT_META))
+        self.text_size(rems(TEXT_META_REM))
             .font_weight(FontWeight::NORMAL)
     }
     #[allow(dead_code)]
     fn type_code(mut self) -> Self {
-        self.style().text.font_fallbacks = Some(code_font_fallbacks());
-        self.font_family(CODE_FONT)
-            .text_size(px(TEXT_CODE))
+        let (code_font, code_fallbacks) = {
+            let active = ACTIVE_TYPOGRAPHY.read().unwrap_or_else(|e| e.into_inner());
+            (active.code_font.clone(), active.code_fallbacks.clone())
+        };
+        self.style().text.font_fallbacks = Some(code_fallbacks);
+        self.font_family(code_font)
+            .text_size(rems(TEXT_CODE_REM))
             .font_weight(FontWeight::NORMAL)
     }
 }
@@ -828,10 +957,17 @@ pub const SETTINGS_MIN_LABEL_WIDTH: f32 = 120.0;
 
 #[cfg(test)]
 mod tests {
-    use font_core::model::{AccentPreset, TagColorKey, ThemeModePref};
+    use font_core::model::{
+        AccentPreset, AppearanceConfig, TagColorKey, ThemeModePref, UiScalePref,
+    };
     use gpui_kit::WindowAppearance;
 
-    use super::{Mode, StatusKind, Tint, Tokens, accent_swatch, resolve_mode, tnum_features};
+    use super::{
+        CODE_FONT, Mode, REM_BASE_PX, StatusKind, TEXT_BODY_REM, TEXT_CODE_REM, TEXT_DISPLAY_REM,
+        TEXT_META_REM, TEXT_TITLE_REM, Tint, Tokens, UI_FONT, accent_swatch,
+        build_code_font_fallbacks, build_ui_font_fallbacks, rem_size_px, resolve_mode,
+        resolve_typography_with, tnum_features,
+    };
 
     fn luminance(t: Tint) -> f64 {
         let lin = |c: u32| {
@@ -1068,6 +1204,134 @@ mod tests {
                 accent_swatch(preset, Mode::Oled),
                 Tokens::oled_with(preset).accent
             );
+        }
+    }
+
+    #[test]
+    fn resolve_typography_with_handles_defaults_custom_dedup_and_missing_fonts() {
+        let default_cfg = AppearanceConfig::default();
+        let default_resolved = resolve_typography_with(&default_cfg, |_| {
+            panic!("availability probe must not run for default font families")
+        });
+        assert_eq!(default_resolved.ui_font.as_ref(), UI_FONT);
+        assert_eq!(default_resolved.code_font.as_ref(), CODE_FONT);
+        assert_eq!(default_resolved.ui_font_missing, None);
+        assert_eq!(default_resolved.code_font_missing, None);
+        assert_eq!(default_resolved.rem_size_px, REM_BASE_PX);
+        assert_eq!(
+            default_resolved.ui_fallbacks.fallback_list(),
+            &[
+                "Segoe UI",
+                "Microsoft YaHei UI",
+                "Yu Gothic UI",
+                "Segoe UI Symbol",
+                "Segoe UI Emoji",
+            ]
+        );
+        assert_eq!(
+            default_resolved.code_fallbacks.fallback_list(),
+            &["Consolas", "Microsoft YaHei UI", "Segoe UI Symbol"]
+        );
+
+        let blank_cfg = AppearanceConfig {
+            ui_font_family: Some("   ".into()),
+            code_font_family: Some("\t ".into()),
+            ..default_cfg.clone()
+        };
+        let blank_resolved = resolve_typography_with(&blank_cfg, |_| {
+            panic!("availability probe must not run for blank font families")
+        });
+        assert_eq!(blank_resolved, default_resolved);
+
+        let custom_cfg = AppearanceConfig {
+            ui_font_family: Some("  Inter  ".into()),
+            code_font_family: Some("  JetBrains Mono  ".into()),
+            ui_scale: UiScalePref::Comfortable,
+            ..default_cfg.clone()
+        };
+        let custom =
+            resolve_typography_with(&custom_cfg, |f| matches!(f, "Inter" | "JetBrains Mono"));
+        assert_eq!(custom.ui_font.as_ref(), "Inter");
+        assert_eq!(custom.ui_font_missing, None);
+        assert_eq!(
+            custom.ui_fallbacks.fallback_list(),
+            &[
+                "Inter",
+                "Segoe UI",
+                "Microsoft YaHei UI",
+                "Yu Gothic UI",
+                "Segoe UI Symbol",
+                "Segoe UI Emoji",
+            ]
+        );
+        assert_eq!(custom.code_font.as_ref(), "JetBrains Mono");
+        assert_eq!(custom.code_font_missing, None);
+        assert_eq!(
+            custom.code_fallbacks.fallback_list(),
+            &[
+                "JetBrains Mono",
+                "Consolas",
+                "Microsoft YaHei UI",
+                "Segoe UI Symbol",
+            ]
+        );
+        assert!((custom.rem_size_px - 17.6).abs() < 1e-4);
+
+        // Case-insensitive deduplication when custom primary matches an existing fallback.
+        assert_eq!(
+            build_ui_font_fallbacks(Some("segoe ui")).fallback_list(),
+            &[
+                "segoe ui",
+                "Microsoft YaHei UI",
+                "Yu Gothic UI",
+                "Segoe UI Symbol",
+                "Segoe UI Emoji",
+            ]
+        );
+        assert_eq!(
+            build_code_font_fallbacks(Some("CONSOLAS")).fallback_list(),
+            &["CONSOLAS", "Microsoft YaHei UI", "Segoe UI Symbol"]
+        );
+
+        let missing_cfg = AppearanceConfig {
+            ui_font_family: Some(" Missing Sans ".into()),
+            code_font_family: Some(" Missing Mono ".into()),
+            ..default_cfg
+        };
+        let missing = resolve_typography_with(&missing_cfg, |_| false);
+        assert_eq!(missing.ui_font.as_ref(), UI_FONT);
+        assert_eq!(missing.ui_fallbacks, default_resolved.ui_fallbacks);
+        assert_eq!(missing.ui_font_missing.as_deref(), Some("Missing Sans"));
+        assert_eq!(missing.code_font.as_ref(), CODE_FONT);
+        assert_eq!(missing.code_fallbacks, default_resolved.code_fallbacks);
+        assert_eq!(missing.code_font_missing.as_deref(), Some("Missing Mono"));
+        // Input config is never mutated.
+        assert_eq!(
+            missing_cfg.ui_font_family.as_deref(),
+            Some(" Missing Sans ")
+        );
+        assert_eq!(
+            missing_cfg.code_font_family.as_deref(),
+            Some(" Missing Mono ")
+        );
+    }
+
+    #[test]
+    fn rem_scale_produces_proportional_pixel_sizes_for_all_presets() {
+        for (scale, expected_rem) in [
+            (UiScalePref::Compact, 14.4_f32),
+            (UiScalePref::Standard, 16.0_f32),
+            (UiScalePref::Comfortable, 17.6_f32),
+            (UiScalePref::Large, 20.0_f32),
+        ] {
+            let rem = rem_size_px(scale);
+            assert!((rem - expected_rem).abs() < 1e-4, "{scale:?}: {rem}");
+            let factor = scale.factor();
+            assert!((rem * TEXT_DISPLAY_REM - 24.0 * factor).abs() < 1e-4);
+            assert!((rem * TEXT_TITLE_REM - 15.0 * factor).abs() < 1e-4);
+            assert!((rem * TEXT_BODY_REM - 13.0 * factor).abs() < 1e-4);
+            assert!((rem * TEXT_META_REM - 12.0 * factor).abs() < 1e-4);
+            assert!((rem * TEXT_CODE_REM - 12.0 * factor).abs() < 1e-4);
         }
     }
 }

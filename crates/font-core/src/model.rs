@@ -397,6 +397,116 @@ impl AccentPreset {
     }
 }
 
+/// Minimum persisted preview font size in logical pixels.
+pub const MIN_PREVIEW_SIZE_PX: u32 = 8;
+/// Maximum persisted preview font size in logical pixels.
+pub const MAX_PREVIEW_SIZE_PX: u32 = 96;
+/// Default persisted preview font size in logical pixels.
+pub const DEFAULT_PREVIEW_SIZE_PX: u32 = 28;
+
+/// Trim an optional font family name and collapse empty or whitespace-only values to `None`.
+pub fn normalize_font_family(raw: Option<String>) -> Option<String> {
+    raw.and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        }
+    })
+}
+
+fn deserialize_optional_font_family<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    Ok(normalize_font_family(raw))
+}
+
+fn deserialize_clamped_preview_size<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = u32::deserialize(deserializer)?;
+    Ok(value.clamp(MIN_PREVIEW_SIZE_PX, MAX_PREVIEW_SIZE_PX))
+}
+
+/// UI scale preset persisted in `config.json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum UiScalePref {
+    Compact,
+    #[default]
+    Standard,
+    Comfortable,
+    Large,
+}
+
+impl UiScalePref {
+    pub const ALL: [Self; 4] = [
+        Self::Compact,
+        Self::Standard,
+        Self::Comfortable,
+        Self::Large,
+    ];
+
+    pub const fn factor(self) -> f32 {
+        match self {
+            Self::Compact => 0.90,
+            Self::Standard => 1.00,
+            Self::Comfortable => 1.10,
+            Self::Large => 1.25,
+        }
+    }
+
+    pub const fn percent(self) -> u16 {
+        match self {
+            Self::Compact => 90,
+            Self::Standard => 100,
+            Self::Comfortable => 110,
+            Self::Large => 125,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Standard => "standard",
+            Self::Comfortable => "comfortable",
+            Self::Large => "large",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "compact" | "90" | "90%" | "0.9" => Self::Compact,
+            "standard" | "100" | "100%" | "1.0" | "normal" | "default" => Self::Standard,
+            "comfortable" | "110" | "110%" | "1.1" => Self::Comfortable,
+            "large" | "125" | "125%" | "1.25" => Self::Large,
+            _ => Self::Standard,
+        }
+    }
+}
+
+impl Serialize for UiScalePref {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for UiScalePref {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self::parse(&raw))
+    }
+}
+
 /// UI appearance and preview preferences persisted in `config.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -407,7 +517,34 @@ pub struct AppearanceConfig {
     pub accent_preset: AccentPreset,
     pub reduce_transparency: bool,
     pub preview_text: String,
+    #[serde(deserialize_with = "deserialize_clamped_preview_size")]
     pub preview_size: u32,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_font_family"
+    )]
+    pub ui_font_family: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_font_family"
+    )]
+    pub code_font_family: Option<String>,
+    #[serde(default)]
+    pub ui_scale: UiScalePref,
+}
+
+impl AppearanceConfig {
+    /// Normalize font family names and clamp `preview_size` into the supported range.
+    pub fn normalized(mut self) -> Self {
+        self.ui_font_family = normalize_font_family(self.ui_font_family);
+        self.code_font_family = normalize_font_family(self.code_font_family);
+        self.preview_size = self
+            .preview_size
+            .clamp(MIN_PREVIEW_SIZE_PX, MAX_PREVIEW_SIZE_PX);
+        self
+    }
 }
 
 impl Default for AppearanceConfig {
@@ -418,7 +555,10 @@ impl Default for AppearanceConfig {
             accent_preset: AccentPreset::FluentBlue,
             reduce_transparency: false,
             preview_text: "Sphinx of black quartz, judge my vow. 永和九年，岁在癸丑。".into(),
-            preview_size: 28,
+            preview_size: DEFAULT_PREVIEW_SIZE_PX,
+            ui_font_family: None,
+            code_font_family: None,
+            ui_scale: UiScalePref::Standard,
         }
     }
 }
@@ -663,8 +803,9 @@ impl<T> Page<T> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AccentPreset, AppearanceConfig, BackdropPref, Config, LanguagePref, SystemConfig,
-        ThemeModePref,
+        AccentPreset, AppearanceConfig, BackdropPref, Config, DEFAULT_PREVIEW_SIZE_PX,
+        LanguagePref, MAX_PREVIEW_SIZE_PX, MIN_PREVIEW_SIZE_PX, SystemConfig, ThemeModePref,
+        UiScalePref, normalize_font_family,
     };
     use crate::paths::DataRoot;
     use tempfile::TempDir;
@@ -681,6 +822,9 @@ mod tests {
         cfg.appearance.accent_preset = AccentPreset::Terracotta;
         cfg.appearance.reduce_transparency = true;
         cfg.appearance.preview_size = 36;
+        cfg.appearance.ui_font_family = Some("Inter".into());
+        cfg.appearance.code_font_family = Some("JetBrains Mono".into());
+        cfg.appearance.ui_scale = UiScalePref::Comfortable;
         root.save_config(&cfg).unwrap();
 
         let reloaded = root.load_config().unwrap();
@@ -695,6 +839,9 @@ mod tests {
         for backdrop in BackdropPref::ALL {
             assert_eq!(BackdropPref::parse(backdrop.as_str()), backdrop);
         }
+        for scale in UiScalePref::ALL {
+            assert_eq!(UiScalePref::parse(scale.as_str()), scale);
+        }
     }
 
     #[test]
@@ -708,12 +855,96 @@ mod tests {
         assert_eq!(parsed.theme, ThemeModePref::Oled);
         assert_eq!(parsed.backdrop, BackdropPref::MicaAlt);
         assert_eq!(parsed.accent_preset, AccentPreset::FluentBlue);
-        assert_eq!(parsed.preview_size, 28);
+        assert_eq!(parsed.preview_size, DEFAULT_PREVIEW_SIZE_PX);
+        assert_eq!(parsed.ui_font_family, None);
+        assert_eq!(parsed.code_font_family, None);
+        assert_eq!(parsed.ui_scale, UiScalePref::Standard);
 
         let full_cfg = Config::default_for_library_dir(std::path::PathBuf::from("Library"));
         let json = serde_json::to_string(&full_cfg).unwrap();
         let decoded: Config = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, full_cfg);
+    }
+
+    #[test]
+    fn ui_scale_pref_parses_aliases_and_falls_back_to_standard() {
+        for raw in ["compact", "COMPACT", " 90 ", "90%", "0.9"] {
+            assert_eq!(UiScalePref::parse(raw), UiScalePref::Compact, "{raw}");
+        }
+        for raw in [
+            "standard", "100", "100%", "1.0", "normal", "default", "DEFAULT",
+        ] {
+            assert_eq!(UiScalePref::parse(raw), UiScalePref::Standard, "{raw}");
+        }
+        for raw in ["comfortable", "110", "110%", "1.1"] {
+            assert_eq!(UiScalePref::parse(raw), UiScalePref::Comfortable, "{raw}");
+        }
+        for raw in ["large", "Large", "125", "125%", "1.25"] {
+            assert_eq!(UiScalePref::parse(raw), UiScalePref::Large, "{raw}");
+        }
+        for raw in ["", "huge", "150%", "2.0"] {
+            assert_eq!(UiScalePref::parse(raw), UiScalePref::Standard, "{raw}");
+        }
+
+        assert_eq!(UiScalePref::Compact.factor(), 0.90);
+        assert_eq!(UiScalePref::Standard.factor(), 1.00);
+        assert_eq!(UiScalePref::Comfortable.factor(), 1.10);
+        assert_eq!(UiScalePref::Large.factor(), 1.25);
+
+        assert_eq!(UiScalePref::Compact.percent(), 90);
+        assert_eq!(UiScalePref::Standard.percent(), 100);
+        assert_eq!(UiScalePref::Comfortable.percent(), 110);
+        assert_eq!(UiScalePref::Large.percent(), 125);
+
+        let decoded: UiScalePref = serde_json::from_str(r#""ultra-wide""#).unwrap();
+        assert_eq!(decoded, UiScalePref::Standard);
+        assert_eq!(
+            serde_json::to_string(&UiScalePref::Large).unwrap(),
+            r#""large""#
+        );
+    }
+
+    #[test]
+    fn appearance_config_normalizes_font_families_and_clamps_preview_size() {
+        assert_eq!(normalize_font_family(None), None);
+        assert_eq!(normalize_font_family(Some("   \t  ".into())), None);
+        assert_eq!(
+            normalize_font_family(Some("  Noto Sans SC  ".into())),
+            Some("Noto Sans SC".into())
+        );
+
+        let raw_json = r#"{
+            "ui_font_family": "   ",
+            "code_font_family": "  JetBrains Mono  ",
+            "ui_scale": "125%",
+            "preview_size": 0
+        }"#;
+        let low: AppearanceConfig = serde_json::from_str(raw_json).unwrap();
+        assert_eq!(low.ui_font_family, None);
+        assert_eq!(low.code_font_family.as_deref(), Some("JetBrains Mono"));
+        assert_eq!(low.ui_scale, UiScalePref::Large);
+        assert_eq!(low.preview_size, MIN_PREVIEW_SIZE_PX);
+
+        let high: AppearanceConfig = serde_json::from_str(r#"{"preview_size": 200}"#).unwrap();
+        assert_eq!(high.preview_size, MAX_PREVIEW_SIZE_PX);
+
+        let normalized = AppearanceConfig {
+            ui_font_family: Some("  ".into()),
+            code_font_family: Some("  Cascadia Code  ".into()),
+            preview_size: 200,
+            ..AppearanceConfig::default()
+        }
+        .normalized();
+        assert_eq!(normalized.ui_font_family, None);
+        assert_eq!(
+            normalized.code_font_family.as_deref(),
+            Some("Cascadia Code")
+        );
+        assert_eq!(normalized.preview_size, MAX_PREVIEW_SIZE_PX);
+
+        let serialized = serde_json::to_string(&AppearanceConfig::default()).unwrap();
+        assert!(!serialized.contains("ui_font_family"));
+        assert!(!serialized.contains("code_font_family"));
     }
 
     #[test]

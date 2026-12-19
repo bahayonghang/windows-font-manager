@@ -31,9 +31,11 @@ pub use export::{
 pub use importer::{DuplicateEntry, ImportError, ImportReport, ImportedFile, SkippedEntry};
 pub use license::LicenseAssessment;
 pub use model::{
-    AgentPolicyConfig, AppearanceConfig, ClientPermission, Config, Face, FaceId, FaceSlim,
-    FamilySummary, FontFormat, HttpApiConfig, LanguagePref, LibraryConfig, LicenseSource,
-    LicenseVerdict, Page, ScanError, ScanReport, Source, StatusSummary, SystemConfig, TagColorKey,
+    AgentPolicyConfig, AppearanceConfig, ClientPermission, Config, DEFAULT_PREVIEW_SIZE_PX, Face,
+    FaceId, FaceSlim, FamilySummary, FontFormat, HttpApiConfig, LanguagePref, LibraryConfig,
+    LicenseSource, LicenseVerdict, MAX_PREVIEW_SIZE_PX, MIN_PREVIEW_SIZE_PX, Page, ScanError,
+    ScanReport, Source, StatusSummary, SystemConfig, TagColorKey, UiScalePref,
+    normalize_font_family,
 };
 pub use paths::DataRoot;
 pub use query::{

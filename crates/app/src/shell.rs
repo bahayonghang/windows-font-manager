@@ -398,6 +398,7 @@ impl AppShell {
         // Moment 1: sync DWM immersive dark mode before the first frame paints.
         let initial_dark = cx.global::<UiTheme>().tokens.mode.is_dark();
         material::sync_dwm_dark_mode(window, initial_dark);
+        window.set_rem_size(px(cx.global::<UiTheme>().typography.rem_size_px));
 
         let initial_filter = FilterState::default();
         let initial_config = load_initial_config_nonblocking();
