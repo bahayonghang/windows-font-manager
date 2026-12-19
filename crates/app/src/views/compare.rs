@@ -60,28 +60,20 @@ impl CompareState {
     }
 
     pub fn toggle_family(&mut self, family: String) -> CompareToggleOutcome {
-        let key = normalize_family_key(&family);
-        if let Some(pos) = self
-            .families
-            .iter()
-            .position(|f| normalize_family_key(f) == key)
-        {
-            self.families.remove(pos);
-            self.cached_details.remove(&key);
-            self.in_flight.remove(&key);
+        if self.remove_family(&family) {
             return CompareToggleOutcome::Removed;
         }
-        if self.families.len() >= MAX_COMPARE_FAMILIES {
-            return CompareToggleOutcome::LimitReached;
-        }
-        self.families.push(family);
-        CompareToggleOutcome::Added
+        self.push_if_room(family)
     }
 
     pub fn add_family(&mut self, family: String) -> CompareToggleOutcome {
         if self.contains(&family) {
             return CompareToggleOutcome::Added;
         }
+        self.push_if_room(family)
+    }
+
+    fn push_if_room(&mut self, family: String) -> CompareToggleOutcome {
         if self.families.len() >= MAX_COMPARE_FAMILIES {
             return CompareToggleOutcome::LimitReached;
         }

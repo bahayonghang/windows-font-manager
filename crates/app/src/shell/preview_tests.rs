@@ -1285,6 +1285,39 @@ fn late_favorite_cannot_post_to_a_different_or_reopened_preview() {
 }
 
 #[test]
+fn quick_add_and_preview_toggle_report_the_same_compare_count_to_their_own_surface() {
+    let Library { ui, shell, .. } =
+        &mut Library::with_language(UiScalePref::Standard, LanguagePref::En);
+    let added = "Added \"Family 00\" to Compare (2/4)";
+    let removed = "Removed \"Family 00\" from Compare";
+    ui.update(|w, cx| {
+        w.click(("card-cmp", 1usize), cx);
+        w.click("btn-compare", cx);
+        w.click(("compare-quick-add", 0usize), cx);
+        assert_eq!(shell.read(cx).last_notice(), Some(added));
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        w.click(("compare-col-remove", 1usize), cx);
+        assert_eq!(shell.read(cx).last_notice(), Some(removed));
+        w.press("escape", cx);
+        w.click(("card-info", 0usize), cx);
+        assert!(shell.read(cx).detail_state.is_open());
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        w.click("detail-compare-toggle", cx);
+        assert_preview_feedback(w, added);
+        w.click("detail-compare-toggle", cx);
+        assert_eq!(shell.read(cx).last_notice(), Some(removed));
+        w.click("detail-compare-toggle", cx);
+        assert_preview_feedback(w, added);
+        w.press("escape", cx);
+        assert_eq!(shell.read(cx).last_notice(), Some(removed));
+    });
+}
+
+#[test]
 fn preview_actions_report_in_place_without_replacing_browser_feedback() {
     let Library { ui, shell, .. } = &mut Library::new();
     let card = ("family-card", 1usize);

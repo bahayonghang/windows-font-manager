@@ -2139,9 +2139,9 @@ impl AppShell {
         self.compare_state.contains(family)
     }
 
-    pub fn toggle_compare_family(&mut self, family: String, cx: &mut Context<Self>) {
+    fn compare_notice(&self, family: &str, outcome: CompareToggleOutcome) -> String {
         let lang = self.language;
-        let message = match self.compare_state.toggle_family(family.clone()) {
+        match outcome {
             CompareToggleOutcome::Added => {
                 let count = self.compare_state.count();
                 match lang {
@@ -2153,50 +2153,40 @@ impl AppShell {
                     }
                 }
             }
-            CompareToggleOutcome::Removed => {
-                self.release_hidden_selection();
-                match lang {
-                    LanguagePref::ZhCn => format!("已将「{family}」移出对比"),
-                    LanguagePref::En => format!("Removed \"{family}\" from Compare"),
-                }
-            }
-            CompareToggleOutcome::LimitReached => match lang {
-                LanguagePref::ZhCn => {
-                    format!("最多同时对比 {MAX_COMPARE_FAMILIES} 个字族，请先移除一个后再添加")
-                }
-                LanguagePref::En => format!(
-                    "Compare supports up to {MAX_COMPARE_FAMILIES} families — remove one first"
-                ),
+            CompareToggleOutcome::Removed => match lang {
+                LanguagePref::ZhCn => format!("已将「{family}」移出对比"),
+                LanguagePref::En => format!("Removed \"{family}\" from Compare"),
             },
-        };
+            CompareToggleOutcome::LimitReached => match lang {
+                LanguagePref::ZhCn => format!("最多同时对比 {MAX_COMPARE_FAMILIES} 个字族"),
+                LanguagePref::En => {
+                    format!("Compare supports up to {MAX_COMPARE_FAMILIES} families")
+                }
+            },
+        }
+    }
+
+    pub fn toggle_compare_family(&mut self, family: String, cx: &mut Context<Self>) {
+        let outcome = self.compare_state.toggle_family(family.clone());
+        let mut message = self.compare_notice(&family, outcome);
+        if outcome == CompareToggleOutcome::Removed {
+            self.release_hidden_selection();
+        } else if outcome == CompareToggleOutcome::LimitReached {
+            message.push_str(crate::i18n::pick(
+                self.language,
+                "，请先移除一个后再添加",
+                " — remove one first",
+            ));
+        }
         self.report_feedback(self.feedback_owner(), Some(message), None);
         cx.notify();
     }
 
     pub fn add_compare_family(&mut self, family: String, cx: &mut Context<Self>) {
-        let lang = self.language;
-        match self.compare_state.add_family(family.clone()) {
-            CompareToggleOutcome::Added => {
-                let count = self.compare_state.count();
-                self.last_notice = Some(match lang {
-                    LanguagePref::ZhCn => {
-                        format!("已将「{family}」加入对比（{count}/{MAX_COMPARE_FAMILIES}）")
-                    }
-                    LanguagePref::En => {
-                        format!("Added \"{family}\" to Compare ({count}/{MAX_COMPARE_FAMILIES})")
-                    }
-                });
-                self.last_error = None;
-            }
-            CompareToggleOutcome::LimitReached => {
-                self.last_notice = Some(match lang {
-                    LanguagePref::ZhCn => format!("最多同时对比 {MAX_COMPARE_FAMILIES} 个字族"),
-                    LanguagePref::En => {
-                        format!("Compare supports up to {MAX_COMPARE_FAMILIES} families")
-                    }
-                });
-            }
-            CompareToggleOutcome::Removed => {}
+        let outcome = self.compare_state.add_family(family.clone());
+        self.last_notice = Some(self.compare_notice(&family, outcome));
+        if outcome == CompareToggleOutcome::Added {
+            self.last_error = None;
         }
         cx.notify();
     }
@@ -2204,10 +2194,7 @@ impl AppShell {
     pub fn remove_compare_family(&mut self, family: String, cx: &mut Context<Self>) {
         if self.compare_state.remove_family(&family) {
             self.release_hidden_selection();
-            self.last_notice = Some(match self.language {
-                LanguagePref::ZhCn => format!("已将「{family}」移出对比"),
-                LanguagePref::En => format!("Removed \"{family}\" from Compare"),
-            });
+            self.last_notice = Some(self.compare_notice(&family, CompareToggleOutcome::Removed));
             cx.notify();
         }
     }
