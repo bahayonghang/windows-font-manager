@@ -4,7 +4,7 @@
 //! Every overlay surface in this module:
 //! - Uses `ui.tokens.opaque()` (`alpha == 1.0`) so translucent backdrop artifacts never bleed through.
 //! - Uses a 1 px hairline border (`border_1().border_color(solid.border.color())`) and `.shadow_none()`.
-//! - Renders a `>= 3.0:1` keyboard focus ring (`solid.accent.color()`).
+//! - Renders a `>= 3.0:1` keyboard focus ring.
 //! - Supports `Esc` dismissal with deterministic focus return to the trigger element.
 //! - Honours `cx.reduce_motion()`.
 
@@ -37,14 +37,16 @@ pub fn restore_focus(return_focus: Option<&FocusHandle>, window: &mut Window, cx
 /// GPUI synthesizes clicks for Enter/Space on a focused action. Reserve the
 /// focus border up front so traversing a dialog never shifts its content.
 pub fn dialog_action(id: impl Into<ElementId>, tokens: Tokens) -> Stateful<Div> {
-    let ring = tokens.accent.color();
+    // Selected actions already have a solid accent edge. Change both
+    // pattern and colour for keyboard focus without changing the box.
+    let ring = tokens.ink.color();
     div()
         .id(id)
         .role(Role::Button)
         .tab_index(0)
         .border_1()
         .border_color(crate::theme::clear())
-        .focus_visible(move |s| s.border_color(ring))
+        .focus_visible(move |s| s.border_dashed().border_color(ring))
 }
 
 /// Base opaque, 1 px bordered, shadow-free surface shared by popovers, menus, and dialogs.

@@ -769,28 +769,30 @@ fn context_details_and_search_jump_keep_focus_and_escape_on_the_top_layer() {
 
 // Read the painted fill and edge at the observed bounds, allowing GPUI's
 // snapping to device pixels. This also catches a view using the wrong tokens.
-fn painted_colors(w: &gpui_kit::Window, id: impl Into<gpui_kit::ElementId>) -> (Tint, Tint) {
+fn painted_control(
+    w: &gpui_kit::Window,
+    id: impl Into<gpui_kit::ElementId>,
+) -> (Tint, Tint, gpui_kit::BorderStyle) {
     let bounds = w.find(id).bounds().scale(w.scale_factor());
-    let quad = w
-        .painted_quads()
-        .into_iter()
-        .find(|q| {
-            let near = |a, b| (f64::from(a) - f64::from(b)).abs() <= 1.;
-            near(q.bounds.left(), bounds.left())
-                && near(q.bounds.top(), bounds.top())
-                && near(q.bounds.right(), bounds.right())
-                && near(q.bounds.bottom(), bounds.bottom())
-        })
-        .expect("painted control");
+    let mut quads = w.painted_quads().into_iter().filter(|q| {
+        let near = |a, b| (f64::from(a) - f64::from(b)).abs() <= 1.;
+        near(q.bounds.left(), bounds.left())
+            && near(q.bounds.top(), bounds.top())
+            && near(q.bounds.right(), bounds.right())
+            && near(q.bounds.bottom(), bounds.bottom())
+    });
+    // GPUI paints the background and border in separate passes.
+    let fill = quads
+        .clone()
+        .find_map(|q| q.background.as_solid().filter(|c| c.a > 0.))
+        .unwrap();
+    let edge = quads.find(|q| q.border_color.a > 0.).unwrap();
     let tint = |color: gpui_kit::Hsla| {
         let c = color.to_rgb();
         let byte = |v: f32| (v * 255.).round() as u32;
         Tint::alpha((byte(c.r) << 16) | (byte(c.g) << 8) | byte(c.b), c.a)
     };
-    (
-        tint(quad.background.as_solid().unwrap()),
-        tint(quad.border_color),
-    )
+    (tint(fill), tint(edge.border_color), edge.border_style)
 }
 
 #[test]
@@ -808,17 +810,39 @@ fn selected_face_metadata_passes_aa_on_the_painted_preview_in_six_groups() {
                     cx.global_mut::<UiTheme>().tokens = t;
                     shell.update(cx, |_, cx| cx.notify());
                     w.render_frame(cx);
-                    let (card, _) = painted_colors(w, "preview-scope");
-                    let (fill, _) = painted_colors(w, ("detail-face-row", 0usize));
+                    let (card, ..) = painted_control(w, "preview-scope");
+                    let (fill, edge, _) = painted_control(w, ("detail-face-row", 0usize));
                     assert_eq!(card.alpha, 1.);
                     let bg = fill.over(card);
                     let contrast = ratio(t.muted, bg);
                     assert!(contrast >= 4.5, "{preset:?} {mode:?} {bg:?}: {contrast}");
                     assert!(ratio(t.ink, bg) >= 4.5 && ratio(t.accent_text, bg) >= 4.5);
+                    assert!(ratio(edge.over(bg), bg) >= 3.0);
+                    assert!(ratio(edge.over(card), card) >= 3.0);
                 });
             }
         }
     }
+}
+
+#[test]
+fn keyboard_focus_is_distinct_from_selection_without_resizing_a_face() {
+    let Library { ui, .. } = &mut Library::new();
+    ui.update(|w, cx| w.click(("family-card", 0usize), cx));
+    ui.run_until_parked();
+    ui.simulate_keystrokes("tab shift-tab shift-tab shift-tab shift-tab");
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        let face = ("detail-face-row", 0usize);
+        let bounds = w.find(face).bounds();
+        let (fill, focus, focused_style) = painted_control(w, face);
+        w.press("tab", cx);
+        let (selected, idle, idle_style) = painted_control(w, face);
+        assert_eq!(bounds, w.find(face).bounds());
+        assert_eq!(fill, selected);
+        assert_ne!(focus, idle);
+        assert_ne!(focused_style, idle_style);
+    });
 }
 
 #[test]
