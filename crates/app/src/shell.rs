@@ -393,6 +393,7 @@ pub struct AppShell {
     last_notice: Option<String>,
     last_error: Option<String>,
     catalog_error: Option<String>,
+    scan_error: Option<String>,
     pub(crate) trash_state: TrashAndLibraryState,
     pub(crate) pending_trash: Option<TrashFeedback>,
     pub(crate) detail_state: DetailPanelState,
@@ -760,6 +761,7 @@ impl AppShell {
             last_notice: None,
             last_error,
             catalog_error: None,
+            scan_error: None,
             trash_state,
             pending_trash: None,
             detail_state,
@@ -3000,11 +3002,19 @@ impl AppShell {
         }
     }
 
+    fn browser_errors(&self) -> impl Iterator<Item = &str> {
+        self.last_error
+            .iter()
+            .chain(&self.catalog_error)
+            .chain(&self.scan_error)
+            .map(String::as_str)
+    }
+
     pub(crate) fn last_error(&self) -> Option<&str> {
         if self.detail_state.is_open() {
             self.detail_state.error.as_deref()
         } else {
-            self.last_error.as_deref().or(self.catalog_error.as_deref())
+            self.browser_errors().next()
         }
     }
 
@@ -3357,6 +3367,7 @@ impl AppShell {
                         shell.scan_progress = None;
                         match scan_res {
                             Ok(report) => {
+                                shell.scan_error = None;
                                 let action = coord.on_finish(&report);
                                 if action.invalidate_preview_bitmaps {
                                     shell.preview_cache.clear();
@@ -3368,9 +3379,7 @@ impl AppShell {
                                 }
                                 shell.refresh_tray_snapshot(cx);
                             }
-                            Err(err) => {
-                                shell.catalog_error = Some(err);
-                            }
+                            Err(err) => shell.scan_error = Some(err),
                         }
                     }
                     cx.notify();
@@ -4069,17 +4078,15 @@ impl Render for AppShell {
                                         .child(note),
                                 )
                             })
-                            .children(self.last_error.iter().chain(&self.catalog_error).map(
-                                |err| {
-                                    let message = SharedString::from(fmt_error_banner(lang, err));
-                                    div()
-                                        .px(px(SPACE_XL))
-                                        .pb(px(SPACE_SM))
-                                        .type_meta()
-                                        .text_color(t.danger.color())
-                                        .child(message.clone().test_text(message))
-                                },
-                            ))
+                            .children(self.browser_errors().map(|err| {
+                                let message = SharedString::from(fmt_error_banner(lang, err));
+                                div()
+                                    .px(px(SPACE_XL))
+                                    .pb(px(SPACE_SM))
+                                    .type_meta()
+                                    .text_color(t.danger.color())
+                                    .child(message.clone().test_text(message))
+                            }))
                             .child(div().h(px(1.)).bg(t.divider.color()))
                             .child(
                                 h_flex()

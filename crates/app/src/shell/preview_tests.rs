@@ -1253,6 +1253,40 @@ fn catalog_retry_clears_only_the_read_error_not_the_failed_trash_operation() {
 }
 
 #[test]
+fn only_a_successful_scan_clears_a_scan_failure() {
+    let Library { ui, shell, _dir } = &mut Library::new();
+    let scan = |ui: &mut VisualTestContext| {
+        ui.update(|_, cx| shell.update(cx, |app, cx| app.start_background_scan(cx)));
+        // Finish the producer before the single-threaded test scheduler runs
+        // the foreground consumer's blocking wait for scan events.
+        while ui.dispatcher.tick(true) {}
+        ui.run_until_parked();
+    };
+    let original = ui.update(|_, cx| {
+        shell.update(cx, |app, _| {
+            app.service.replace(unreadable_catalog(_dir)).unwrap()
+        })
+    });
+    scan(ui);
+    let failure = ui.update(|w, cx| {
+        let error = shell.read(cx).last_error().unwrap().to_owned();
+        assert!(visible(w, &error));
+        shell.update(cx, |app, cx| {
+            app.service = Some(original);
+            app.reload_cached(cx);
+        });
+        error
+    });
+    ui.run_until_parked();
+    ui.update(|w, _| assert!(visible(w, &failure), "catalog read hid {failure}"));
+    scan(ui);
+    ui.update(|w, cx| {
+        assert_eq!(shell.read(cx).last_error(), None);
+        assert!(!visible(w, &failure));
+    });
+}
+
+#[test]
 fn a_catalog_refresh_cannot_hide_a_concurrent_preview_failure() {
     let Library { ui, shell, _dir } = &mut Library::new();
     ui.update(|w, cx| w.click(("family-card", 2usize), cx));
