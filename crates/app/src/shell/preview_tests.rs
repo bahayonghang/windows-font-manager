@@ -454,9 +454,33 @@ fn compare_shortcuts_cannot_use_the_range_in_the_background_grid() {
     });
 }
 
+#[derive(Clone, Copy, Debug)]
+enum RemovePin {
+    Column,
+    Clear,
+    Preview,
+}
+
+impl RemovePin {
+    const ALL: [Self; 3] = [Self::Column, Self::Clear, Self::Preview];
+
+    fn perform(self, index: usize, family: &str, w: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
+        if let Self::Preview = self {
+            w.click("detail-compare-toggle", cx);
+            assert_eq!(w.find("preview-scope").label(), Some(family));
+        }
+        w.press("escape", cx);
+        match self {
+            Self::Column => w.click(("compare-col-remove", index), cx),
+            Self::Clear => w.click("compare-clear-all", cx),
+            Self::Preview => {}
+        }
+    }
+}
+
 #[test]
 fn removing_a_compared_preview_releases_shortcuts_even_when_the_card_still_matches() {
-    for remove in ["column", "clear", "preview"] {
+    for remove in RemovePin::ALL {
         let Library { ui, shell, .. } = &mut Library::new();
         ui.update(|w, cx| {
             for i in 0..3usize {
@@ -471,15 +495,8 @@ fn removing_a_compared_preview_releases_shortcuts_even_when_the_card_still_match
         });
         ui.run_until_parked();
         ui.update(|w, cx| {
-            if remove == "preview" {
-                w.click("detail-compare-toggle", cx);
-            }
-            w.press("escape", cx);
-            match remove {
-                "column" => w.click(("compare-col-remove", 1usize), cx),
-                "clear" => w.click("compare-clear-all", cx),
-                _ => {}
-            }
+            remove.perform(1, "Family 01", w, cx);
+            assert!(!shell.read(cx).is_in_compare("Family 01"));
             shell.update(cx, |app, cx| app.reload_cached(cx));
         });
         ui.run_until_parked();
@@ -487,7 +504,7 @@ fn removing_a_compared_preview_releases_shortcuts_even_when_the_card_still_match
         ui.update(|w, cx| {
             assert!(
                 shell.read(cx).trash_state.pending_confirm.is_none(),
-                "{remove}"
+                "{remove:?}"
             );
             w.press("f", cx);
         });
@@ -546,19 +563,10 @@ fn failed_detail_refresh_releases_a_removed_compare_column_before_delete() {
 
 #[test]
 fn removing_a_hidden_compare_target_never_transfers_shortcuts_to_the_first_result() {
-    for remove in ["column", "clear", "preview"] {
+    for remove in RemovePin::ALL {
         let Library { ui, shell, .. } = &mut Library::filtered_compare();
         ui.update(|w, cx| {
-            if remove == "preview" {
-                w.click("detail-compare-toggle", cx);
-                assert_eq!(w.find("preview-scope").label(), Some("Family 00"));
-            }
-            w.press("escape", cx);
-            match remove {
-                "column" => w.click(("compare-col-remove", 0usize), cx),
-                "clear" => w.click("compare-clear-all", cx),
-                _ => {}
-            }
+            remove.perform(0, "Family 00", w, cx);
             assert!(!shell.read(cx).is_in_compare("Family 00"));
             shell.update(cx, |app, cx| app.reload_cached(cx));
         });
@@ -568,7 +576,7 @@ fn removing_a_hidden_compare_target_never_transfers_shortcuts_to_the_first_resul
         ui.update(|w, cx| {
             let app = shell.read(cx);
             assert!(app.compare_state.active);
-            assert!(!app.families()[0].favorite, "{remove}");
+            assert!(!app.families()[0].favorite, "{remove:?}");
             assert!(!app.is_family_selected("Family 00"));
             w.press("escape", cx);
             w.click_with_modifiers(
@@ -998,7 +1006,7 @@ fn closing_a_loading_family_and_refreshing_the_next_only_shows_the_next_note() {
 }
 
 #[test]
-fn late_specimen_bitmap_cannot_replace_the_next_familys_painted_face() {
+fn late_specimen_bitmap_cannot_replace_the_painted_face_of_the_next_family() {
     use crate::preview_cache::{
         PreviewCache, PreviewLookup, PreviewRequest, ink_channels_from_tint,
     };
@@ -1037,7 +1045,7 @@ fn late_specimen_bitmap_cannot_replace_the_next_familys_painted_face() {
             size_px: 28.,
             dpi_scale: w.scale_factor(),
             ink_channels: ink_channels_from_tint(cx.global::<UiTheme>().tokens.ink),
-            max_width_px: 898, // Specimen line inside the 980 px dialog at this viewport.
+            max_width_px: f32::from(w.find(("specimen-line", 28usize)).bounds().size.width) as u32,
             max_lines: 2,
         });
         assert!(matches!(

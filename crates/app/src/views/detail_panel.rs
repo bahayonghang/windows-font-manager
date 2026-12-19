@@ -597,7 +597,8 @@ fn render_detail_body(
     let t = cx.global::<UiTheme>().tokens;
     let dpi = window.scale_factor();
     let ink_channels = ink_channels_from_tint(t.ink);
-    let max_preview_w = (width - 2.0 * SPACE_LG - SPACE_SM - 40.0 - 2.0).max(1.0) as u32;
+    let max_preview_w =
+        (width - 2.0 * SPACE_LG - SPACE_SM - theme::PREVIEW_SIZE_LABEL_WIDTH - 2.0).max(1.0) as u32;
 
     // Pre-fetch waterfall previews from PreviewCache (needs &mut shell).
     let active_face_id = shell.detail_state.active_face_id(detail);
@@ -1075,19 +1076,21 @@ fn render_waterfall_section(
                 .items_center()
                 .child(
                     div()
-                        .w(px(40.))
+                        .w(px(theme::PREVIEW_SIZE_LABEL_WIDTH))
                         .flex_shrink_0()
                         .type_meta()
                         .font_features(tnum.clone())
                         .text_color(t.muted.color())
                         .child(format!("{} px", size_px.round() as u32)),
                 )
-                .child(div().flex_1().min_w_0().child(render_preview_slot(
-                    lookup,
-                    slot_height,
-                    lang,
-                    cx,
-                ))),
+                .child(
+                    div()
+                        .id(("specimen-line", size_px as usize))
+                        .test_support()
+                        .flex_1()
+                        .min_w_0()
+                        .child(render_preview_slot(lookup, slot_height, lang, cx)),
+                ),
         );
     }
 
