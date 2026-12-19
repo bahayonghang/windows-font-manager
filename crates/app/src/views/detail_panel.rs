@@ -82,8 +82,7 @@ impl DetailLoadCoordinator {
         (self.generation, switching_family)
     }
 
-    /// Invalidate even an initial load. Only the post-move catalog knows
-    /// whether this Family still has Faces after a partial batch.
+    /// The next catalog decides whether to refresh or dismiss this preview.
     pub fn invalidate_load(&mut self) {
         self.generation = self.generation.wrapping_add(1);
     }
@@ -262,9 +261,13 @@ fn load_detail(shell: &mut AppShell, family: &str, cx: &mut Context<AppShell>) {
         shell.detail_state.notice = None;
         shell.detail_state.error = None;
     }
-    let target_family = family.to_owned();
     cx.notify();
-
+    // A still-visible card may have lost its last Face in a just-moved TTC.
+    // The pending catalog will resume or dismiss this preview.
+    if shell.pending_trash.is_some() {
+        return;
+    }
+    let target_family = family.to_owned();
     cx.spawn(async move |this, cx| {
         let res = cx
             .background_executor()

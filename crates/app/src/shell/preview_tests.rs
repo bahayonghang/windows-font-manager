@@ -7,7 +7,7 @@ use font_core::model::{AppearanceConfig, FontFormat, LanguagePref, Source, UiSca
 use font_core::paths::DataRoot;
 use font_core::query::SortOrder;
 use font_core::scanner::ScanSourceDir;
-use font_core::test_fixtures::{TestFontSpec, build_ttf};
+use font_core::test_fixtures::{TestFontSpec, build_ttc, build_ttf};
 use gpui_kit::base::Root;
 use gpui_kit::test::{TestQueryExt, TestWindowExt};
 use gpui_kit::{
@@ -842,6 +842,34 @@ fn failed_trash_keeps_the_preview_and_reports_the_missing_file() {
 }
 
 #[test]
+fn rescan_removing_the_last_failed_face_preserves_the_file_error() {
+    let Library { ui, shell, _dir } = &mut Library::new();
+    ui.update(|w, cx| w.click(("family-card", 1usize), cx));
+    ui.run_until_parked();
+    fs::remove_file(_dir.path().join("fonts/Family 01.ttf")).unwrap();
+    ui.update(|w, cx| {
+        w.right_click("detail-panel-header", cx);
+        w.press("end", cx);
+        w.press("enter", cx);
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        assert_preview_feedback(w, "Family 01.ttf");
+        shell.update(cx, |app, cx| {
+            app.service_arc().unwrap().scan().unwrap();
+            app.reload_cached(cx);
+        });
+    });
+    ui.run_until_parked();
+    ui.update(|_, cx| {
+        let app = shell.read(cx);
+        assert!(!app.detail_state.is_open());
+        let error = app.last_error().unwrap();
+        assert!(error.contains("Family 01.ttf"), "{error}");
+    });
+}
+
+#[test]
 fn browser_import_finishes_behind_a_later_preview() {
     let Library { ui, shell, _dir } = &mut Library::new();
     let source = _dir.path().join("New.ttf");
@@ -959,17 +987,90 @@ fn mixed_trash_while_opening_a_moved_family_keeps_the_failed_files_error() {
 }
 
 #[test]
+fn watcher_removing_a_failed_batch_member_keeps_the_browser_error_out_of_its_preview() {
+    let Library { ui, shell, _dir } = &mut Library::new();
+    fs::remove_file(_dir.path().join("fonts/Family 01.ttf")).unwrap();
+    ui.update(|w, cx| {
+        w.press("shift-right", cx);
+        w.press("delete", cx);
+        w.click(("family-card", 1usize), cx);
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        assert_eq!(w.find("preview-scope").label(), Some("Family 01"));
+        assert_eq!(shell.read(cx).last_error(), None);
+        shell.update(cx, |app, cx| {
+            app.service_arc().unwrap().scan().unwrap();
+            app.reload_cached(cx);
+        });
+    });
+    ui.run_until_parked();
+    ui.update(|_, cx| {
+        let app = shell.read(cx);
+        assert!(!app.detail_state.is_open());
+        assert_eq!(app.last_notice(), Some("已将 1 个字体文件移入回收站"));
+        let error = app.last_error().unwrap();
+        assert!(error.contains("Family 01.ttf"), "{error}");
+    });
+}
+
+#[test]
+fn moving_a_shared_ttc_while_opening_its_other_family_keeps_the_real_failure() {
+    let Library { ui, shell, _dir } = &mut Library::new();
+    let fonts = _dir.path().join("fonts");
+    for name in ["Family 00.ttf", "Family 02.ttf"] {
+        fs::remove_file(fonts.join(name)).unwrap();
+    }
+    fs::write(
+        fonts.join("Shared.ttc"),
+        build_ttc(&[
+            TestFontSpec::regular("Family 00"),
+            TestFontSpec::regular("Family 02"),
+        ]),
+    )
+    .unwrap();
+    ui.update(|_, cx| {
+        shell.update(cx, |app, cx| {
+            app.service_arc().unwrap().scan().unwrap();
+            app.reload_cached(cx);
+        })
+    });
+    ui.run_until_parked();
+    fs::remove_file(fonts.join("Family 01.ttf")).unwrap();
+    ui.update(|w, cx| {
+        w.press("home", cx);
+        w.press("shift-right", cx);
+        w.press("delete", cx);
+        w.click(("family-card", 2usize), cx);
+        assert_eq!(w.find("preview-scope").label(), Some("Family 02"));
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        let app = shell.read(cx);
+        assert_eq!(app.trash_state.trash_items[0].family_name, "Family 00");
+        assert!(!app.detail_state.is_open());
+        assert!(app.root_focus.is_focused(w));
+        let error = app.last_error().unwrap();
+        assert!(error.contains("Family 01.ttf"), "{error}");
+        assert!(!error.contains("Family 02"), "{error}");
+    });
+}
+
+#[test]
 fn partial_trash_keeps_the_surviving_face_and_shows_both_outcomes() {
     let Library { ui, shell, _dir } = &mut Library::new();
-    let bold = _dir.path().join("fonts/Bold.ttf");
-    let spec = TestFontSpec::regular("Family 00").with_style("Bold", 700, false);
-    fs::write(&bold, build_ttf(&spec)).unwrap();
+    let fonts = _dir.path().join("fonts");
+    for (style, weight) in [("Bold", 700), ("Light", 300)] {
+        let spec = TestFontSpec::regular("Family 00").with_style(style, weight, false);
+        fs::write(fonts.join(format!("{style}.ttf")), build_ttf(&spec)).unwrap();
+    }
     ui.update(|w, cx| {
         shell.read(cx).service_arc().unwrap().scan().unwrap();
         w.click(("family-card", 0usize), cx);
     });
     ui.run_until_parked();
-    fs::remove_file(bold).unwrap();
+    fs::remove_file(fonts.join("Bold.ttf")).unwrap();
+    fs::remove_file(fonts.join("Light.ttf")).unwrap();
     ui.update(|w, cx| {
         w.right_click("detail-panel-header", cx);
         w.press("end", cx);
@@ -979,11 +1080,23 @@ fn partial_trash_keeps_the_surviving_face_and_shows_both_outcomes() {
     ui.update(|w, cx| {
         let app = shell.read(cx);
         let detail = app.detail_state.detail.as_ref().unwrap();
-        assert_eq!(detail.faces.len(), 1);
-        assert_eq!(detail.faces[0].style, "Bold");
+        assert_eq!(detail.faces.len(), 2);
+        assert!(
+            detail
+                .faces
+                .iter()
+                .all(|f| matches!(f.style.as_str(), "Bold" | "Light"))
+        );
         assert!(app.detail_state.focus.contains_focused(w, cx));
         assert_preview_feedback(w, "Bold.ttf");
+        assert_preview_feedback(w, "Light.ttf");
         assert_preview_feedback(w, "已将 1 个字体文件移入回收站");
+        shell.update(cx, |app, cx| app.reload_cached(cx));
+    });
+    ui.run_until_parked();
+    ui.update(|w, _| {
+        assert_preview_feedback(w, "Bold.ttf");
+        assert_preview_feedback(w, "Light.ttf");
     });
 }
 

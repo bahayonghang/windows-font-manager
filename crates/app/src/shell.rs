@@ -334,7 +334,7 @@ pub(crate) enum FeedbackOwner {
 
 pub(crate) struct TrashFeedback {
     pub owner: FeedbackOwner,
-    pub notice: String,
+    pub notice: Option<String>,
     pub error: Option<String>,
 }
 
@@ -3127,25 +3127,42 @@ impl AppShell {
         .detach();
     }
 
-    fn reconcile_catalog_targets(
+    fn reconcile_preview(
         &mut self,
-        cat: &LoadedCatalog,
+        catalog: Option<&LoadedCatalog>,
+        after_trash: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(open) = self.detail_state.open_family.clone() else {
+            return;
+        };
+        if let Some(cat) = catalog {
+            if cat.jump_candidates.iter().any(|f| f.family == open) {
+                return refresh_open_detail(self, cx);
+            }
+            // A rescan can remove the last failed Face. Preserve the file
+            // error instead of issuing a doomed detail query over it.
+            if let Some(error) = self.detail_state.error.take() {
+                self.last_notice = self.detail_state.notice.take();
+                self.last_error = Some(error);
+            } else if !after_trash && self.last_error.is_none() {
+                self.last_error = Some(match self.language {
+                    LanguagePref::ZhCn => format!("目录中已找不到字族「{open}」"),
+                    LanguagePref::En => format!("Family \"{open}\" is no longer in the catalog"),
+                });
+            }
+        } else if !self.detail_state.loading {
+            return; // A failed read is not evidence that a loaded Family disappeared.
+        }
+        self.close_context_menu(cx);
+        self.close_detail_panel(window, cx);
+    }
+
+    fn reconcile_catalog_targets(&mut self, cat: &LoadedCatalog) {
         // Only the unfiltered catalog distinguishes a deleted Family from one
         // outside the current search. Removing a pin also drops its cached detail.
         let exists = |name: &str| cat.jump_candidates.iter().any(|f| f.family == name);
-        if self.pending_trash.is_some()
-            && let Some(open) = &self.detail_state.open_family
-        {
-            if exists(open) {
-                refresh_open_detail(self, cx);
-            } else {
-                self.close_context_menu(cx);
-                self.close_detail_panel(window, cx);
-            }
-        }
         for name in self.compare_state.families.clone() {
             if !exists(&name) {
                 self.compare_state.remove_family(&name);
@@ -3185,9 +3202,8 @@ impl AppShell {
         let col_filter = self.active_collection_filter.clone();
         let tag_filter = self.active_tag_filter.clone();
 
-        if self.pending_trash.is_none() {
-            refresh_open_detail(self, cx);
-        }
+        let requested_by = self.feedback_owner();
+        self.detail_state.invalidate_load();
 
         cx.spawn(async move |this, cx| {
             let (cat_res, libraries) = cx
@@ -3212,9 +3228,16 @@ impl AppShell {
                     return;
                 };
 
+                let trash = shell.pending_trash.take();
+                if trash.is_some() || requested_by == shell.feedback_owner() {
+                    shell.reconcile_preview(outcome.as_ref().ok(), trash.is_some(), window, cx);
+                }
+                if let Some(result) = trash {
+                    shell.report_feedback(result.owner, result.notice, result.error);
+                }
                 match outcome {
                     Ok(cat) => {
-                        shell.reconcile_catalog_targets(&cat, window, cx);
+                        shell.reconcile_catalog_targets(&cat);
                         shell
                             .trash_state
                             .apply_loaded(Some(cat.trash_items), libraries);
@@ -3241,15 +3264,8 @@ impl AppShell {
                     }
                     Err(err) => {
                         shell.trash_state.apply_loaded(None, libraries);
-                        if shell.pending_trash.is_some() && shell.detail_state.is_open() {
-                            shell.close_context_menu(cx);
-                            shell.close_detail_panel(window, cx);
-                        }
                         shell.catalog_error = Some(err);
                     }
-                }
-                if let Some(result) = shell.pending_trash.take() {
-                    shell.report_feedback(result.owner, Some(result.notice), result.error);
                 }
                 shell.refresh_tray_snapshot(cx);
                 shell.preview_cache.bump_generation();

@@ -484,20 +484,13 @@ pub fn move_families_to_trash(
                             m
                         }
                     };
-                    let error = res.errors.into_iter().next();
-                    if let Some(open) = &shell.detail_state.open_family
-                        && res.moved.iter().any(|item| &item.family_name == open)
-                    {
-                        shell.detail_state.invalidate_load();
-                        shell.pending_trash = Some(TrashFeedback {
-                            owner,
-                            notice: msg,
-                            error,
-                        });
-                    } else {
-                        let notice = (!res.moved.is_empty() || error.is_none()).then_some(msg);
-                        shell.report_feedback(owner, notice, error);
-                    }
+                    // A Trash item names only one Family, but moving a TTC removes
+                    // every Face in the file. Wait for the unfiltered catalog.
+                    shell.pending_trash = Some(TrashFeedback {
+                        owner,
+                        notice: (!res.moved.is_empty() || res.errors.is_empty()).then_some(msg),
+                        error: (!res.errors.is_empty()).then(|| res.errors.join("\n")),
+                    });
                     shell.specimen_state.invalidate_face_cache();
                     shell.compare_state.invalidate_cache();
                     shell.reload_cached(cx);
