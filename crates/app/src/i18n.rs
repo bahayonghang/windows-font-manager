@@ -372,6 +372,46 @@ define_strings! {
         "已恢复默认字体与界面缩放",
         "Reset UI font, code font, and interface scale to defaults"
     ),
+    SettingsDefaultPreviewTitle => ("默认预览", "Default Preview"),
+    SettingsPreviewTextTitle => ("默认预览文本", "Default Preview Text"),
+    SettingsPreviewTextDesc => (
+        "留空则按字族文种自动选择样张；支持一键填入预设并同步主工具栏",
+        "Leave empty for script-aware per-Family samples; pick a preset to save and sync the toolbar"
+    ),
+    SettingsPreviewTextPlaceholder => (
+        "留空则按字族文种自动选择样张…",
+        "Leave empty for script-aware per-Family sample…"
+    ),
+    SettingsPreviewSizeTitle => ("默认预览字号", "Default Preview Size"),
+    SettingsPreviewSizeDesc => (
+        "范围 8–96 px；保存后同步主工具栏，临时调整工具栏不会覆盖默认值",
+        "Range 8–96 px; syncs to the toolbar on save without toolbar edits overwriting it"
+    ),
+    SettingsPreviewSyncTitle => ("工具栏联动与恢复", "Toolbar Sync & Reset"),
+    SettingsPreviewSyncDesc => (
+        "主工具栏的文本与字号修改仅当前会话有效；可主动采纳为默认值或恢复默认",
+        "Toolbar text and size edits are session-only; adopt them as defaults or reset here"
+    ),
+    SettingsPreviewSaveBtn => ("保存", "Save"),
+    SettingsPreviewAdoptToolbarBtn => ("采用当前工具栏内容", "Use Current Toolbar"),
+    SettingsPreviewResetBtn => ("恢复默认预览", "Reset Default Preview"),
+    PreviewPresetAuto => ("自动（留空）", "Auto (Empty)"),
+    PreviewPresetEnglish => ("英文", "English"),
+    PreviewPresetChinese => ("中文", "Chinese"),
+    PreviewPresetMixed => ("中英混排", "Mixed"),
+    PreviewPresetNumbersSymbols => ("数字与符号", "Numbers & Symbols"),
+    SettingsPreviewSavedNotice => (
+        "已保存默认预览并同步主工具栏",
+        "Saved default preview and synced toolbar"
+    ),
+    SettingsPreviewAdoptedNotice => (
+        "已将当前工具栏内容设为默认预览",
+        "Adopted current toolbar preview as default"
+    ),
+    SettingsPreviewResetNotice => (
+        "已恢复默认预览文本与字号",
+        "Reset default preview text and size"
+    ),
     ScaleCompact => ("紧凑 90%", "Compact 90%"),
     ScaleStandard => ("标准 100%", "Standard 100%"),
     ScaleComfortable => ("舒适 110%", "Comfortable 110%"),
@@ -1129,6 +1169,23 @@ pub fn fmt_settings_font_missing(lang: LanguagePref, requested: &str) -> String 
     }
 }
 
+pub fn fmt_settings_default_preview_desc(lang: LanguagePref, text: &str, size_px: u32) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return match lang {
+            LanguagePref::ZhCn => format!("文本：自动（按字族文种） · 字号 {size_px} px"),
+            LanguagePref::En => format!("Text: Auto (per-Family script) · Size {size_px} px"),
+        };
+    }
+    let mut chars = trimmed.chars();
+    let head: String = chars.by_ref().take(24).collect();
+    let ellipsis = if chars.next().is_some() { "…" } else { "" };
+    match lang {
+        LanguagePref::ZhCn => format!("文本：“{head}{ellipsis}” · 字号 {size_px} px"),
+        LanguagePref::En => format!("Text: \"{head}{ellipsis}\" · Size {size_px} px"),
+    }
+}
+
 pub fn fmt_error_banner(lang: LanguagePref, err: &str) -> String {
     format!("{}：{err}", tr(lang, StrKey::CommonErrorPrefix))
 }
@@ -1138,8 +1195,8 @@ mod tests {
     use font_core::model::LanguagePref;
 
     use super::{
-        StrKey, fmt_scan_progress, fmt_settings_font_missing, fmt_settings_typography_desc,
-        fmt_tray_status, tr, ui_scale_label,
+        StrKey, fmt_scan_progress, fmt_settings_default_preview_desc, fmt_settings_font_missing,
+        fmt_settings_typography_desc, fmt_tray_status, tr, ui_scale_label,
     };
     use font_core::model::UiScalePref;
 
@@ -1254,5 +1311,27 @@ mod tests {
         let miss_en = fmt_settings_font_missing(LanguagePref::En, "Ghost Sans");
         assert!(miss_en.contains("Ghost Sans"));
         assert!(miss_en.contains(tr(LanguagePref::En, StrKey::SettingsFontMissingBadge)));
+    }
+
+    #[test]
+    fn default_preview_desc_handles_auto_and_truncates_utf8_safely() {
+        let auto_zh = fmt_settings_default_preview_desc(LanguagePref::ZhCn, "", 28);
+        assert!(auto_zh.contains("28 px"));
+        assert!(auto_zh.contains("自动"));
+
+        let auto_en = fmt_settings_default_preview_desc(LanguagePref::En, "   ", 32);
+        assert!(auto_en.contains("32 px"));
+        assert!(auto_en.contains("Auto"));
+
+        let long_cjk = "永和九年岁在癸丑暮春之初会于会稽山阴之兰亭修禊事也群贤毕至少长咸集";
+        let custom_zh = fmt_settings_default_preview_desc(LanguagePref::ZhCn, long_cjk, 40);
+        assert!(custom_zh.contains("40 px"));
+        assert!(custom_zh.contains('…'));
+        assert!(!custom_zh.contains("群贤毕至"));
+
+        let short_en = fmt_settings_default_preview_desc(LanguagePref::En, "Hello Font", 24);
+        assert!(short_en.contains("Hello Font"));
+        assert!(short_en.contains("24 px"));
+        assert!(!short_en.contains('…'));
     }
 }

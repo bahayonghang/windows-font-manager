@@ -98,6 +98,7 @@ impl SettingsCategory {
 /// Stable expander identifiers for whole-row clickable expanders.
 pub const EXPANDER_BACKDROP: &str = "backdrop-expander";
 pub const EXPANDER_TYPOGRAPHY: &str = "typography-expander";
+pub const EXPANDER_DEFAULT_PREVIEW: &str = "default-preview-expander";
 pub const EXPANDER_LIBRARIES: &str = "libraries-expander";
 pub const EXPANDER_REGISTRY_REPAIR: &str = "registry-repair-expander";
 pub const EXPANDER_HTTP_API: &str = "http-api-expander";
@@ -264,6 +265,57 @@ const ENTRIES: &[SettingIndexEntry] = &[
         title_en: "Reset Typography",
         description: "仅将界面字体、等宽字体与界面缩放恢复为默认值",
         config_keys: &["reset_typography", "恢复默认", "reset"],
+    },
+    SettingIndexEntry {
+        id: "appearance-default-preview",
+        category: SettingsCategory::Appearance,
+        expander_id: Some(EXPANDER_DEFAULT_PREVIEW),
+        scroll_index: 5,
+        title: "默认预览",
+        title_en: "Default Preview",
+        description: "配置默认预览文本与字号，与主工具栏临时调整分离持久化",
+        config_keys: &["default_preview", "preview", "默认预览"],
+    },
+    SettingIndexEntry {
+        id: "appearance-preview-text",
+        category: SettingsCategory::Appearance,
+        expander_id: Some(EXPANDER_DEFAULT_PREVIEW),
+        scroll_index: 5,
+        title: "默认预览文本",
+        title_en: "Default Preview Text",
+        description: "留空则按字族文种自动选择样张，或一键填入预设文本",
+        config_keys: &[
+            "preview_text",
+            "default_preview_text",
+            "预览文本",
+            "默认预览文本",
+        ],
+    },
+    SettingIndexEntry {
+        id: "appearance-preview-size",
+        category: SettingsCategory::Appearance,
+        expander_id: Some(EXPANDER_DEFAULT_PREVIEW),
+        scroll_index: 5,
+        title: "默认预览字号",
+        title_en: "Default Preview Size",
+        description: "设置默认预览字号（8–96 px），保存时同步至主工具栏",
+        config_keys: &[
+            "preview_size",
+            "default_preview_size",
+            "预览字号",
+            "默认预览字号",
+            "字号",
+        ],
+    },
+    SettingIndexEntry {
+        id: "appearance-preview-sync",
+        category: SettingsCategory::Appearance,
+        expander_id: Some(EXPANDER_DEFAULT_PREVIEW),
+        scroll_index: 5,
+        title: "工具栏联动与恢复",
+        title_en: "Toolbar Sync & Reset",
+        description: "将当前工具栏内容保存为默认值，或恢复默认预览文本与字号",
+        config_keys: &["adopt_toolbar", "reset_preview", "工具栏", "恢复默认预览"],
     },
     // --- Section 2: Libraries & Registry Repair ---
     SettingIndexEntry {
@@ -773,6 +825,116 @@ pub fn build_font_picker_options(
     options
 }
 
+/// Built-in specimen presets for the Settings Default Preview card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewPresetKind {
+    Auto,
+    English,
+    Chinese,
+    Mixed,
+    NumbersSymbols,
+}
+
+impl PreviewPresetKind {
+    pub const ALL: [Self; 5] = [
+        Self::Auto,
+        Self::English,
+        Self::Chinese,
+        Self::Mixed,
+        Self::NumbersSymbols,
+    ];
+
+    /// Preset text saved into `AppearanceConfig::preview_text`.
+    /// `Mixed` intentionally differs from `STOCK_MIXED_PREVIEW_TEXT` so the GUI
+    /// treats it as an explicit custom mixed specimen rather than auto-empty.
+    pub const fn text(self) -> &'static str {
+        match self {
+            Self::Auto => "",
+            Self::English => font_core::raster::DEFAULT_LATIN_PREVIEW_TEXT,
+            Self::Chinese => font_core::raster::DEFAULT_CJK_PREVIEW_TEXT,
+            Self::Mixed => "Hello 世界 · 字体排版 Font 2026",
+            Self::NumbersSymbols => "0123456789 !@#$%^&*() +-= []{}",
+        }
+    }
+
+    pub const fn label_for(self, lang: LanguagePref) -> &'static str {
+        let key = match self {
+            Self::Auto => StrKey::PreviewPresetAuto,
+            Self::English => StrKey::PreviewPresetEnglish,
+            Self::Chinese => StrKey::PreviewPresetChinese,
+            Self::Mixed => StrKey::PreviewPresetMixed,
+            Self::NumbersSymbols => StrKey::PreviewPresetNumbersSymbols,
+        };
+        tr(lang, key)
+    }
+}
+
+/// Normalize the persisted default preview text for display inside Settings:
+/// maps `STOCK_MIXED_PREVIEW_TEXT` (trimmed) to `""` so auto mode shows empty.
+pub fn display_default_preview_text(persisted: &str) -> &str {
+    if persisted.trim() == crate::shell::STOCK_MIXED_PREVIEW_TEXT {
+        ""
+    } else {
+        persisted
+    }
+}
+
+/// Clamp preview size in pixels to the canonical `MIN_PREVIEW_SIZE_PX..=MAX_PREVIEW_SIZE_PX` (`8..=96`).
+pub fn clamp_preview_size_px(size: u32) -> u32 {
+    size.clamp(
+        font_core::model::MIN_PREVIEW_SIZE_PX,
+        font_core::model::MAX_PREVIEW_SIZE_PX,
+    )
+}
+
+/// Pure model verifying decoupled persistence between session-only toolbar edits
+/// and explicit Settings default-preview saves / adoption / reset.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewSyncState {
+    pub persisted_text: String,
+    pub persisted_size: u32,
+    pub toolbar_text: String,
+    pub toolbar_size: u32,
+}
+
+#[allow(dead_code)]
+impl PreviewSyncState {
+    pub fn edit_toolbar_temp(&mut self, text: String, size: u32) {
+        self.toolbar_text = text;
+        self.toolbar_size = clamp_preview_size_px(size);
+    }
+
+    pub fn save_default_text(&mut self, text: String) {
+        self.persisted_text = text.clone();
+        self.toolbar_text = text;
+    }
+
+    pub fn save_default_size(&mut self, size: u32) {
+        let clamped = clamp_preview_size_px(size);
+        self.persisted_size = clamped;
+        self.toolbar_size = clamped;
+    }
+
+    pub fn apply_preset(&mut self, preset: PreviewPresetKind) {
+        self.save_default_text(preset.text().to_owned());
+    }
+
+    pub fn adopt_toolbar_as_default(&mut self) {
+        let clamped = clamp_preview_size_px(self.toolbar_size);
+        self.persisted_text = self.toolbar_text.clone();
+        self.persisted_size = clamped;
+        self.toolbar_size = clamped;
+    }
+
+    pub fn reset_defaults(&mut self) {
+        self.persisted_text.clear();
+        self.persisted_size = font_core::model::DEFAULT_PREVIEW_SIZE_PX;
+        self.toolbar_text.clear();
+        self.toolbar_size = font_core::model::DEFAULT_PREVIEW_SIZE_PX;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use font_core::audit::AuditEntry;
@@ -781,12 +943,13 @@ mod tests {
     };
 
     use super::{
-        EXPANDER_AGENT_POLICY, EXPANDER_AUDIT_LOG, EXPANDER_BACKDROP, EXPANDER_HTTP_API,
-        EXPANDER_REGISTRY_REPAIR, EXPANDER_TYPOGRAPHY, FontPickerOption, SettingsCategory,
-        SettingsSearchIndex, available_backdrop_options, backdrop_override_reason,
-        build_font_picker_options, effective_rail_width, is_likely_monospace_family,
-        is_narrow_rail, merged_agent_clients, sanitize_system_font_families,
-        should_wrap_card_control,
+        EXPANDER_AGENT_POLICY, EXPANDER_AUDIT_LOG, EXPANDER_BACKDROP, EXPANDER_DEFAULT_PREVIEW,
+        EXPANDER_HTTP_API, EXPANDER_REGISTRY_REPAIR, EXPANDER_TYPOGRAPHY, FontPickerOption,
+        PreviewPresetKind, PreviewSyncState, SettingsCategory, SettingsSearchIndex,
+        available_backdrop_options, backdrop_override_reason, build_font_picker_options,
+        clamp_preview_size_px, display_default_preview_text, effective_rail_width,
+        is_likely_monospace_family, is_narrow_rail, merged_agent_clients,
+        sanitize_system_font_families, should_wrap_card_control,
     };
     use crate::material::{MICA_MIN_BUILD, OsFacts};
 
@@ -1163,5 +1326,144 @@ mod tests {
         // On a 1280 px window (232 px rail), there is ample room inline.
         assert!(!should_wrap_card_control(1280.0, 232.0, 260.0));
         assert!(!should_wrap_card_control(1280.0, 232.0, 420.0));
+    }
+
+    #[test]
+    fn clamp_preview_size_px_enforces_8_to_96_bounds() {
+        assert_eq!(clamp_preview_size_px(0), 8);
+        assert_eq!(clamp_preview_size_px(7), 8);
+        assert_eq!(clamp_preview_size_px(28), 28);
+        assert_eq!(clamp_preview_size_px(96), 96);
+        assert_eq!(clamp_preview_size_px(250), 96);
+    }
+
+    #[test]
+    fn preview_preset_kind_covers_five_distinct_values_and_mixed_avoids_stock_sentinel() {
+        assert_eq!(PreviewPresetKind::ALL.len(), 5);
+        assert_eq!(PreviewPresetKind::Auto.text(), "");
+        assert_eq!(
+            PreviewPresetKind::English.text(),
+            font_core::raster::DEFAULT_LATIN_PREVIEW_TEXT
+        );
+        assert_eq!(
+            PreviewPresetKind::Chinese.text(),
+            font_core::raster::DEFAULT_CJK_PREVIEW_TEXT
+        );
+        let mixed = PreviewPresetKind::Mixed.text();
+        assert!(!mixed.trim().is_empty());
+        assert_ne!(mixed, crate::shell::STOCK_MIXED_PREVIEW_TEXT);
+        let nums = PreviewPresetKind::NumbersSymbols.text();
+        assert!(!nums.trim().is_empty());
+        assert!(nums.contains("0123456789"));
+        for preset in PreviewPresetKind::ALL {
+            let zh = preset.label_for(font_core::model::LanguagePref::ZhCn);
+            let en = preset.label_for(font_core::model::LanguagePref::En);
+            assert!(!zh.trim().is_empty());
+            assert!(!en.trim().is_empty());
+            assert_ne!(zh, en);
+        }
+    }
+
+    #[test]
+    fn display_default_preview_text_maps_stock_sentinel_to_empty() {
+        assert_eq!(
+            display_default_preview_text(crate::shell::STOCK_MIXED_PREVIEW_TEXT),
+            ""
+        );
+        assert_eq!(
+            display_default_preview_text(&format!(
+                "  {}  ",
+                crate::shell::STOCK_MIXED_PREVIEW_TEXT
+            )),
+            ""
+        );
+        assert_eq!(
+            display_default_preview_text("Custom Specimen"),
+            "Custom Specimen"
+        );
+        assert_eq!(display_default_preview_text(""), "");
+    }
+
+    #[test]
+    fn preview_sync_state_decouples_toolbar_edits_from_persisted_defaults() {
+        let mut state = PreviewSyncState {
+            persisted_text: "Saved".into(),
+            persisted_size: 28,
+            toolbar_text: "Saved".into(),
+            toolbar_size: 28,
+        };
+
+        // Temporary toolbar edit must NOT mutate persisted defaults.
+        state.edit_toolbar_temp("Session Only".into(), 120);
+        assert_eq!(state.persisted_text, "Saved");
+        assert_eq!(state.persisted_size, 28);
+        assert_eq!(state.toolbar_text, "Session Only");
+        assert_eq!(state.toolbar_size, 96);
+
+        // Settings save / preset / size update BOTH persisted and toolbar.
+        state.save_default_text("From Settings".into());
+        assert_eq!(state.persisted_text, "From Settings");
+        assert_eq!(state.toolbar_text, "From Settings");
+
+        state.save_default_size(4);
+        assert_eq!(state.persisted_size, 8);
+        assert_eq!(state.toolbar_size, 8);
+
+        state.apply_preset(PreviewPresetKind::Chinese);
+        assert_eq!(
+            state.persisted_text,
+            font_core::raster::DEFAULT_CJK_PREVIEW_TEXT
+        );
+        assert_eq!(
+            state.toolbar_text,
+            font_core::raster::DEFAULT_CJK_PREVIEW_TEXT
+        );
+
+        // Adopting current toolbar copies temp toolbar state into persisted defaults.
+        state.edit_toolbar_temp("Picked".into(), 42);
+        state.adopt_toolbar_as_default();
+        assert_eq!(state.persisted_text, "Picked");
+        assert_eq!(state.persisted_size, 42);
+        assert_eq!(state.toolbar_text, "Picked");
+        assert_eq!(state.toolbar_size, 42);
+
+        // Reset clears text and restores DEFAULT_PREVIEW_SIZE_PX on both sides.
+        state.reset_defaults();
+        assert_eq!(state.persisted_text, "");
+        assert_eq!(state.toolbar_text, "");
+        assert_eq!(
+            state.persisted_size,
+            font_core::model::DEFAULT_PREVIEW_SIZE_PX
+        );
+        assert_eq!(
+            state.toolbar_size,
+            font_core::model::DEFAULT_PREVIEW_SIZE_PX
+        );
+    }
+
+    #[test]
+    fn search_index_finds_default_preview_entries_at_scroll_index_5() {
+        for (query, expected_id) in [
+            ("preview_text", "appearance-preview-text"),
+            ("preview_size", "appearance-preview-size"),
+            ("默认预览", "appearance-default-preview"),
+            ("Default Preview", "appearance-default-preview"),
+            ("adopt_toolbar", "appearance-preview-sync"),
+        ] {
+            let hits = SettingsSearchIndex::search(query);
+            assert!(
+                !hits.is_empty(),
+                "expected hits for default preview query `{query}`"
+            );
+            assert_eq!(
+                hits[0].id,
+                expected_id,
+                "expected top hit `{expected_id}` for `{query}`, got {:?}",
+                hits.iter().map(|e| e.id).collect::<Vec<_>>()
+            );
+            assert_eq!(hits[0].category, SettingsCategory::Appearance);
+            assert_eq!(hits[0].expander_id, Some(EXPANDER_DEFAULT_PREVIEW));
+            assert_eq!(hits[0].scroll_index, 5);
+        }
     }
 }

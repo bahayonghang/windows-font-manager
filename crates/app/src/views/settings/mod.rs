@@ -16,10 +16,12 @@ use std::time::Duration;
 use font_core::activator::RepairRegistryReport;
 use font_core::audit::{AuditEntry, AuditFilter};
 use font_core::model::{
-    AccentPreset, BackdropPref, ClientPermission, LanguagePref, TagColorKey, ThemeModePref,
-    UiScalePref, normalize_font_family,
+    AccentPreset, BackdropPref, ClientPermission, DEFAULT_PREVIEW_SIZE_PX, LanguagePref,
+    MAX_PREVIEW_SIZE_PX, MIN_PREVIEW_SIZE_PX, TagColorKey, ThemeModePref, UiScalePref,
+    normalize_font_family,
 };
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -34,9 +36,10 @@ use crate::theme::{
     SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, TypeScale, UiTheme,
 };
 use crate::views::settings::index::{
-    EXPANDER_LIBRARIES, EXPANDER_REGISTRY_REPAIR, FontPickerTarget, SettingIndexEntry,
-    SettingsCategory, SettingsSearchIndex, build_font_picker_options, effective_rail_width,
-    is_narrow_rail, sanitize_system_font_families,
+    EXPANDER_LIBRARIES, EXPANDER_REGISTRY_REPAIR, FontPickerTarget, PreviewPresetKind,
+    SettingIndexEntry, SettingsCategory, SettingsSearchIndex, build_font_picker_options,
+    clamp_preview_size_px, display_default_preview_text, effective_rail_width, is_narrow_rail,
+    sanitize_system_font_families,
 };
 use crate::views::settings::sections::{
     render_agent_section, render_appearance_section, render_language_section,
@@ -91,13 +94,20 @@ pub struct SettingsState {
     pub ui_font_trigger_focus: FocusHandle,
     pub code_font_trigger_focus: FocusHandle,
     pub system_font_families: Vec<String>,
+    pub default_preview_text_input: Entity<InputState>,
+    pub default_preview_size_slider: Entity<SliderState>,
+    pub default_preview_size_draft: u32,
     _search_sub: Subscription,
     _font_picker_search_sub: Subscription,
+    _default_preview_text_sub: Subscription,
+    _default_preview_slider_sub: Subscription,
 }
 
 impl SettingsState {
     pub fn new(
         initial_port: u16,
+        initial_preview_text: &str,
+        initial_preview_size: u32,
         lang: LanguagePref,
         window: &mut Window,
         cx: &mut Context<AppShell>,
@@ -123,6 +133,19 @@ impl SettingsState {
         });
         let font_picker_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(lang, StrKey::SettingsFontPickerPlaceholder))
+        });
+        let clamped_preview_size = clamp_preview_size_px(initial_preview_size);
+        let default_preview_text_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr(lang, StrKey::SettingsPreviewTextPlaceholder))
+                .default_value(display_default_preview_text(initial_preview_text))
+        });
+        let default_preview_size_slider = cx.new(|_| {
+            SliderState::new()
+                .min(MIN_PREVIEW_SIZE_PX as f32)
+                .max(MAX_PREVIEW_SIZE_PX as f32)
+                .step(1.0)
+                .default_value(clamped_preview_size as f32)
         });
 
         let search_sub = cx.subscribe_in(
@@ -168,6 +191,34 @@ impl SettingsState {
             },
         );
 
+        let default_preview_text_sub = cx.subscribe_in(
+            &default_preview_text_input,
+            window,
+            |this, _input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    save_default_preview_text_from_input(this, window, cx);
+                }
+            },
+        );
+
+        let default_preview_slider_sub = cx.subscribe_in(
+            &default_preview_size_slider,
+            window,
+            |this, _slider, event: &SliderEvent, window, cx| match event {
+                SliderEvent::Change(val) => {
+                    let size = clamp_preview_size_px(val.end().max(0.0).round() as u32);
+                    if this.settings_state.default_preview_size_draft != size {
+                        this.settings_state.default_preview_size_draft = size;
+                        this.apply_toolbar_preview_size(size, window, cx);
+                    }
+                }
+                SliderEvent::Release(val) => {
+                    let size = clamp_preview_size_px(val.end().max(0.0).round() as u32);
+                    set_default_preview_size(this, size, window, cx);
+                }
+            },
+        );
+
         let mut expanded = HashSet::new();
         expanded.insert(EXPANDER_LIBRARIES);
 
@@ -208,8 +259,13 @@ impl SettingsState {
             ui_font_trigger_focus: cx.focus_handle(),
             code_font_trigger_focus: cx.focus_handle(),
             system_font_families: Vec::new(),
+            default_preview_text_input,
+            default_preview_size_slider,
+            default_preview_size_draft: clamped_preview_size,
             _search_sub: search_sub,
             _font_picker_search_sub: font_picker_search_sub,
+            _default_preview_text_sub: default_preview_text_sub,
+            _default_preview_slider_sub: default_preview_slider_sub,
         }
     }
 
@@ -257,6 +313,9 @@ impl SettingsState {
         self.font_picker_search_input.update(cx, |s, cx| {
             s.set_placeholder(tr(lang, StrKey::SettingsFontPickerPlaceholder), window, cx)
         });
+        self.default_preview_text_input.update(cx, |s, cx| {
+            s.set_placeholder(tr(lang, StrKey::SettingsPreviewTextPlaceholder), window, cx)
+        });
     }
 }
 
@@ -273,6 +332,24 @@ pub fn open_settings(shell: &mut AppShell, window: &mut Window, cx: &mut Context
             state.set_value(port.to_string(), window, cx)
         });
     }
+    let (preview_text, preview_size) = {
+        let appearance = &cx.global::<UiTheme>().appearance;
+        (
+            display_default_preview_text(&appearance.preview_text).to_owned(),
+            clamp_preview_size_px(appearance.preview_size),
+        )
+    };
+    shell
+        .settings_state
+        .default_preview_text_input
+        .update(cx, |state, cx| state.set_value(preview_text, window, cx));
+    shell.settings_state.default_preview_size_draft = preview_size;
+    shell
+        .settings_state
+        .default_preview_size_slider
+        .update(cx, |state, cx| {
+            state.set_value(preview_size as f32, window, cx)
+        });
     refresh_audit_log(shell, cx);
     cx.notify();
 }
@@ -686,6 +763,143 @@ pub fn reset_typography_defaults(
     );
     shell.set_notice(Some(
         tr(lang, StrKey::SettingsTypographyResetNotice).to_owned(),
+    ));
+    cx.notify();
+}
+
+pub fn save_default_preview_text(
+    shell: &mut AppShell,
+    text: String,
+    window: &mut Window,
+    cx: &mut Context<AppShell>,
+) {
+    let lang = shell.language();
+    persist_and_apply_appearance(shell, |a| a.preview_text = text.clone(), window, cx);
+    shell
+        .settings_state
+        .default_preview_text_input
+        .update(cx, |state, cx| state.set_value(text.clone(), window, cx));
+    shell.apply_toolbar_preview_text(text, window, cx);
+    shell.set_notice(Some(
+        tr(lang, StrKey::SettingsPreviewSavedNotice).to_owned(),
+    ));
+    cx.notify();
+}
+
+pub fn save_default_preview_text_from_input(
+    shell: &mut AppShell,
+    window: &mut Window,
+    cx: &mut Context<AppShell>,
+) {
+    let text = shell
+        .settings_state
+        .default_preview_text_input
+        .read(cx)
+        .value()
+        .to_string();
+    save_default_preview_text(shell, text, window, cx);
+}
+
+pub fn apply_default_preview_preset(
+    shell: &mut AppShell,
+    preset: PreviewPresetKind,
+    window: &mut Window,
+    cx: &mut Context<AppShell>,
+) {
+    save_default_preview_text(shell, preset.text().to_owned(), window, cx);
+}
+
+pub fn set_default_preview_size(
+    shell: &mut AppShell,
+    size_px: u32,
+    window: &mut Window,
+    cx: &mut Context<AppShell>,
+) {
+    let clamped = clamp_preview_size_px(size_px);
+    shell.settings_state.default_preview_size_draft = clamped;
+    shell
+        .settings_state
+        .default_preview_size_slider
+        .update(cx, |state, cx| state.set_value(clamped as f32, window, cx));
+    persist_and_apply_appearance(shell, |a| a.preview_size = clamped, window, cx);
+    shell.apply_toolbar_preview_size(clamped, window, cx);
+}
+
+pub fn step_default_preview_size(
+    shell: &mut AppShell,
+    delta: i32,
+    window: &mut Window,
+    cx: &mut Context<AppShell>,
+) {
+    let cur = shell.settings_state.default_preview_size_draft as i32;
+    let next = (cur + delta).clamp(MIN_PREVIEW_SIZE_PX as i32, MAX_PREVIEW_SIZE_PX as i32) as u32;
+    set_default_preview_size(shell, next, window, cx);
+}
+
+pub fn adopt_toolbar_as_default_preview(
+    shell: &mut AppShell,
+    window: &mut Window,
+    cx: &mut Context<AppShell>,
+) {
+    let lang = shell.language();
+    let text = shell.raw_preview_text().to_owned();
+    let size = clamp_preview_size_px(shell.preview_size().max(0.0).round() as u32);
+    persist_and_apply_appearance(
+        shell,
+        |a| {
+            a.preview_text = text.clone();
+            a.preview_size = size;
+        },
+        window,
+        cx,
+    );
+    shell
+        .settings_state
+        .default_preview_text_input
+        .update(cx, |state, cx| {
+            state.set_value(display_default_preview_text(&text).to_owned(), window, cx)
+        });
+    shell.settings_state.default_preview_size_draft = size;
+    shell
+        .settings_state
+        .default_preview_size_slider
+        .update(cx, |state, cx| state.set_value(size as f32, window, cx));
+    shell.set_notice(Some(
+        tr(lang, StrKey::SettingsPreviewAdoptedNotice).to_owned(),
+    ));
+    cx.notify();
+}
+
+pub fn reset_default_preview(
+    shell: &mut AppShell,
+    window: &mut Window,
+    cx: &mut Context<AppShell>,
+) {
+    let lang = shell.language();
+    persist_and_apply_appearance(
+        shell,
+        |a| {
+            a.preview_text.clear();
+            a.preview_size = DEFAULT_PREVIEW_SIZE_PX;
+        },
+        window,
+        cx,
+    );
+    shell
+        .settings_state
+        .default_preview_text_input
+        .update(cx, |state, cx| state.set_value("", window, cx));
+    shell.settings_state.default_preview_size_draft = DEFAULT_PREVIEW_SIZE_PX;
+    shell
+        .settings_state
+        .default_preview_size_slider
+        .update(cx, |state, cx| {
+            state.set_value(DEFAULT_PREVIEW_SIZE_PX as f32, window, cx)
+        });
+    shell.apply_toolbar_preview_text(String::new(), window, cx);
+    shell.apply_toolbar_preview_size(DEFAULT_PREVIEW_SIZE_PX, window, cx);
+    shell.set_notice(Some(
+        tr(lang, StrKey::SettingsPreviewResetNotice).to_owned(),
     ));
     cx.notify();
 }

@@ -9,6 +9,7 @@ use std::path::Path;
 
 use font_core::model::{AccentPreset, ClientPermission, LanguagePref, ThemeModePref, UiScalePref};
 use gpui_kit::component::input::Input;
+use gpui_kit::component::slider::Slider;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -17,18 +18,19 @@ use wfm::generate_mcp_client_config;
 use crate::i18n::{
     StrKey, accent_preset_label, backdrop_pref_label, fmt_settings_audit_count,
     fmt_settings_audit_page, fmt_settings_backdrop_desc, fmt_settings_clients_count,
-    fmt_settings_font_missing, fmt_settings_http_running, fmt_settings_libraries_desc,
-    fmt_settings_port_desc, fmt_settings_typography_desc, repair_kind_label, theme_mode_label, tr,
-    ui_scale_label,
+    fmt_settings_default_preview_desc, fmt_settings_font_missing, fmt_settings_http_running,
+    fmt_settings_libraries_desc, fmt_settings_port_desc, fmt_settings_typography_desc,
+    repair_kind_label, theme_mode_label, tr, ui_scale_label,
 };
 use crate::shell::AppShell;
 use crate::theme::{self, RADIUS_CONTROL, SPACE_MD, SPACE_SM, SPACE_XS, TypeScale, UiTheme};
 use crate::views::settings::index::{
     EXPANDER_AGENT_CLIENTS, EXPANDER_AGENT_POLICY, EXPANDER_AUDIT_LOG, EXPANDER_BACKDROP,
-    EXPANDER_HTTP_API, EXPANDER_LIBRARIES, EXPANDER_MCP_CONFIG, EXPANDER_REGISTRY_REPAIR,
-    EXPANDER_SCAN_SOURCES, EXPANDER_TYPOGRAPHY, FontPickerTarget, available_backdrop_options,
-    backdrop_override_reason_for, merged_agent_clients, resolve_wfm_exe_path,
-    should_wrap_card_control,
+    EXPANDER_DEFAULT_PREVIEW, EXPANDER_HTTP_API, EXPANDER_LIBRARIES, EXPANDER_MCP_CONFIG,
+    EXPANDER_REGISTRY_REPAIR, EXPANDER_SCAN_SOURCES, EXPANDER_TYPOGRAPHY, FontPickerTarget,
+    PreviewPresetKind, available_backdrop_options, backdrop_override_reason_for,
+    clamp_preview_size_px, display_default_preview_text, merged_agent_clients,
+    resolve_wfm_exe_path, should_wrap_card_control,
 };
 use crate::views::settings::widgets::{
     render_action_button, render_expander_body_block, render_expander_child_row,
@@ -36,14 +38,16 @@ use crate::views::settings::widgets::{
     render_switch,
 };
 use crate::views::settings::{
-    AUDIT_PAGE_SIZE, MCP_CLIENTS, apply_http_port_delta, apply_http_port_from_input,
-    clear_audit_filters, copy_text_with_feedback, open_folder_in_explorer, open_font_picker,
-    paginate_audit_log, refresh_audit_log, reset_http_token, reset_typography_defaults,
-    run_registry_repair_dry_run, set_accent_preset, set_backdrop_pref, set_client_l1_override,
-    set_client_l2_override, set_language_pref, set_theme_mode_pref, set_ui_scale_pref,
-    toggle_allow_l1_http, toggle_allow_l2, toggle_auto_safety_snapshot, toggle_autostart,
-    toggle_close_to_tray, toggle_http_api_enabled, toggle_reduce_transparency,
-    toggle_scan_system_fonts, toggle_scan_user_fonts, toggle_single_instance,
+    AUDIT_PAGE_SIZE, MCP_CLIENTS, adopt_toolbar_as_default_preview, apply_default_preview_preset,
+    apply_http_port_delta, apply_http_port_from_input, clear_audit_filters,
+    copy_text_with_feedback, open_folder_in_explorer, open_font_picker, paginate_audit_log,
+    refresh_audit_log, reset_default_preview, reset_http_token, reset_typography_defaults,
+    run_registry_repair_dry_run, save_default_preview_text_from_input, set_accent_preset,
+    set_backdrop_pref, set_client_l1_override, set_client_l2_override, set_language_pref,
+    set_theme_mode_pref, set_ui_scale_pref, step_default_preview_size, toggle_allow_l1_http,
+    toggle_allow_l2, toggle_auto_safety_snapshot, toggle_autostart, toggle_close_to_tray,
+    toggle_http_api_enabled, toggle_reduce_transparency, toggle_scan_system_fonts,
+    toggle_scan_user_fonts, toggle_single_instance,
 };
 use crate::views::trash::{detach_library, switch_active_library, trigger_add_library_picker};
 
@@ -568,11 +572,209 @@ pub fn render_appearance_section(
         cx,
     );
 
+    // Card 4 (scroll_index = 5): Default Preview text & size expander
+    let display_preview = display_default_preview_text(&appearance.preview_text);
+    let default_preview_desc = fmt_settings_default_preview_desc(
+        lang,
+        display_preview,
+        clamp_preview_size_px(appearance.preview_size),
+    );
+
+    let mut preset_pills = h_flex().flex_wrap().gap(px(SPACE_XS)).items_center();
+    for (idx, preset) in PreviewPresetKind::ALL.into_iter().enumerate() {
+        let selected = display_preview == preset.text();
+        preset_pills = preset_pills.child(render_option_pill(
+            ("settings-preview-preset", idx),
+            preset.label_for(lang),
+            selected,
+            t,
+            move |this, _, window, cx| apply_default_preview_preset(this, preset, window, cx),
+            cx,
+        ));
+    }
+
+    let preview_text_block = render_expander_body_block(
+        "settings-row-preview-text",
+        hi == Some("appearance-preview-text"),
+        t,
+        v_flex()
+            .w_full()
+            .gap(px(SPACE_SM))
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .type_body()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.ink.color())
+                            .child(tr(lang, StrKey::SettingsPreviewTextTitle)),
+                    )
+                    .child(
+                        div()
+                            .type_meta()
+                            .text_color(t.muted.color())
+                            .child(tr(lang, StrKey::SettingsPreviewTextDesc)),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .w_full()
+                    .items_center()
+                    .gap(px(SPACE_SM))
+                    .child(
+                        div().flex_1().min_w(px(180.)).child(
+                            Input::new(&shell.settings_state.default_preview_text_input)
+                                .accessibility_id("settings-default-preview-input")
+                                .cleanable(true),
+                        ),
+                    )
+                    .child(render_action_button(
+                        "btn-save-default-preview",
+                        tr(lang, StrKey::SettingsPreviewSaveBtn),
+                        true,
+                        false,
+                        t,
+                        |this, _, window, cx| {
+                            save_default_preview_text_from_input(this, window, cx)
+                        },
+                        cx,
+                    )),
+            )
+            .child(preset_pills)
+            .into_any_element(),
+    );
+
+    let preview_size_controls = h_flex()
+        .flex_wrap()
+        .gap(px(SPACE_XS))
+        .items_center()
+        .child(render_action_button(
+            "btn-preview-size-dec-4",
+            "−4",
+            false,
+            false,
+            t,
+            |this, _, window, cx| step_default_preview_size(this, -4, window, cx),
+            cx,
+        ))
+        .child(render_action_button(
+            "btn-preview-size-dec-1",
+            "−1",
+            false,
+            false,
+            t,
+            |this, _, window, cx| step_default_preview_size(this, -1, window, cx),
+            cx,
+        ))
+        .child(
+            div().w(px(120.)).child(
+                Slider::new(&shell.settings_state.default_preview_size_slider)
+                    .accessibility_label(tr(lang, StrKey::ToolbarPreviewSizeA11y)),
+            ),
+        )
+        .child(render_action_button(
+            "btn-preview-size-inc-1",
+            "+1",
+            false,
+            false,
+            t,
+            |this, _, window, cx| step_default_preview_size(this, 1, window, cx),
+            cx,
+        ))
+        .child(render_action_button(
+            "btn-preview-size-inc-4",
+            "+4",
+            false,
+            false,
+            t,
+            |this, _, window, cx| step_default_preview_size(this, 4, window, cx),
+            cx,
+        ))
+        .child(
+            div()
+                .w(px(46.))
+                .text_right()
+                .type_meta()
+                .font_features(theme::tnum_features())
+                .text_color(t.muted.color())
+                .child(format!(
+                    "{} px",
+                    shell.settings_state.default_preview_size_draft
+                )),
+        );
+
+    let preview_size_row = render_expander_child_row(
+        "settings-row-preview-size",
+        tr(lang, StrKey::SettingsPreviewSizeTitle),
+        tr(lang, StrKey::SettingsPreviewSizeDesc),
+        preview_size_controls.into_any_element(),
+        should_wrap_card_control(window_width, rail_width, 360.0),
+        hi == Some("appearance-preview-size"),
+        t,
+    );
+
+    let preview_sync_buttons = h_flex()
+        .flex_wrap()
+        .gap(px(SPACE_SM))
+        .items_center()
+        .child(render_action_button(
+            "btn-adopt-toolbar-preview",
+            tr(lang, StrKey::SettingsPreviewAdoptToolbarBtn),
+            false,
+            false,
+            t,
+            |this, _, window, cx| adopt_toolbar_as_default_preview(this, window, cx),
+            cx,
+        ))
+        .child(render_action_button(
+            "btn-reset-default-preview",
+            tr(lang, StrKey::SettingsPreviewResetBtn),
+            false,
+            false,
+            t,
+            |this, _, window, cx| reset_default_preview(this, window, cx),
+            cx,
+        ));
+
+    let preview_sync_row = render_expander_child_row(
+        "settings-row-preview-sync",
+        tr(lang, StrKey::SettingsPreviewSyncTitle),
+        tr(lang, StrKey::SettingsPreviewSyncDesc),
+        preview_sync_buttons.into_any_element(),
+        should_wrap_card_control(window_width, rail_width, 340.0),
+        hi == Some("appearance-preview-sync"),
+        t,
+    );
+
+    let default_preview_expander = render_setting_expander(
+        "settings-card-default-preview",
+        "settings-header-default-preview",
+        EXPANDER_DEFAULT_PREVIEW,
+        "¶",
+        tr(lang, StrKey::SettingsDefaultPreviewTitle),
+        default_preview_desc,
+        None,
+        shell.settings_state.is_expanded(EXPANDER_DEFAULT_PREVIEW),
+        false,
+        hi == Some("appearance-default-preview"),
+        vec![
+            preview_text_block.into_any_element(),
+            preview_size_row.into_any_element(),
+            preview_sync_row.into_any_element(),
+        ],
+        t,
+        cx,
+    );
+
     vec![
         theme_card.into_any_element(),
         backdrop_expander.into_any_element(),
         accent_card.into_any_element(),
         typography_expander.into_any_element(),
+        default_preview_expander.into_any_element(),
     ]
 }
 

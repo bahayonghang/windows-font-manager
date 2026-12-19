@@ -579,7 +579,14 @@ impl AppShell {
         let detail_state = DetailPanelState::new(initial_language, window, cx);
         let specimen_state = SpecimenWallState::default();
         let compare_state = CompareState::default();
-        let settings_state = SettingsState::new(initial_http_port, initial_language, window, cx);
+        let settings_state = SettingsState::new(
+            initial_http_port,
+            &initial_preview_text,
+            initial_preview_size.round() as u32,
+            initial_language,
+            window,
+            cx,
+        );
         let command_palette = CommandPaletteState::new(initial_language, window, cx);
 
         let window_hwnd = platform_win::window_hwnd(window);
@@ -1017,6 +1024,37 @@ impl AppShell {
 
     pub fn preview_size(&self) -> f32 {
         self.preview_size
+    }
+
+    /// Synchronize the main toolbar preview text input and specimen cache without
+    /// writing to `config.json` (Settings callers persist separately).
+    pub fn apply_toolbar_preview_text(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.preview_text = text.clone();
+        self.preview_input
+            .update(cx, |input, cx| input.set_value(text, window, cx));
+        self.preview_cache.bump_generation();
+        cx.notify();
+    }
+
+    /// Synchronize the main toolbar preview size slider and specimen cache without
+    /// writing to `config.json` (Settings callers persist separately).
+    pub fn apply_toolbar_preview_size(
+        &mut self,
+        size_px: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = (size_px as f32).clamp(MIN_PREVIEW_SIZE, MAX_PREVIEW_SIZE);
+        self.preview_size = next;
+        self.size_slider
+            .update(cx, |slider, cx| slider.set_value(next, window, cx));
+        self.preview_cache.bump_generation();
+        cx.notify();
     }
 
     pub fn preview_cache_mut(&mut self) -> &mut PreviewCache {
