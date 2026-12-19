@@ -81,15 +81,7 @@ impl DetailLoadCoordinator {
         (self.generation, switching_family)
     }
 
-    /// Start an in-place refresh of the currently open family without clearing `detail`.
-    pub fn begin_refresh(&mut self) -> Option<(u64, String)> {
-        let open_name = self.open_family.clone()?;
-        self.generation = self.generation.wrapping_add(1);
-        self.loading = true;
-        Some((self.generation, open_name))
-    }
-
-    /// Cancel any in-flight load and close the Detail Panel.
+    /// Cancel any in-flight load and close the preview.
     pub fn close(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.open_family = None;
@@ -101,7 +93,6 @@ impl DetailLoadCoordinator {
     pub fn apply_open_result(
         &mut self,
         req_gen: u64,
-        switching_family: bool,
         res: Result<FamilyDetail, String>,
     ) -> DetailApplyOutcome {
         if req_gen != self.generation {
@@ -110,7 +101,10 @@ impl DetailLoadCoordinator {
         self.loading = false;
         match res {
             Ok(detail) => {
-                let note_to_sync = if switching_family {
+                // A catalog refresh can supersede the initial request before
+                // the first detail arrives. Initialize the editor once, then
+                // leave the user's draft alone on subsequent refreshes.
+                let note_to_sync = if self.detail.is_none() {
                     let sample_idx = detail
                         .sample_face_id()
                         .and_then(|sid| detail.faces.iter().position(|f| &f.id == sid))
@@ -128,38 +122,10 @@ impl DetailLoadCoordinator {
                 DetailApplyOutcome::Applied { note_to_sync }
             }
             Err(err) => {
-                if self.detail.is_none() {
-                    self.open_family = None;
-                }
+                self.close();
                 DetailApplyOutcome::Failed(err)
             }
         }
-    }
-
-    /// Apply an arriving `refresh_open_detail` result if and only if `req_gen == self.generation`.
-    pub fn apply_refresh_result(
-        &mut self,
-        req_gen: u64,
-        res: Result<FamilyDetail, String>,
-    ) -> bool {
-        if req_gen != self.generation {
-            return false;
-        }
-        self.loading = false;
-        match res {
-            Ok(detail) => {
-                if self.selected_face_idx >= detail.faces.len() {
-                    self.selected_face_idx = 0;
-                }
-                self.open_family = Some(detail.family.clone());
-                self.detail = Some(detail);
-            }
-            Err(_) => {
-                self.open_family = None;
-                self.detail = None;
-            }
-        }
-        true
     }
 }
 
@@ -259,6 +225,20 @@ pub fn open_detail_for_family(
     window: &mut Window,
     cx: &mut Context<AppShell>,
 ) {
+    load_detail(shell, family, cx);
+    if shell.detail_state.is_open() {
+        window.focus(&shell.detail_state.focus, cx);
+    }
+}
+
+/// Reload the open Family without taking focus from an editor or higher overlay.
+pub fn refresh_open_detail(shell: &mut AppShell, cx: &mut Context<AppShell>) {
+    if let Some(family) = shell.detail_state.open_family.clone() {
+        load_detail(shell, &family, cx);
+    }
+}
+
+fn load_detail(shell: &mut AppShell, family: &str, cx: &mut Context<AppShell>) {
     let Some(svc) = shell.service_arc() else {
         return;
     };
@@ -266,11 +246,10 @@ pub fn open_detail_for_family(
     if switching_family {
         shell.detail_state.scroll = ScrollHandle::new();
     }
-    window.focus(&shell.detail_state.focus, cx);
     let target_family = family.to_owned();
     cx.notify();
 
-    cx.spawn_in(window, async move |this, cx| {
+    cx.spawn(async move |this, cx| {
         let res = cx
             .background_executor()
             .spawn(async move {
@@ -280,10 +259,7 @@ pub fn open_detail_for_family(
             .await;
 
         let _ = this.update_in(cx, |shell, window, cx| {
-            match shell
-                .detail_state
-                .apply_open_result(req_gen, switching_family, res)
-            {
+            match shell.detail_state.apply_open_result(req_gen, res) {
                 DetailApplyOutcome::StaleDiscarded => {}
                 DetailApplyOutcome::Applied { note_to_sync } => {
                     if let Some(note_val) = note_to_sync {
@@ -295,36 +271,13 @@ pub fn open_detail_for_family(
                     cx.notify();
                 }
                 DetailApplyOutcome::Failed(err) => {
+                    // A header menu would otherwise target the missing Family
+                    // and return focus to a scope that no longer exists.
+                    shell.close_context_menu(cx);
+                    shell.focus_root(window, cx);
                     shell.set_error(Some(err));
                     cx.notify();
                 }
-            }
-        });
-    })
-    .detach();
-}
-
-/// Reload the currently open Detail Panel asynchronously without resetting scroll/input unless removed.
-pub fn refresh_open_detail(shell: &mut AppShell, cx: &mut Context<AppShell>) {
-    let Some(svc) = shell.service_arc() else {
-        return;
-    };
-    let Some((req_gen, open_name)) = shell.detail_state.begin_refresh() else {
-        return;
-    };
-
-    cx.spawn(async move |this, cx| {
-        let res = cx
-            .background_executor()
-            .spawn(async move {
-                svc.get_family_detail(&open_name, true)
-                    .map_err(|e| e.to_string())
-            })
-            .await;
-
-        let _ = this.update(cx, |shell, cx| {
-            if shell.detail_state.apply_refresh_result(req_gen, res) {
-                cx.notify();
             }
         });
     })
@@ -1908,7 +1861,6 @@ mod tests {
         // Fast Family B finishes first.
         let outcome_b = coord.apply_open_result(
             gen_b,
-            switch_b,
             Ok(sample_detail("Fast Latin Family", Some("fast note"))),
         );
         assert_eq!(
@@ -1926,7 +1878,6 @@ mod tests {
         // Slow Family A finishes afterwards out-of-order: MUST be discarded!
         let outcome_a = coord.apply_open_result(
             gen_a,
-            switch_a,
             Ok(sample_detail("Slow CJK Family", Some("stale note"))),
         );
         assert_eq!(outcome_a, DetailApplyOutcome::StaleDiscarded);
@@ -1936,12 +1887,11 @@ mod tests {
         );
 
         // User clicks Family C and closes the preview before Family C finishes loading.
-        let (gen_c, switch_c) = coord.begin_open("Cancelled Family");
+        let (gen_c, _) = coord.begin_open("Cancelled Family");
         coord.close();
         assert!(!coord.is_open());
 
-        let outcome_c =
-            coord.apply_open_result(gen_c, switch_c, Ok(sample_detail("Cancelled Family", None)));
+        let outcome_c = coord.apply_open_result(gen_c, Ok(sample_detail("Cancelled Family", None)));
         assert_eq!(outcome_c, DetailApplyOutcome::StaleDiscarded);
         assert!(!coord.is_open());
         assert!(coord.detail.is_none());

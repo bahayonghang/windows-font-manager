@@ -3016,6 +3016,7 @@ impl AppShell {
         let tag_filter = self.active_tag_filter.clone();
 
         refresh_open_detail(self, cx);
+        let preview_generation = self.detail_state.generation;
 
         cx.spawn(async move |this, cx| {
             let (cat_res, libraries) = cx
@@ -3072,7 +3073,11 @@ impl AppShell {
                             shell.selection_anchor = Some(exact);
                             shell.scroll_to_family_index(idx);
                         }
-                        shell.last_error = None;
+                        // A failed preview closes its generation. A concurrent
+                        // successful catalog read must not erase that feedback.
+                        if shell.detail_state.generation == preview_generation {
+                            shell.last_error = None;
+                        }
                     }
                     Err(err) => {
                         shell.trash_state.apply_loaded(None, libraries);

@@ -286,6 +286,97 @@ fn preview_owns_pointer_and_wheel_even_above_a_scrollable_family() {
 }
 
 #[test]
+fn closing_a_loading_family_and_refreshing_the_next_only_shows_the_next_note() {
+    let Library { ui, shell, .. } = &mut Library::new();
+    ui.update(|w, cx| {
+        let svc = shell.read(cx).service_arc().unwrap();
+        svc.set_note("Family 00", "A").unwrap();
+        svc.set_note("Family 01", "B").unwrap();
+        // No scheduler turn: cancel A while its detail is still outstanding.
+        w.click(("family-card", 0usize), cx);
+        assert!(shell.read(cx).detail_state.loading);
+        w.click("detail-close-btn", cx);
+        assert!(shell.read(cx).root_focus.is_focused(w));
+        w.click(("family-card", 1usize), cx);
+        assert!(shell.read(cx).detail_state.loading);
+        // A catalog invalidation (e.g. an import) races B's first response.
+        shell.update(cx, |app, cx| app.reload_cached(cx));
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        let app = shell.read(cx);
+        let detail = app.detail_state.detail.as_ref().unwrap();
+        assert_eq!(w.find("preview-scope").label(), Some("Family 01"));
+        assert_eq!(detail.family, "Family 01");
+        assert_eq!(
+            app.detail_state.active_face_id(detail),
+            app.families()[1].sample_face_id
+        );
+        assert_eq!(app.detail_state.note_input.read(cx).value().as_str(), "B");
+        w.press("end", cx);
+        w.click("preview-note", cx);
+        w.press("ctrl-a", cx);
+        w.input("unsaved", cx);
+        shell.update(cx, |app, cx| app.reload_cached(cx));
+    });
+    ui.run_until_parked();
+    ui.update(|_, cx| {
+        let app = shell.read(cx);
+        assert_eq!(
+            app.detail_state.note_input.read(cx).value().as_str(),
+            "unsaved"
+        );
+    });
+}
+
+#[test]
+fn missing_family_reports_failure_and_releases_focus_and_pointer() {
+    let Library { ui, shell, _dir } = &mut Library::new();
+    let svc = ui.update(|_, cx| shell.read(cx).service_arc().unwrap());
+    // Make a rendered card stale in the isolated Library before opening it.
+    fs::remove_file(_dir.path().join("fonts/Family 01.ttf")).unwrap();
+    svc.scan().unwrap();
+    ui.update(|w, cx| w.click(("family-card", 1usize), cx));
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        let app = shell.read(cx);
+        assert!(!app.detail_state.is_open());
+        assert!(
+            app.last_error()
+                .is_some_and(|msg| msg.contains("Family 01"))
+        );
+        assert!(app.root_focus.is_focused(w));
+        w.press("right", cx);
+        assert!(shell.read(cx).is_family_selected("Family 02"));
+        w.click(("family-card", 0usize), cx);
+        assert_eq!(w.find("preview-scope").label(), Some("Family 00"));
+    });
+}
+
+#[test]
+fn a_catalog_refresh_cannot_hide_a_concurrent_preview_failure() {
+    let Library { ui, shell, _dir } = &mut Library::new();
+    ui.update(|w, cx| w.click(("family-card", 2usize), cx));
+    ui.run_until_parked();
+    fs::remove_file(_dir.path().join("fonts/Family 02.ttf")).unwrap();
+    ui.update(|w, cx| {
+        w.right_click("detail-panel-header", cx);
+        shell.read(cx).service_arc().unwrap().scan().unwrap();
+        shell.update(cx, |app, cx| app.reload_cached(cx));
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        let app = shell.read(cx);
+        assert!(!app.detail_state.is_open());
+        assert!(app.root_focus.is_focused(w));
+        assert!(
+            app.last_error()
+                .is_some_and(|msg| msg.contains("Family 02"))
+        );
+    });
+}
+
+#[test]
 fn keys_belong_to_the_preview_until_focus_returns_to_the_browser() {
     let Library { ui, shell, .. } = &mut Library::new();
     ui.update(|w, cx| w.click(("family-card", 1usize), cx));
