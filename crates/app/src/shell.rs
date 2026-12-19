@@ -338,6 +338,14 @@ pub(crate) struct TrashFeedback {
     pub error: Option<String>,
 }
 
+/// The unfiltered list may arrive after the user has dismissed the preview.
+struct PendingJump {
+    family: String,
+    view: ViewMode,
+    offset: Pixels,
+    sort: SortOrder,
+}
+
 pub struct AppShell {
     nav: Nav,
     view_mode: ViewMode,
@@ -378,7 +386,7 @@ pub struct AppShell {
     selection_anchor: Option<String>,
     selected_families: HashSet<String>,
     selection_from_compare: bool,
-    pending_jump_family: Option<String>,
+    pending_jump: Option<PendingJump>,
     cached_search_candidates: Vec<ContextSearchCandidate>,
     catalog_coord: CatalogLoadCoordinator,
     input_debounce: InputDebounceCoordinator,
@@ -746,7 +754,7 @@ impl AppShell {
             selection_anchor,
             selected_families,
             selection_from_compare: false,
-            pending_jump_family: None,
+            pending_jump: None,
             cached_search_candidates: Vec::new(),
             catalog_coord: CatalogLoadCoordinator::default(),
             input_debounce: InputDebounceCoordinator::default(),
@@ -1118,6 +1126,7 @@ impl AppShell {
     }
 
     fn select_only(&mut self, family: &str) {
+        self.pending_jump = None;
         self.selected_families.clear();
         self.selected_families.insert(family.to_owned());
         self.selected_family = Some(family.to_owned());
@@ -1148,6 +1157,14 @@ impl AppShell {
         }
     }
 
+    // A new selection starts in the list the user actually sees. Ctrl/Shift
+    // must not extend it with a pending jump outside that list.
+    fn cancel_pending_jump(&mut self) {
+        if self.pending_jump.take().is_some() {
+            self.release_hidden_selection();
+        }
+    }
+
     pub fn handle_family_click(
         &mut self,
         family: String,
@@ -1156,6 +1173,7 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         self.close_context_menu(cx);
+        self.cancel_pending_jump();
         if modifiers.shift {
             let anchor_name = self
                 .selection_anchor
@@ -1468,7 +1486,39 @@ impl AppShell {
             self.reload_cached(cx);
             self.preview_cache.bump_generation();
             self.open_detail_panel(family.clone(), window, cx);
-            self.pending_jump_family = Some(family);
+            self.pending_jump = Some(PendingJump {
+                family,
+                view: self.view_mode,
+                offset: self.browser_offset(),
+                sort: self.filter_state.sort,
+            });
+        }
+    }
+
+    fn browser_offset(&self) -> Pixels {
+        let handle = match self.view_mode {
+            ViewMode::Grid => &self.grid_scroll_handle,
+            ViewMode::List => &self.list_scroll_handle,
+            ViewMode::Specimen => &self.specimen_scroll_handle,
+        };
+        handle.0.borrow().base_handle.offset().y
+    }
+
+    fn reveal_pending_jump(&mut self) {
+        if let Some(jump) = self.pending_jump.take()
+            && self.selected_families.len() == 1
+            && self.is_family_selected(&jump.family)
+            && self.nav == Nav::Library
+            && self.view_mode == jump.view
+            && self.search_query.is_empty()
+            && !self.filter_state.has_active_filters()
+            && self.filter_state.sort == jump.sort
+            && self.active_collection_filter.is_none()
+            && self.active_tag_filter.is_none()
+            && self.browser_offset() == jump.offset
+            && let Some(idx) = self.families.iter().position(|f| f.family == jump.family)
+        {
+            self.scroll_to_family_index(idx);
         }
     }
 
@@ -1662,6 +1712,7 @@ impl AppShell {
         if self.families.is_empty() || self.nav == Nav::Trash || self.compare_state.active {
             return false;
         }
+        self.cancel_pending_jump();
         let current = self
             .selected_family
             .as_deref()
@@ -1908,7 +1959,6 @@ impl AppShell {
     ) {
         self.close_popovers(cx);
         self.trash_state.library_picker_open = false;
-        self.pending_jump_family = None;
         self.select_only(&family);
         open_detail_for_family(self, &family, window, cx);
     }
@@ -1916,9 +1966,11 @@ impl AppShell {
     pub fn close_detail_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.detail_state.is_open() {
             self.close_context_menu(cx);
-            self.pending_jump_family = None;
             self.detail_state.close();
-            self.release_hidden_selection();
+            // A cross-filter jump selected a Family not in the old list yet.
+            if self.pending_jump.is_none() {
+                self.release_hidden_selection();
+            }
             self.focus_root(window, cx);
             cx.notify();
         }
@@ -1943,6 +1995,7 @@ impl AppShell {
                 self.last_error = Some(error);
             }
         }
+        self.pending_jump = None;
         self.close_detail_panel(window, cx);
     }
 
@@ -3275,20 +3328,11 @@ impl AppShell {
                         shell.tags = cat.tags;
                         shell.snapshots = cat.snapshots;
                         shell.coverage = cat.coverage;
-                        // The jump selected its target synchronously. Only the
-                        // scroll needs to wait for the unfiltered list.
-                        if let Some(jump_target) = shell.pending_jump_family.take()
-                            && shell.detail_state.open_family.as_ref() == Some(&jump_target)
-                            && let Some(idx) = shell
-                                .families
-                                .iter()
-                                .position(|f| f.family.eq_ignore_ascii_case(&jump_target))
-                        {
-                            shell.scroll_to_family_index(idx);
-                        }
+                        shell.reveal_pending_jump();
                         shell.catalog_error = None;
                     }
                     Err(err) => {
+                        shell.cancel_pending_jump();
                         shell.trash_state.apply_loaded(None, libraries);
                         shell.catalog_error = Some(err);
                     }

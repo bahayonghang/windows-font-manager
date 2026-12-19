@@ -1514,9 +1514,8 @@ fn minimum_window_can_reach_edit_and_save_a_note_without_moving_close() {
     });
 }
 
-#[test]
-fn a_dismissed_cross_filter_jump_cannot_replace_or_scroll_a_new_range() {
-    let Library { ui, shell, .. } = &mut Library::new();
+fn dismiss_cross_filter_jump(lib: &mut Library) {
+    let Library { ui, shell, .. } = lib;
     ui.update(|w, cx| {
         w.press("/", cx);
         w.input("Family 0", cx);
@@ -1524,15 +1523,104 @@ fn a_dismissed_cross_filter_jump_cannot_replace_or_scroll_a_new_range() {
     ui.run_until_parked();
     ui.update(|_, cx| shell.update(cx, |app, cx| app.reload_cached(cx)));
     ui.run_until_parked();
-    let card = ("family-card", 1usize);
-    let before = ui.update(|w, cx| {
+    ui.update(|w, cx| {
         assert_eq!(shell.read(cx).families().len(), 10);
-        w.right_click(card, cx);
+        w.right_click(("family-card", 1usize), cx);
         for key in ["2", "9", "enter"] {
             w.press(key, cx);
         }
         assert_eq!(w.find("preview-scope").label(), Some("Family 29"));
         w.press("escape", cx);
+    });
+}
+
+#[test]
+fn dismissed_jump_keeps_the_target_until_the_unfiltered_list_can_reveal_it() {
+    let mut lib = Library::new();
+    dismiss_cross_filter_jump(&mut lib);
+    let Library { ui, shell, .. } = &mut lib;
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        let app = shell.read(cx);
+        assert_eq!(app.families().len(), 31);
+        assert!(app.root_focus.is_focused(w));
+        assert!(w.try_find("preview-scope").is_none());
+        assert!(app.is_family_selected("Family 29"));
+        assert!(w.find(("family-card", 29usize)).visible());
+        w.press("shift-left", cx);
+        assert!(shell.read(cx).is_family_selected("Family 28"));
+        assert!(shell.read(cx).is_family_selected("Family 29"));
+    });
+}
+
+#[test]
+fn dismissed_jump_yields_to_scrolling_or_typing_before_refresh() {
+    for scroll in [true, false] {
+        let mut lib = Library::new();
+        lib.ui.simulate_resize(size(px(1280.), px(520.)));
+        dismiss_cross_filter_jump(&mut lib);
+        let Library { ui, shell, .. } = &mut lib;
+        let card = ("family-card", 1usize);
+        let before = ui.update(|w, cx| {
+            let original = w.find(card).bounds();
+            if scroll {
+                w.scroll(card, ScrollDelta::Pixels(point(px(0.), px(-64.))), cx);
+                assert_ne!(w.find(card).bounds(), original);
+            } else {
+                w.press("/", cx);
+                w.input("Family 1", cx);
+            }
+            w.find(card).bounds()
+        });
+        ui.run_until_parked();
+        ui.update(|w, cx| {
+            assert_eq!(w.find(card).bounds(), before);
+            assert!(w.try_find("preview-scope").is_none());
+            if !scroll {
+                w.press("enter", cx);
+            }
+        });
+        ui.run_until_parked();
+        ui.update(|_, cx| {
+            let app = shell.read(cx);
+            assert_eq!(app.is_family_selected("Family 29"), scroll);
+            if !scroll {
+                assert_eq!(app.families()[0].family, "Family 10");
+            }
+        });
+    }
+}
+
+#[test]
+fn dismissed_jump_does_not_add_an_unseen_target_to_a_new_ctrl_selection() {
+    let mut lib = Library::new();
+    dismiss_cross_filter_jump(&mut lib);
+    let Library { ui, shell, .. } = &mut lib;
+    ui.update(|w, cx| {
+        w.click_with_modifiers(
+            ("family-card", 2usize),
+            Modifiers {
+                control: true,
+                ..Default::default()
+            },
+            cx,
+        );
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        assert!(shell.read(cx).is_family_selected("Family 02"));
+        assert!(!shell.read(cx).is_family_selected("Family 29"));
+        assert!(w.try_find("batch-clear").is_none());
+    });
+}
+
+#[test]
+fn a_dismissed_cross_filter_jump_cannot_replace_or_scroll_a_new_range() {
+    let mut lib = Library::new();
+    dismiss_cross_filter_jump(&mut lib);
+    let Library { ui, shell, .. } = &mut lib;
+    let card = ("family-card", 1usize);
+    let before = ui.update(|w, cx| {
         w.press("home", cx);
         w.press("shift-right", cx);
         assert!(shell.read(cx).is_family_selected("Family 01"));
