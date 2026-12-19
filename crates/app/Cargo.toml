@@ -23,6 +23,7 @@ smallvec = "1"
 wfm.workspace = true
 
 [dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
 font-core = { workspace = true, features = ["test-fixtures"] }
 tempfile.workspace = true
 

@@ -17,29 +17,16 @@ use crate::theme::{self, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, TypeS
 use crate::views::collections::{DraggedFamily, DraggedFamilyBadge};
 use crate::views::{render_family_badges, render_preview_slot};
 
-/// Default cards per virtualized grid row when the right Detail Panel is closed.
+/// Shared by rendering, virtual row positioning and keyboard navigation.
 pub const CARDS_PER_ROW: usize = 3;
 
-/// Compact cards per row when the right Detail Panel is open so cards stay roomy.
-pub const CARDS_PER_ROW_WITH_DETAIL: usize = 2;
-
-/// Resolve Grid column count for the current Detail Panel open state.
-pub const fn grid_columns(detail_open: bool) -> usize {
-    if detail_open {
-        CARDS_PER_ROW_WITH_DETAIL
-    } else {
-        CARDS_PER_ROW
-    }
-}
-
-/// Render the virtualized 2- or 3-column Grid view over all filtered families.
+/// Render the virtualized grid over all filtered families.
 pub fn render_font_grid(
     total_families: usize,
-    cols: usize,
     scroll_handle: &UniformListScrollHandle,
     cx: &mut Context<AppShell>,
 ) -> AnyElement {
-    let cols = cols.max(1);
+    let cols = CARDS_PER_ROW;
     let row_count = total_families.div_ceil(cols);
     uniform_list(
         "family-grid",
@@ -112,7 +99,7 @@ fn render_grid_card(
     lookup: crate::preview_cache::PreviewLookup,
     lang: LanguagePref,
     cx: &mut Context<AppShell>,
-) -> Stateful<Div> {
+) -> impl IntoElement + use<> {
     let t = cx.global::<UiTheme>().tokens;
     let hover = t.hover.color();
     let family_name = family.family.clone();
@@ -261,4 +248,5 @@ fn render_grid_card(
                 .child(render_family_badges(family, idx, lang, cx)),
         )
         .child(render_preview_slot(lookup, slot_height, lang, cx))
+        .test_support()
 }

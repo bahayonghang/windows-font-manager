@@ -54,8 +54,7 @@ use crate::views::compare::{
     CompareState, CompareToggleOutcome, MAX_COMPARE_FAMILIES, render_compare_view,
 };
 use crate::views::detail_panel::{
-    DEFAULT_DETAIL_WIDTH, DetailPanelState, open_detail_for_family, refresh_open_detail,
-    render_detail_panel, resized_detail_width,
+    DetailPanelState, open_detail_for_family, refresh_open_detail, render_detail_modal,
 };
 use crate::views::filter_popover::{FilterState, render_filter_popover, render_sort_popover};
 use crate::views::settings::{
@@ -397,11 +396,16 @@ impl AppShell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         // Moment 1: sync DWM immersive dark mode before the first frame paints.
         let initial_dark = cx.global::<UiTheme>().tokens.mode.is_dark();
-        material::sync_dwm_dark_mode(window, initial_dark);
+        // GPUI's deterministic test platform has no HWND or desktop services. Its
+        // scheduler must never run a blocking queue or open the user's data root.
+        let desktop = !cx.is_test();
+        if desktop {
+            material::sync_dwm_dark_mode(window, initial_dark);
+        }
         window.set_rem_size(px(cx.global::<UiTheme>().typography.rem_size_px));
 
         let initial_filter = FilterState::default();
-        let initial_config = load_initial_config_nonblocking();
+        let initial_config = desktop.then(load_initial_config_nonblocking).flatten();
         let service: Option<Arc<FontService>> = None;
         let last_error: Option<String> = None;
         let initial_appearance = initial_config
@@ -477,7 +481,10 @@ impl AppShell {
             theme::apply_appearance(window, cx, &config, &facts);
         });
         // Moment 3: re-sync DWM dark mode whenever window activation changes.
-        let activation = cx.observe_window_activation(window, |this, window, cx| {
+        let activation = cx.observe_window_activation(window, move |this, window, cx| {
+            if !desktop {
+                return;
+            }
             let is_dark = cx.global::<UiTheme>().tokens.mode.is_dark();
             material::sync_dwm_dark_mode(window, is_dark);
             this.refresh_tray_snapshot(cx);
@@ -539,6 +546,9 @@ impl AppShell {
 
         // Single event-driven completion bridge: parks on Condvar when idle (zero polling timers).
         cx.spawn(async move |this, cx| {
+            if !desktop {
+                return;
+            }
             loop {
                 let batch = cx
                     .background_executor()
@@ -589,7 +599,7 @@ impl AppShell {
         );
         let command_palette = CommandPaletteState::new(initial_language, window, cx);
 
-        let window_hwnd = platform_win::window_hwnd(window);
+        let window_hwnd = desktop.then(|| platform_win::window_hwnd(window)).flatten();
         let close_to_tray_flag = Arc::new(AtomicBool::new(initial_system.close_to_tray));
         let quitting_flag = Arc::new(AtomicBool::new(false));
 
@@ -630,8 +640,9 @@ impl AppShell {
             scope_counts.session_active,
             initial_http_enabled,
         );
-        let tray_handle = match TrayHandle::start(initial_tray_snapshot) {
-            Ok((handle, tray_rx)) => {
+        let tray = desktop.then(|| TrayHandle::start(initial_tray_snapshot));
+        let tray_handle = match tray {
+            Some(Ok((handle, tray_rx))) => {
                 let tray_rx = Arc::new(std::sync::Mutex::new(tray_rx));
                 let tray_hwnd = window_hwnd;
                 cx.spawn_in(window, async move |this, cx| {
@@ -671,7 +682,7 @@ impl AppShell {
                 .detach();
                 Some(handle)
             }
-            Err(_) => None,
+            _ => None,
         };
 
         let shell = Self {
@@ -722,7 +733,7 @@ impl AppShell {
             shortcuts_modal_open: false,
             shortcuts_return_focus: None,
             preview_cache,
-            initializing_service: true,
+            initializing_service: desktop,
             scanning: false,
             scan_progress: None,
             last_notice: None,
@@ -746,6 +757,9 @@ impl AppShell {
             _contains_chars_sub: contains_chars_sub,
             _opentype_feature_sub: opentype_feature_sub,
         };
+        if !desktop {
+            return shell;
+        }
         // Open `FontService` (SQLite WAL pool + bootstrap) asynchronously off the UI thread so the
         // first window frame paints immediately with zero synchronous database lock contention.
         cx.spawn_in(window, async move |this, cx| {
@@ -1389,8 +1403,7 @@ impl AppShell {
     fn scroll_to_family_index(&self, idx: usize) {
         match self.view_mode {
             ViewMode::Grid => {
-                let cols = font_grid::grid_columns(self.detail_state.is_open());
-                let row = idx / cols;
+                let row = idx / font_grid::CARDS_PER_ROW;
                 self.grid_scroll_handle
                     .scroll_to_item(row, ScrollStrategy::Nearest);
             }
@@ -1573,7 +1586,7 @@ impl AppShell {
             .as_deref()
             .and_then(|sel| self.families.iter().position(|f| f.family == sel));
         let cols = match self.view_mode {
-            ViewMode::Grid => font_grid::grid_columns(self.detail_state.is_open()),
+            ViewMode::Grid => font_grid::CARDS_PER_ROW,
             ViewMode::List => 1,
             ViewMode::Specimen => SPECIMEN_WALL_COLS,
         };
@@ -1822,20 +1835,8 @@ impl AppShell {
     pub fn close_detail_panel(&mut self, cx: &mut Context<Self>) {
         if self.detail_state.is_open() {
             self.detail_state.close();
-            self.detail_state.resize_drag = None;
             cx.notify();
         }
-    }
-
-    pub fn begin_detail_resize(&mut self, start_x: f32, cx: &mut Context<Self>) {
-        self.detail_state.resize_drag = Some((start_x, self.detail_state.width));
-        cx.notify();
-    }
-
-    pub fn reset_detail_width(&mut self, cx: &mut Context<Self>) {
-        self.detail_state.resize_drag = None;
-        self.detail_state.width = DEFAULT_DETAIL_WIDTH;
-        cx.notify();
     }
 
     pub fn set_family_license_override(
@@ -3362,10 +3363,7 @@ impl AppShell {
         }
         let count = self.families.len();
         let inner = match self.view_mode {
-            ViewMode::Grid => {
-                let cols = font_grid::grid_columns(self.detail_state.is_open());
-                font_grid::render_font_grid(count, cols, &self.grid_scroll_handle, cx)
-            }
+            ViewMode::Grid => font_grid::render_font_grid(count, &self.grid_scroll_handle, cx),
             ViewMode::List => font_list::render_font_list(count, &self.list_scroll_handle, cx),
             ViewMode::Specimen => render_specimen_wall(count, &self.specimen_scroll_handle, cx),
         };
@@ -3784,7 +3782,7 @@ impl Render for AppShell {
             cx,
         );
         let content = self.content_area(window, cx);
-        let detail_panel = render_detail_panel(self, window, cx);
+        let detail_modal = render_detail_modal(self, window, cx);
         let filter_popover = self.filter_popover_anchor.map(|anchor| {
             render_filter_popover(
                 anchor,
@@ -3829,37 +3827,6 @@ impl Render for AppShell {
                     cx.stop_propagation();
                 }
             }))
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                if let Some((start_x, start_width)) = this.detail_state.resize_drag {
-                    if !event.dragging() {
-                        this.detail_state.resize_drag = None;
-                        cx.notify();
-                    } else {
-                        let next =
-                            resized_detail_width(start_x, start_width, f32::from(event.position.x));
-                        if (next - this.detail_state.width).abs() >= 0.5 {
-                            this.detail_state.width = next;
-                            cx.notify();
-                        }
-                    }
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                    if this.detail_state.resize_drag.take().is_some() {
-                        cx.notify();
-                    }
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                    if this.detail_state.resize_drag.take().is_some() {
-                        cx.notify();
-                    }
-                }),
-            )
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 handle_external_paths_drop(this, paths, cx);
             }))
@@ -3909,11 +3876,11 @@ impl Render for AppShell {
                                     .min_h_0()
                                     .w_full()
                                     .items_start()
-                                    .child(content)
-                                    .when_some(detail_panel, |el, panel| el.child(panel)),
+                                    .child(content),
                             ),
                     ),
             )
+            .when_some(detail_modal, |el, dlg| el.child(dlg))
             .when_some(confirm_dialog, |el, dlg| el.child(dlg))
             .when_some(modal, |el, dialog| el.child(dialog))
             .when_some(filter_popover, |el, pop| el.child(pop))
@@ -4099,6 +4066,9 @@ impl Drop for ScanChannelCloseGuard {
         self.0.close();
     }
 }
+
+#[cfg(test)]
+mod preview_tests;
 
 #[cfg(test)]
 mod tests {

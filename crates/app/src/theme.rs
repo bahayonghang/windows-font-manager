@@ -582,12 +582,14 @@ impl Tokens {
                 Mode::Oled => Tint::solid(0x000000),
             }
         } else {
-            match self.mode {
-                Mode::Light => Tint::alpha(0x000000, 0.28),
-                Mode::Dark => Tint::alpha(0x000000, 0.52),
-                Mode::Oled => Tint::solid(0x000000),
-            }
+            self.preview_scrim()
         }
+    }
+
+    /// Dim the painted browser, not the OS backdrop. Compositing over the opaque
+    /// browser in Solid/OLED preserves both its contents and the opaque output.
+    pub fn preview_scrim(self) -> Tint {
+        Tint::alpha(0x000000, if self.mode.is_dark() { 0.52 } else { 0.28 })
     }
 
     #[cfg(test)]
@@ -947,6 +949,8 @@ pub const SIDEBAR_WIDTH: f32 = 232.0;
 pub const SELECTION_PILL: f32 = 3.0;
 pub const SETTINGS_COMPACT_RAIL_WIDTH: f32 = 56.0;
 pub const SETTINGS_NARROW_BREAKPOINT: f32 = 760.0;
+pub const PREVIEW_MAX_WIDTH: f32 = 980.0;
+pub const PREVIEW_MAX_HEIGHT: f32 = 880.0;
 pub const SETTINGS_MAX_CONTENT_WIDTH: f32 = 980.0;
 pub const SETTINGS_MIN_LABEL_WIDTH: f32 = 120.0;
 
@@ -1074,6 +1078,24 @@ mod tests {
                 }
                 assert_eq!(solid.scrim().alpha, 1.0);
                 assert_eq!(solid.preset, preset);
+            }
+        }
+    }
+
+    #[test]
+    fn family_preview_dims_without_erasing_the_browser_in_every_material() {
+        for base in [Tokens::light(), Tokens::dark(), Tokens::oled()] {
+            for t in [base, base.opaque()] {
+                let veil = t.preview_scrim();
+                let ink = veil.over(t.ink);
+                let card = veil.over(t.opaque().card_bg);
+                assert_ne!(
+                    ink, card,
+                    "the browser should remain visible in {:?}",
+                    t.mode
+                );
+                assert!(luminance(card) < luminance(t.opaque().card_bg));
+                assert_eq!(card.alpha, 1.0);
             }
         }
     }

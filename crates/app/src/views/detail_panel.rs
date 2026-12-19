@@ -1,8 +1,6 @@
-//! Resizable right-side **Detail Panel** drawer (`DESIGN.md`, `GLOSSARY.md`).
+//! In-window **Family** preview above the unchanged browser.
 //!
-//! Opens when clicking a **Family** (or Info trigger) and closes with `×` or `Esc`.
-//! Supports smooth left-edge dragging between `320 px` and `640 px` (double-click resets
-//! to `420 px`), multi-size waterfall **Specimen**, exact union `total_chars` / `cjk_chars`,
+//! Multi-size **Specimen**, exact union `total_chars` / `cjk_chars`,
 //! duplicate-name conflict danger banner, full **License verdict** evidence + manual override,
 //! expandable **Face** list, virtualized 6-column glyph grid (`uniform_list` + `enumerate_codepoints`),
 //! Family export (`.zip` / directory via `rfd`), and Tags / Note editing.
@@ -26,6 +24,7 @@ use crate::i18n::{
     fmt_detail_faces_heading, fmt_detail_glyphs_heading, fmt_detail_opentype_heading,
     license_verdict_label, tr,
 };
+use crate::overlays::opaque_panel;
 use crate::preview_cache::{PreviewLookup, PreviewRequest, ink_channels_from_tint};
 use crate::shell::AppShell;
 use crate::theme::{
@@ -34,26 +33,10 @@ use crate::theme::{
 use crate::views::collections::{render_note_editor_row, render_rating_stars};
 use crate::views::{render_license_chip, render_preview_slot};
 
-/// Minimum resizable drawer width in logical pixels.
-pub const MIN_DETAIL_WIDTH: f32 = 320.0;
-/// Maximum resizable drawer width in logical pixels.
-pub const MAX_DETAIL_WIDTH: f32 = 640.0;
-/// Default drawer width (also restored on resize-handle double-click).
-pub const DEFAULT_DETAIL_WIDTH: f32 = 420.0;
 /// Fixed waterfall Specimen sizes rendered inside the Detail Panel.
 pub const WATERFALL_SIZES: [f32; 5] = [14.0, 20.0, 28.0, 40.0, 56.0];
 /// Columns per virtualized row in the on-demand glyph grid.
 pub const GLYPHS_PER_ROW: usize = 6;
-
-/// Clamp a proposed drawer width into `[MIN_DETAIL_WIDTH, MAX_DETAIL_WIDTH]`.
-pub fn clamp_detail_width(width: f32) -> f32 {
-    width.clamp(MIN_DETAIL_WIDTH, MAX_DETAIL_WIDTH)
-}
-
-/// Compute updated drawer width from a left-edge drag delta (`start_x - current_x`).
-pub fn resized_detail_width(start_x: f32, start_width: f32, current_x: f32) -> f32 {
-    clamp_detail_width(start_width + (start_x - current_x))
-}
 
 /// Outcome of applying an asynchronous `get_family_detail` response against [`DetailLoadCoordinator`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,11 +162,9 @@ impl DetailLoadCoordinator {
     }
 }
 
-/// Self-contained UI state for the resizable right Detail Panel.
+/// UI state shared by the loading and loaded preview.
 pub struct DetailPanelState {
     pub load: DetailLoadCoordinator,
-    pub width: f32,
-    pub resize_drag: Option<(f32, f32)>,
     pub faces_expanded: bool,
     pub glyphs_expanded: bool,
     pub note_input: Entity<InputState>,
@@ -211,8 +192,6 @@ impl DetailPanelState {
         });
         Self {
             load: DetailLoadCoordinator::default(),
-            width: DEFAULT_DETAIL_WIDTH,
-            resize_drag: None,
             faces_expanded: true,
             glyphs_expanded: true,
             note_input,
@@ -246,7 +225,7 @@ impl DetailPanelState {
     }
 }
 
-/// Open (or refresh) the right Detail Panel for `family` asynchronously off the UI thread.
+/// Open (or refresh) the preview for `family` asynchronously off the UI thread.
 pub fn open_detail_for_family(
     shell: &mut AppShell,
     family: &str,
@@ -456,22 +435,67 @@ fn format_file_size(bytes: u64) -> String {
     }
 }
 
-/// Render the resizable right-side Detail Panel when a Family is open (or loading).
-pub fn render_detail_panel(
+/// Keep one fixed header and the same footprint through loading and display.
+pub fn render_detail_modal(
     shell: &mut AppShell,
     window: &Window,
     cx: &mut Context<AppShell>,
 ) -> Option<AnyElement> {
-    let width = shell.detail_state.width;
-    let resizing = shell.detail_state.resize_drag.is_some();
-    let lang = shell.language();
-
-    let Some(detail) = shell.detail_state.detail.clone() else {
-        let open_name = shell.detail_state.open_family.clone()?;
-        return Some(render_loading_detail_panel(
-            open_name, width, resizing, lang, cx,
-        ));
+    let family = shell.detail_state.open_family.clone()?;
+    let t = cx.global::<UiTheme>().tokens;
+    let viewport = window.viewport_size();
+    let width = (f32::from(viewport.width) - 2.0 * theme::SPACE_XL).min(theme::PREVIEW_MAX_WIDTH);
+    let height =
+        (f32::from(viewport.height) - 2.0 * theme::SPACE_XL).min(theme::PREVIEW_MAX_HEIGHT);
+    let detail = shell.detail_state.detail.clone();
+    let title = render_title(
+        family.clone(),
+        detail.as_ref().and_then(|d| d.localized_family.clone()),
+        cx,
+    );
+    let body = if let Some(detail) = detail {
+        render_detail_body(shell, &detail, width, window, cx)
+    } else {
+        v_flex()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .type_body()
+            .text_color(t.muted.color())
+            .child(tr(shell.language(), StrKey::DetailLoading))
+            .into_any_element()
     };
+    let panel = opaque_panel("family-preview", t)
+        .aria_label(family)
+        .flex()
+        .flex_col()
+        .w(px(width))
+        .h(px(height))
+        .overflow_hidden()
+        .child(title)
+        .child(div().h(px(1.)).flex_shrink_0().bg(t.divider.color()))
+        .child(body);
+    Some(
+        div()
+            .id("preview-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(t.preview_scrim().color())
+            .child(panel)
+            .into_any_element(),
+    )
+}
+
+fn render_detail_body(
+    shell: &mut AppShell,
+    detail: &FamilyDetail,
+    width: f32,
+    window: &Window,
+    cx: &mut Context<AppShell>,
+) -> AnyElement {
     let selected_face_idx = shell.detail_state.selected_face_idx;
     let faces_expanded = shell.detail_state.faces_expanded;
     let glyphs_expanded = shell.detail_state.glyphs_expanded;
@@ -479,16 +503,16 @@ pub fn render_detail_panel(
     let exporting = shell.detail_state.exporting;
     let all_tags = shell.all_tags().to_vec();
     let in_compare = shell.is_in_compare(&detail.family);
-    let preview_text = resolve_detail_preview_text(shell, &detail);
+    let preview_text = resolve_detail_preview_text(shell, detail);
     let lang = shell.language();
 
     let t = cx.global::<UiTheme>().tokens;
     let dpi = window.scale_factor();
     let ink_channels = ink_channels_from_tint(t.ink);
-    let max_preview_w = (width - 96.0).clamp(180.0, 560.0) as u32;
+    let max_preview_w = (width - 2.0 * SPACE_LG - SPACE_SM - 40.0 - 2.0).max(1.0) as u32;
 
     // Pre-fetch waterfall previews from PreviewCache (needs &mut shell).
-    let active_face_id = shell.detail_state.active_face_id(&detail);
+    let active_face_id = shell.detail_state.active_face_id(detail);
     let mut waterfall_rows = Vec::with_capacity(WATERFALL_SIZES.len());
     for size_px in WATERFALL_SIZES {
         let slot_height = (size_px * 1.45 + 10.0).clamp(28.0, 96.0);
@@ -504,176 +528,54 @@ pub fn render_detail_panel(
         waterfall_rows.push((size_px, slot_height, lookup));
     }
 
-    let handle = render_resize_handle(resizing, cx);
-    let header = render_header(&detail, in_compare, exporting, lang, cx);
-
     let mut body = v_flex()
-        .id("detail-panel-scroll")
-        .flex_1()
-        .min_h_0()
-        .overflow_y_scroll()
+        .flex_shrink_0()
+        .child(render_actions(detail, in_compare, exporting, lang, cx))
         .px(px(SPACE_LG))
         .py(px(SPACE_MD))
         .gap(px(SPACE_LG));
 
     if !detail.duplicate_conflicts.is_empty() {
-        body = body.child(render_duplicate_conflict_banner(&detail, lang, cx));
+        body = body.child(render_duplicate_conflict_banner(detail, lang, cx));
     }
 
     body = body
         .child(render_waterfall_section(
-            &detail,
+            detail,
             selected_face_idx,
             waterfall_rows,
             lang,
             cx,
         ))
         .child(div().h(px(1.)).bg(t.divider.color()))
-        .child(render_metadata_section(
-            &detail,
-            selected_face_idx,
-            lang,
-            cx,
-        ))
+        .child(render_metadata_section(detail, selected_face_idx, lang, cx))
         .child(div().h(px(1.)).bg(t.divider.color()))
-        .child(render_license_section(&detail, selected_face_idx, lang, cx))
+        .child(render_license_section(detail, selected_face_idx, lang, cx))
         .child(div().h(px(1.)).bg(t.divider.color()))
         .child(render_faces_section(
-            &detail,
+            detail,
             selected_face_idx,
             faces_expanded,
             lang,
             cx,
         ))
         .child(div().h(px(1.)).bg(t.divider.color()))
-        .child(render_glyph_grid_section(
-            &detail,
-            glyphs_expanded,
-            lang,
-            cx,
-        ))
+        .child(render_glyph_grid_section(detail, glyphs_expanded, lang, cx))
         .child(div().h(px(1.)).bg(t.divider.color()))
         .child(render_curation_section(
-            &detail,
+            detail,
             &all_tags,
             &note_input,
             lang,
             cx,
         ));
 
-    let drawer = h_flex()
-        .id("detail-panel-drawer")
-        .w(px(width))
-        .h_full()
-        .flex_shrink_0()
-        .bg(t.bar_bg.color())
-        .border_l_1()
-        .border_color(if resizing {
-            t.accent.color()
-        } else {
-            t.border.color()
-        })
-        .shadow_none()
-        .child(handle)
-        .child(
-            v_flex()
-                .flex_1()
-                .h_full()
-                .min_w_0()
-                .child(header)
-                .child(div().h(px(1.)).bg(t.divider.color()))
-                .child(body),
-        );
-
-    Some(drawer.into_any_element())
-}
-
-fn render_loading_detail_panel(
-    family_name: String,
-    width: f32,
-    resizing: bool,
-    lang: LanguagePref,
-    cx: &mut Context<AppShell>,
-) -> AnyElement {
-    let t = cx.global::<UiTheme>().tokens;
-    let hover = t.hover.color();
-    let handle = render_resize_handle(resizing, cx);
-
-    let header = h_flex()
-        .id("detail-panel-header")
-        .px(px(SPACE_LG))
-        .py(px(SPACE_MD))
-        .items_center()
-        .justify_between()
-        .gap(px(SPACE_SM))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .type_title()
-                .text_color(t.ink.color())
-                .child(family_name),
-        )
-        .child(
-            div()
-                .id("detail-close-btn")
-                .w(px(26.))
-                .h(px(26.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .flex_shrink_0()
-                .rounded(px(RADIUS_CONTROL))
-                .type_body()
-                .text_color(t.muted.color())
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.close_detail_panel(cx);
-                }))
-                .child("×"),
-        );
-
-    let body = v_flex()
-        .id("detail-panel-loading")
+    div()
+        .id("detail-panel-scroll")
         .flex_1()
         .min_h_0()
-        .items_center()
-        .justify_center()
-        .px(px(SPACE_LG))
-        .child(
-            div()
-                .type_body()
-                .text_color(t.muted.color())
-                .child(tr(lang, StrKey::DetailLoading)),
-        );
-
-    h_flex()
-        .id("detail-panel-drawer")
-        .w(px(width))
-        .h_full()
-        .flex_shrink_0()
-        .bg(t.bar_bg.color())
-        .border_l_1()
-        .border_color(if resizing {
-            t.accent.color()
-        } else {
-            t.border.color()
-        })
-        .shadow_none()
-        .child(handle)
-        .child(
-            v_flex()
-                .flex_1()
-                .h_full()
-                .min_w_0()
-                .child(header)
-                .child(div().h(px(1.)).bg(t.divider.color()))
-                .child(body),
-        )
+        .overflow_y_scroll()
+        .child(body)
         .into_any_element()
 }
 
@@ -689,52 +591,27 @@ fn resolve_detail_preview_text(shell: &AppShell, detail: &FamilyDetail) -> Strin
     }
 }
 
-fn render_resize_handle(resizing: bool, cx: &mut Context<AppShell>) -> impl IntoElement + use<> {
-    let t = cx.global::<UiTheme>().tokens;
-    let accent = t.accent.color();
-    let hover = t.hover.color();
-
-    div()
-        .id("detail-resize-handle")
-        .w(px(6.))
-        .h_full()
-        .flex_shrink_0()
-        .cursor_col_resize()
-        .when(resizing, |el| el.bg(accent))
-        .when(!resizing, |el| el.hover(move |s| s.bg(hover)))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                cx.stop_propagation();
-                if event.click_count >= 2 {
-                    this.reset_detail_width(cx);
-                } else {
-                    this.begin_detail_resize(f32::from(event.position.x), cx);
-                }
-            }),
-        )
-}
-
-fn render_header(
-    detail: &FamilyDetail,
-    in_compare: bool,
-    exporting: bool,
-    lang: LanguagePref,
+fn render_title(
+    family: String,
+    localized: Option<String>,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement + use<> {
-    let t = cx.global::<UiTheme>().tokens;
+    let t = cx.global::<UiTheme>().tokens.opaque();
     let hover = t.hover.color();
-    let star_fg = t.tag_tint(TagColorKey::Amber).fg.color();
-
-    let ctx_family = detail.family.clone();
-    let fav_family = detail.family.clone();
-    let fav_on = detail.curation.favorite;
-    let cmp_family = detail.family.clone();
-    let zip_family = detail.family.clone();
-    let dir_family = detail.family.clone();
-
-    let title_row = h_flex()
-        .items_start()
+    let ctx_family = family.clone();
+    h_flex()
+        .id("detail-panel-header")
+        .flex_shrink_0()
+        .px(px(SPACE_LG))
+        .py(px(SPACE_MD))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.open_family_context_menu(ctx_family.clone(), ev.position, window, cx);
+            }),
+        )
+        .items_center()
         .justify_between()
         .gap(px(SPACE_SM))
         .child(
@@ -750,9 +627,9 @@ fn render_header(
                         .text_ellipsis()
                         .type_title()
                         .text_color(t.ink.color())
-                        .child(detail.family.clone()),
+                        .child(family),
                 )
-                .when_some(detail.localized_family.clone(), |el, loc| {
+                .when_some(localized, |el, loc| {
                     el.child(
                         div()
                             .w_full()
@@ -783,8 +660,24 @@ fn render_header(
                     this.close_detail_panel(cx);
                 }))
                 .child("×"),
-        );
+        )
+}
 
+fn render_actions(
+    detail: &FamilyDetail,
+    in_compare: bool,
+    exporting: bool,
+    lang: LanguagePref,
+    cx: &mut Context<AppShell>,
+) -> impl IntoElement + use<> {
+    let t = cx.global::<UiTheme>().tokens;
+    let hover = t.hover.color();
+    let star_fg = t.tag_tint(TagColorKey::Amber).fg.color();
+    let fav_family = detail.family.clone();
+    let fav_on = detail.curation.favorite;
+    let cmp_family = detail.family.clone();
+    let zip_family = detail.family.clone();
+    let dir_family = detail.family.clone();
     let mut actions = h_flex()
         .flex_wrap()
         .gap(px(SPACE_XS))
@@ -989,20 +882,7 @@ fn render_header(
                 .child(tr(lang, StrKey::DetailExportDir)),
         );
 
-    v_flex()
-        .id("detail-panel-header")
-        .px(px(SPACE_LG))
-        .py(px(SPACE_MD))
-        .gap(px(SPACE_SM))
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                this.open_family_context_menu(ctx_family.clone(), ev.position, window, cx);
-            }),
-        )
-        .child(title_row)
-        .child(actions)
+    actions
 }
 
 fn render_duplicate_conflict_banner(
@@ -1863,10 +1743,7 @@ mod tests {
     use font_core::license::LicenseSource;
     use font_core::model::{FaceId, FontFormat, LicenseVerdict, Source};
 
-    use super::{
-        DEFAULT_DETAIL_WIDTH, DetailApplyOutcome, DetailLoadCoordinator, MAX_DETAIL_WIDTH,
-        MIN_DETAIL_WIDTH, clamp_detail_width, resized_detail_width, sanitize_export_stem,
-    };
+    use super::{DetailApplyOutcome, DetailLoadCoordinator, sanitize_export_stem};
 
     fn sample_detail(family: &str, note: Option<&str>) -> FamilyDetail {
         FamilyDetail {
@@ -1927,20 +1804,6 @@ mod tests {
     }
 
     #[test]
-    fn detail_width_clamping_and_drag_math_stay_within_bounds() {
-        assert_eq!(clamp_detail_width(120.0), MIN_DETAIL_WIDTH);
-        assert_eq!(clamp_detail_width(420.0), DEFAULT_DETAIL_WIDTH);
-        assert_eq!(clamp_detail_width(900.0), MAX_DETAIL_WIDTH);
-
-        // Dragging left edge further left (current_x < start_x) widens the right drawer.
-        assert_eq!(resized_detail_width(500.0, 420.0, 440.0), 480.0);
-        // Dragging right narrows the drawer, clamped at 320 px.
-        assert_eq!(resized_detail_width(500.0, 420.0, 700.0), MIN_DETAIL_WIDTH);
-        // Dragging far left clamps at 640 px.
-        assert_eq!(resized_detail_width(500.0, 420.0, 100.0), MAX_DETAIL_WIDTH);
-    }
-
-    #[test]
     fn sanitize_export_stem_strips_windows_illegal_chars() {
         assert_eq!(
             sanitize_export_stem("Source Han: Sans/CN"),
@@ -1994,7 +1857,7 @@ mod tests {
             Some("Fast Latin Family")
         );
 
-        // User clicks Family C and closes the drawer before Family C finishes loading.
+        // User clicks Family C and closes the preview before Family C finishes loading.
         let (gen_c, switch_c) = coord.begin_open("Cancelled Family");
         coord.close();
         assert!(!coord.is_open());

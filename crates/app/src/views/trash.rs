@@ -88,7 +88,7 @@ impl TrashAndLibraryState {
         let watch_signal = Arc::new(WatchSignal::default());
 
         // Event-driven watcher bridge: parks on Condvar when idle (zero polling timers).
-        cx.spawn({
+        let bridge = cx.spawn({
             let signal = watch_signal.clone();
             async move |this, cx| {
                 loop {
@@ -110,8 +110,11 @@ impl TrashAndLibraryState {
                     }
                 }
             }
-        })
-        .detach();
+        });
+        // The deterministic GPUI test scheduler cannot park on a Condvar.
+        if !cx.is_test() {
+            bridge.detach();
+        }
 
         let (libraries, active_library_id) = match initial_config {
             Some(cfg) => (
