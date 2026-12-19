@@ -879,6 +879,7 @@ impl Render for ContextMenu {
 
                         let row = h_flex()
                             .id(("ctx-menu-item", idx))
+                            .test_support()
                             .accessibility_id(id.clone())
                             .aria_label(label.clone())
                             .h(px(30.))

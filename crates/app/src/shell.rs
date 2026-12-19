@@ -1232,16 +1232,20 @@ impl AppShell {
             (
                 detail.is_system(),
                 detail.is_active(),
-                detail.curation.favorite,
+                Some(detail.curation.favorite),
             )
         } else if let Some(summary) = self
             .families
             .iter()
             .find(|f| f.family.eq_ignore_ascii_case(&family))
         {
-            (summary.is_system(), summary.is_active(), summary.favorite)
+            (
+                summary.is_system(),
+                summary.is_active(),
+                Some(summary.favorite),
+            )
         } else {
-            (true, false, false)
+            (true, false, None)
         };
         let in_compare = self.is_in_compare(&family);
         let lang = self.language;
@@ -1260,15 +1264,16 @@ impl AppShell {
             ContextMenuItem::action("ctx-session-activate", tr(lang, StrKey::CtxSessionActivate))
                 .disabled(is_system || is_active),
             ContextMenuItem::divider(),
-            ContextMenuItem::action(
-                "ctx-favorite",
-                if is_fav {
-                    tr(lang, StrKey::CtxFavoriteRemove)
-                } else {
-                    tr(lang, StrKey::CtxFavoriteAdd)
-                },
-            )
-            .shortcut("F"),
+        ];
+        if let Some(favorite) = is_fav {
+            let key = if favorite {
+                StrKey::CtxFavoriteRemove
+            } else {
+                StrKey::CtxFavoriteAdd
+            };
+            items.push(ContextMenuItem::action("ctx-favorite", tr(lang, key)).shortcut("F"));
+        }
+        items.extend([
             ContextMenuItem::action(
                 "ctx-compare",
                 if in_compare {
@@ -1279,7 +1284,7 @@ impl AppShell {
             )
             .shortcut("C"),
             ContextMenuItem::action("ctx-open-detail", tr(lang, StrKey::CtxOpenDetail)),
-        ];
+        ]);
 
         if !self.collections.is_empty() {
             items.push(ContextMenuItem::divider());

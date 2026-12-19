@@ -9,7 +9,7 @@ use font_core::query::SortOrder;
 use font_core::scanner::ScanSourceDir;
 use font_core::test_fixtures::{TestFontSpec, build_ttf};
 use gpui_kit::base::Root;
-use gpui_kit::test::TestWindowExt;
+use gpui_kit::test::{TestQueryExt, TestWindowExt};
 use gpui_kit::{
     AppContext, Entity, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext,
     WindowAppearance, point, px, size,
@@ -346,6 +346,22 @@ fn filtered_out_system_family_stays_read_only_in_compare_preview_menu() {
         let detail = shell.read(cx).detail_state.detail.as_ref().unwrap();
         assert!(detail.is_system());
         assert!(detail.curation.favorite);
+        w.press("escape", cx);
+        // A newly opened header must not offer Add for an existing Favorite
+        // when neither the visible summaries nor the preview has its state.
+        w.click(("compare-col-info", 0usize), cx);
+        assert!(shell.read(cx).detail_state.loading);
+        w.right_click("detail-panel-header", cx);
+        assert!(w.try_find_by_label("移入回收站").is_some());
+        assert!(w.try_find_by_label("加入收藏").is_none());
+        assert!(w.try_find_by_label("取消收藏").is_none());
+        w.press("escape", cx);
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        w.right_click("detail-panel-header", cx);
+        assert!(w.find_by_label("取消收藏").visible());
+        w.press("escape", cx);
         w.press("escape", cx);
         let app = shell.read(cx);
         assert!(app.compare_state.active);
