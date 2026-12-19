@@ -341,6 +341,7 @@ pub(crate) enum FeedbackOwner {
 }
 
 pub(crate) struct TrashFeedback {
+    pub moved_families: HashSet<String>,
     pub owner: FeedbackOwner,
     pub notice: Option<String>,
     pub error: Option<String>,
@@ -3254,19 +3255,51 @@ impl AppShell {
         .detach();
     }
 
+    // One Trash item names only the primary Family of a file. Capture other
+    // Faces of a shared TTC before invalidating the old comparison columns.
+    pub(crate) fn families_in_moved_files(
+        &self,
+        moved: &[font_core::TrashItem],
+    ) -> HashSet<String> {
+        let paths: HashSet<_> = moved.iter().map(|item| &item.original_path).collect();
+        let mut names: HashSet<_> = moved.iter().map(|item| item.family_name.clone()).collect();
+        for detail in self
+            .detail_state
+            .detail
+            .iter()
+            .chain(self.compare_state.cached_details())
+        {
+            if detail
+                .faces
+                .iter()
+                .any(|face| paths.contains(&face.id.path))
+            {
+                names.insert(detail.family.clone());
+            }
+        }
+        // A still-loading preview can have only its old browser row.
+        for row in &self.families {
+            if paths.contains(&row.sample_face_id.path) {
+                names.insert(row.family.clone());
+            }
+        }
+        names
+    }
+
     fn reconcile_preview(
         &mut self,
         catalog: Option<&LoadedCatalog>,
-        after_trash: bool,
+        trash: Option<&TrashFeedback>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(open) = self.detail_state.open_family.clone() else {
             return;
         };
+        let moved = trash.is_some_and(|t| t.moved_families.contains(&open));
         let missing = match catalog {
             Some(cat) if cat.contains_family(&open) => return refresh_open_detail(self, cx),
-            Some(_) if !after_trash => Some(fmt_missing_family(self.language, &open)),
+            Some(_) if !moved => Some(fmt_missing_family(self.language, &open)),
             // A failed read is not evidence that a loaded Family disappeared.
             None if !self.detail_state.loading => return,
             _ => None,
@@ -3383,7 +3416,7 @@ impl AppShell {
                 }
                 let trash = shell.pending_trash.take();
                 if trash.is_some() || requested_by == shell.feedback_owner() {
-                    shell.reconcile_preview(outcome.as_ref().ok(), trash.is_some(), window, cx);
+                    shell.reconcile_preview(outcome.as_ref().ok(), trash.as_ref(), window, cx);
                 }
                 if let Some(result) = trash {
                     shell.report_feedback(result.owner, result.notice, result.error);

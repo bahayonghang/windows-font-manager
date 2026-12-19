@@ -506,9 +506,8 @@ pub fn move_families_to_trash(
                             m
                         }
                     };
-                    // A Trash item names only one Family, but moving a TTC removes
-                    // every Face in the file. Wait for the unfiltered catalog.
                     shell.pending_trash = Some(TrashFeedback {
+                        moved_families: shell.families_in_moved_files(&res.moved),
                         owner,
                         notice: (!res.moved.is_empty() || res.errors.is_empty()).then_some(msg),
                         error: (!res.errors.is_empty()).then(|| res.errors.join("\n")),

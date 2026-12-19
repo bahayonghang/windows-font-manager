@@ -1583,6 +1583,7 @@ fn moving_a_shared_ttc_while_opening_its_other_family_keeps_the_real_failure() {
         let error = app.last_error().unwrap();
         assert!(error.contains("Family 01.ttf"), "{error}");
         assert!(!error.contains("Family 02"), "{error}");
+        assert!(!visible(w, "目录中已找不到字族「Family 02」"));
     });
 }
 
@@ -1761,6 +1762,34 @@ fn only_a_successful_scan_clears_a_scan_failure() {
         assert_eq!(shell.read(cx).last_error(), None);
         assert!(!visible(w, &failure));
     });
+}
+
+#[test]
+fn a_concurrent_trash_refresh_does_not_explain_an_unrelated_missing_preview() {
+    for fail_first in [false, true] {
+        let Library { ui, shell, _dir } = &mut Library::new();
+        let fonts = _dir.path().join("fonts");
+        if fail_first {
+            fs::remove_file(fonts.join("Family 00.ttf")).unwrap();
+        }
+        ui.update(|w, cx| w.press("delete", cx));
+        while !ui.update(|_, cx| shell.read(cx).catalog_coord.is_loading()) {
+            assert!(ui.dispatcher.tick(false));
+        }
+        fs::remove_file(fonts.join("Family 02.ttf")).unwrap();
+        ui.update(|w, cx| {
+            shell.read(cx).service_arc().unwrap().scan().unwrap();
+            w.click(("family-card", 2usize), cx);
+            assert_eq!(w.find("preview-scope").label(), Some("Family 02"));
+        });
+        ui.run_until_parked();
+        ui.update(|w, cx| {
+            assert!(shell.read(cx).root_focus.is_focused(w));
+            assert!(visible(w, "目录中已找不到字族「Family 02」"));
+            assert_eq!(visible(w, "Family 00.ttf"), fail_first);
+            assert_eq!(visible(w, "已将 1 个字体文件移入回收站"), !fail_first);
+        });
+    }
 }
 
 #[test]
