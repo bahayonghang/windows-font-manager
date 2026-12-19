@@ -14,6 +14,7 @@ use font_core::export::{FaceDetail, FamilyDetail, enumerate_codepoints};
 use font_core::license::LicenseSource;
 use font_core::model::{FaceId, LanguagePref, LicenseVerdict, TagColorKey};
 use font_core::raster::{DEFAULT_CJK_PREVIEW_TEXT, DEFAULT_LATIN_PREVIEW_TEXT};
+use gpui_kit::base::FocusTrapElement;
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -24,7 +25,7 @@ use crate::i18n::{
     fmt_detail_faces_heading, fmt_detail_glyphs_heading, fmt_detail_opentype_heading,
     license_verdict_label, tr,
 };
-use crate::overlays::opaque_panel;
+use crate::overlays::{dialog_action, opaque_panel};
 use crate::preview_cache::{PreviewLookup, PreviewRequest, ink_channels_from_tint};
 use crate::shell::AppShell;
 use crate::theme::{
@@ -165,6 +166,10 @@ impl DetailLoadCoordinator {
 /// UI state shared by the loading and loaded preview.
 pub struct DetailPanelState {
     pub load: DetailLoadCoordinator,
+    pub focus: FocusHandle,
+    scroll: ScrollHandle,
+    actions_focus: FocusHandle,
+    note_focus: FocusHandle,
     pub faces_expanded: bool,
     pub glyphs_expanded: bool,
     pub note_input: Entity<InputState>,
@@ -190,8 +195,30 @@ impl DetailPanelState {
         let note_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(lang, StrKey::DetailNotePlaceholder))
         });
+        // The editable row and the action strip are at opposite ends of the
+        // scroll area. Keep them in view when Tab wraps past the pinned header.
+        let actions_focus = cx.focus_handle();
+        let note_focus = cx.focus_handle();
+        cx.on_focus_in(&actions_focus, window, |shell, window, cx| {
+            if window.last_input_was_keyboard() {
+                shell.detail_state.scroll.set_offset(Point::default());
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.on_focus_in(&note_focus, window, |shell, window, cx| {
+            if window.last_input_was_keyboard() {
+                shell.detail_state.scroll.scroll_to_bottom();
+                cx.notify();
+            }
+        })
+        .detach();
         Self {
             load: DetailLoadCoordinator::default(),
+            actions_focus,
+            note_focus,
+            focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
             faces_expanded: true,
             glyphs_expanded: true,
             note_input,
@@ -236,6 +263,10 @@ pub fn open_detail_for_family(
         return;
     };
     let (req_gen, switching_family) = shell.detail_state.begin_open(family);
+    if switching_family {
+        shell.detail_state.scroll = ScrollHandle::new();
+    }
+    window.focus(&shell.detail_state.focus, cx);
     let target_family = family.to_owned();
     cx.notify();
 
@@ -451,6 +482,7 @@ pub fn render_detail_modal(
     let title = render_title(
         family.clone(),
         detail.as_ref().and_then(|d| d.localized_family.clone()),
+        shell.language(),
         cx,
     );
     let body = if let Some(detail) = detail {
@@ -466,15 +498,43 @@ pub fn render_detail_modal(
             .into_any_element()
     };
     let panel = opaque_panel("family-preview", t)
+        .occlude()
+        .role(Role::Dialog)
         .aria_label(family)
         .flex()
         .flex_col()
         .w(px(width))
         .h(px(height))
         .overflow_hidden()
+        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            let state = &this.detail_state;
+            if state.note_input.focus_handle(cx).is_focused(window) {
+                return;
+            }
+            let page = state.scroll.bounds().size.height;
+            let y = state.scroll.offset().y;
+            let bottom = -state.scroll.max_offset().y;
+            let target = match event.keystroke.key.as_str() {
+                "home" => px(0.),
+                "end" => bottom,
+                "pageup" => y + page,
+                "pagedown" => y - page,
+                "up" => y + px(theme::SPACE_XL),
+                "down" => y - px(theme::SPACE_XL),
+                _ => return,
+            };
+            state
+                .scroll
+                .set_offset(point(px(0.), target.clamp(bottom, px(0.))));
+            cx.stop_propagation();
+            cx.notify();
+        }))
         .child(title)
         .child(div().h(px(1.)).flex_shrink_0().bg(t.divider.color()))
-        .child(body);
+        .child(body)
+        .test_support()
+        .tab_group()
+        .focus_trap("preview-scope", &shell.detail_state.focus);
     Some(
         div()
             .id("preview-backdrop")
@@ -484,6 +544,11 @@ pub fn render_detail_modal(
             .items_center()
             .justify_center()
             .bg(t.preview_scrim().color())
+            .occlude()
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                this.close_detail_panel(window, cx);
+            }))
             .child(panel)
             .into_any_element(),
     )
@@ -530,7 +595,12 @@ fn render_detail_body(
 
     let mut body = v_flex()
         .flex_shrink_0()
-        .child(render_actions(detail, in_compare, exporting, lang, cx))
+        .child(
+            div()
+                .id("preview-actions")
+                .track_focus(&shell.detail_state.actions_focus)
+                .child(render_actions(detail, in_compare, exporting, lang, cx)),
+        )
         .px(px(SPACE_LG))
         .py(px(SPACE_MD))
         .gap(px(SPACE_LG));
@@ -566,12 +636,14 @@ fn render_detail_body(
             detail,
             &all_tags,
             &note_input,
+            &shell.detail_state.note_focus,
             lang,
             cx,
         ));
 
     div()
         .id("detail-panel-scroll")
+        .track_scroll(&shell.detail_state.scroll)
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
@@ -594,6 +666,7 @@ fn resolve_detail_preview_text(shell: &AppShell, detail: &FamilyDetail) -> Strin
 fn render_title(
     family: String,
     localized: Option<String>,
+    lang: LanguagePref,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement + use<> {
     let t = cx.global::<UiTheme>().tokens.opaque();
@@ -601,6 +674,7 @@ fn render_title(
     let ctx_family = family.clone();
     h_flex()
         .id("detail-panel-header")
+        .test_support()
         .flex_shrink_0()
         .px(px(SPACE_LG))
         .py(px(SPACE_MD))
@@ -643,8 +717,9 @@ fn render_title(
                 }),
         )
         .child(
-            div()
-                .id("detail-close-btn")
+            dialog_action("detail-close-btn", t)
+                .aria_label(crate::i18n::pick(lang, "关闭预览", "Close preview"))
+                .test_support()
                 .w(px(26.))
                 .h(px(26.))
                 .flex()
@@ -656,8 +731,8 @@ fn render_title(
                 .text_color(t.muted.color())
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.close_detail_panel(cx);
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.close_detail_panel(window, cx);
                 }))
                 .child("×"),
         )
@@ -683,8 +758,7 @@ fn render_actions(
         .gap(px(SPACE_XS))
         .items_center()
         .child(
-            div()
-                .id("detail-fav-btn")
+            dialog_action("detail-fav-btn", t)
                 .px(px(SPACE_SM))
                 .py(px(2.))
                 .rounded(px(RADIUS_CONTROL))
@@ -728,8 +802,7 @@ fn render_actions(
         let active = detail.is_active();
         let act_family = detail.family.clone();
         actions = actions.child(
-            div()
-                .id("detail-act-toggle")
+            dialog_action("detail-act-toggle", t)
                 .px(px(SPACE_SM))
                 .py(px(2.))
                 .rounded(px(RADIUS_CONTROL))
@@ -769,8 +842,7 @@ fn render_actions(
         if !active {
             let sess_family = detail.family.clone();
             actions = actions.child(
-                div()
-                    .id("detail-session-toggle")
+                dialog_action("detail-session-toggle", t)
                     .px(px(SPACE_SM))
                     .py(px(2.))
                     .rounded(px(RADIUS_CONTROL))
@@ -796,8 +868,7 @@ fn render_actions(
 
     actions = actions
         .child(
-            div()
-                .id("detail-compare-toggle")
+            dialog_action("detail-compare-toggle", t)
                 .px(px(SPACE_SM))
                 .py(px(2.))
                 .rounded(px(RADIUS_CONTROL))
@@ -830,8 +901,8 @@ fn render_actions(
                 }),
         )
         .child(
-            div()
-                .id("detail-export-zip")
+            dialog_action("detail-export-zip", t)
+                .tab_stop(!exporting)
                 .px(px(SPACE_SM))
                 .py(px(2.))
                 .rounded(px(RADIUS_CONTROL))
@@ -858,8 +929,8 @@ fn render_actions(
                 }),
         )
         .child(
-            div()
-                .id("detail-export-dir")
+            dialog_action("detail-export-dir", t)
+                .tab_stop(!exporting)
                 .px(px(SPACE_SM))
                 .py(px(2.))
                 .rounded(px(RADIUS_CONTROL))
@@ -1253,8 +1324,7 @@ fn render_license_section(
         };
         let fam = detail.family.clone();
         overrides = overrides.child(
-            div()
-                .id(("detail-lic-override", ix))
+            dialog_action(("detail-lic-override", ix), t)
                 .px(px(SPACE_SM))
                 .py(px(2.))
                 .rounded(px(RADIUS_CONTROL))
@@ -1344,8 +1414,9 @@ fn render_faces_section(
     let chevron = if expanded { "▾" } else { "▸" };
 
     let mut section = v_flex().gap(px(SPACE_XS)).child(
-        h_flex()
-            .id("detail-faces-toggle")
+        dialog_action("detail-faces-toggle", t)
+            .flex()
+            .aria_expanded(expanded)
             .py(px(2.))
             .items_center()
             .justify_between()
@@ -1406,8 +1477,10 @@ fn render_face_row(
         .map(format_file_size)
         .unwrap_or_else(|| "—".to_owned());
 
-    v_flex()
-        .id(("detail-face-row", idx))
+    dialog_action(("detail-face-row", idx), t)
+        .flex()
+        .flex_col()
+        .aria_selected(selected)
         .px(px(SPACE_SM))
         .py(px(SPACE_XS))
         .gap(px(2.))
@@ -1497,8 +1570,9 @@ fn render_glyph_grid_section(
     let row_count = total_chars.div_ceil(GLYPHS_PER_ROW);
 
     let mut section = v_flex().gap(px(SPACE_XS)).child(
-        h_flex()
-            .id("detail-glyphs-toggle")
+        dialog_action("detail-glyphs-toggle", t)
+            .flex()
+            .aria_expanded(expanded)
             .py(px(2.))
             .items_center()
             .justify_between()
@@ -1646,6 +1720,7 @@ fn render_curation_section(
     detail: &FamilyDetail,
     all_tags: &[TagRecord],
     note_input: &Entity<InputState>,
+    note_focus: &FocusHandle,
     lang: LanguagePref,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
@@ -1675,8 +1750,7 @@ fn render_curation_section(
                 tag.name.clone()
             };
             tag_row = tag_row.child(
-                div()
-                    .id(("detail-tag-toggle", ix))
+                dialog_action(("detail-tag-toggle", ix), t)
                     .px(px(SPACE_SM))
                     .py(px(2.))
                     .rounded_full()
@@ -1732,7 +1806,11 @@ fn render_curation_section(
                 .text_color(t.muted.color())
                 .child(tr(lang, StrKey::DetailNote)),
         )
-        .child(render_note_editor_row(&detail.family, note_input, lang, cx))
+        .child(
+            render_note_editor_row(&detail.family, note_input, lang, cx)
+                .id("preview-note-row")
+                .track_focus(note_focus),
+        )
 }
 
 #[cfg(test)]

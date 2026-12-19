@@ -3,13 +3,16 @@ use std::fs;
 use std::sync::Arc;
 
 use font_core::activator::InMemoryFontActivator;
-use font_core::model::Source;
+use font_core::model::{AppearanceConfig, Source, UiScalePref};
 use font_core::paths::DataRoot;
 use font_core::scanner::ScanSourceDir;
 use font_core::test_fixtures::{TestFontSpec, build_ttf};
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt;
-use gpui_kit::{AppContext, Entity, TestAppContext, VisualTestContext, WindowAppearance, px, size};
+use gpui_kit::{
+    AppContext, Entity, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext,
+    WindowAppearance, point, px, size,
+};
 use tempfile::TempDir;
 use wfm::FontService;
 
@@ -24,6 +27,10 @@ struct Library {
 
 impl Library {
     fn new() -> Self {
+        Self::with_scale(UiScalePref::Standard)
+    }
+
+    fn with_scale(ui_scale: UiScalePref) -> Self {
         let mut cx = TestAppContext::single();
         let exe = std::env::current_exe().unwrap();
         let dir = TempDir::new_in(exe.parent().unwrap()).unwrap();
@@ -52,7 +59,10 @@ impl Library {
             crate::theme::install_with_config(
                 cx,
                 WindowAppearance::Light,
-                &Default::default(),
+                &AppearanceConfig {
+                    ui_scale,
+                    ..Default::default()
+                },
                 &OsFacts {
                     high_contrast: false,
                     transparency_effects: false,
@@ -74,7 +84,9 @@ impl Library {
             shell = Some(view.clone());
             Root::new(view, window, cx)
         });
-        let ui = VisualTestContext::from_window(window.into(), &cx);
+        let mut ui = VisualTestContext::from_window(window.into(), &cx);
+        // Only the in-memory TestPlatform: dispatch focus transitions as in a foreground view.
+        ui.update(|w, _| w.activate_window());
         ui.run_until_parked();
         Self {
             shell: shell.unwrap(),
@@ -108,4 +120,212 @@ fn grid_click_keeps_three_columns_and_navigation_at_the_same_position() {
     assert_eq!(positions(ui), before);
     ui.simulate_keystrokes("down");
     ui.update(|_, cx| assert!(shell.read(cx).is_family_selected("Family 04")));
+}
+
+#[test]
+fn preview_owns_pointer_and_wheel_even_above_a_scrollable_family() {
+    let Library { ui, shell, .. } = &mut Library::new();
+    let card =
+        |ui: &mut VisualTestContext| ui.update(|w, _| w.find(("family-card", 5usize)).bounds());
+    let start = card(ui);
+    let outside = start.center() + point(px(100.), px(0.));
+    let wheel = ScrollEvent {
+        position: outside,
+        delta: ScrollDelta::Pixels(point(px(0.), px(-60.))),
+        ..Default::default()
+    };
+    ui.simulate_event(wheel.clone());
+    ui.run_until_parked();
+    let before = card(ui);
+    assert!(
+        before.origin.y < start.origin.y,
+        "the grid scrolls before opening"
+    );
+    let zoom = ui.update(|w, cx| {
+        w.click(("family-card", 4usize), cx);
+        shell.read(cx).preview_size()
+    });
+    ui.run_until_parked();
+    ui.simulate_event(wheel.clone());
+    ui.simulate_event(ScrollEvent {
+        modifiers: Modifiers {
+            control: true,
+            ..Default::default()
+        },
+        ..wheel
+    });
+    ui.run_until_parked();
+    assert_eq!(
+        card(ui),
+        before,
+        "wheel on the backdrop must not move the grid"
+    );
+    ui.update(|_, cx| assert_eq!(shell.read(cx).preview_size(), zoom));
+    ui.simulate_click(before.center(), Modifiers::default());
+    ui.update(|_, cx| {
+        assert_eq!(
+            shell.read(cx).detail_state.open_family.as_deref(),
+            Some("Family 04")
+        )
+    });
+    ui.simulate_click(outside, Modifiers::default());
+    ui.update(|w, cx| {
+        let app = shell.read(cx);
+        assert!(app.root_focus.is_focused(w));
+        assert!(!app.detail_state.is_open());
+        assert!(app.is_family_selected("Family 04"));
+    });
+    assert_eq!(card(ui), before);
+}
+
+#[test]
+fn keys_belong_to_the_preview_until_focus_returns_to_the_browser() {
+    let Library { ui, shell, .. } = &mut Library::new();
+    ui.update(|w, cx| w.click(("family-card", 1usize), cx));
+    let in_browser =
+        |ui: &mut VisualTestContext| ui.update(|w, cx| shell.read(cx).root_focus.is_focused(w));
+    assert!(!in_browser(ui), "loading must take focus immediately");
+    ui.run_until_parked();
+    for key in [
+        "right",
+        "space",
+        "f",
+        "c",
+        "shift-delete",
+        "delete",
+        "/",
+        "ctrl-k",
+        "shift-/",
+    ] {
+        ui.simulate_keystrokes(key);
+        ui.run_until_parked();
+        ui.update(|_, cx| {
+            let app = shell.read(cx);
+            assert!(app.is_family_selected("Family 01"), "{key}");
+            let family = &app.families()[1];
+            assert_eq!(family.family, "Family 01");
+            assert!(!family.is_active() && !family.favorite && !app.is_in_compare(&family.family));
+            assert!(app.trash_state.pending_confirm.is_none());
+            assert!(!app.command_palette.open && !app.shortcuts_modal_open);
+            assert!(app.detail_state.is_open());
+        });
+    }
+    ui.simulate_keystrokes("escape");
+    assert!(in_browser(ui));
+    ui.simulate_keystrokes("right");
+    ui.update(|_, cx| assert!(shell.read(cx).is_family_selected("Family 02")));
+}
+
+#[test]
+fn minimum_window_can_reach_edit_and_save_a_note_without_moving_close() {
+    let Library { ui, shell, .. } = &mut Library::with_scale(UiScalePref::Large);
+    ui.update(|w, cx| w.click(("family-card", 0usize), cx));
+    ui.run_until_parked();
+    ui.simulate_resize(size(px(640.), px(520.)));
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        w.render_frame(cx);
+        let dialog = w.find("preview-scope").bounds();
+        assert_eq!(dialog.center(), point(px(320.), px(260.)));
+        assert!(dialog.size.width < px(640.) && dialog.size.height < px(520.));
+        let close = w.find("detail-close-btn").bounds();
+        assert!(w.find("preview-note").bounds().origin.y > px(520.));
+        w.press("end", cx);
+        assert!(w.find("preview-note").bounds().bottom() < dialog.bottom());
+        assert_eq!(w.find("detail-close-btn").bounds(), close);
+        w.press("home", cx);
+        assert!(!w.find("preview-note").visible());
+        w.scroll(
+            "preview-scope",
+            ScrollDelta::Pixels(point(px(0.), px(-3000.))),
+            cx,
+        );
+        assert!(w.find("preview-note").visible());
+        assert_eq!(w.find("detail-close-btn").bounds(), close);
+        w.click("preview-note", cx);
+        w.input("a b", cx);
+        w.press("tab", cx);
+        w.press("enter", cx);
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        let app = shell.read(cx);
+        assert_eq!(
+            app.detail_state
+                .detail
+                .as_ref()
+                .unwrap()
+                .curation
+                .note
+                .as_deref(),
+            Some("a b")
+        );
+        assert!(!app.families()[0].is_active());
+        w.click("detail-close-btn", cx);
+        assert!(shell.read(cx).root_focus.is_focused(w));
+    });
+}
+
+#[test]
+fn context_details_and_search_jump_keep_focus_and_escape_on_the_top_layer() {
+    let Library { ui, shell, .. } = &mut Library::new();
+    ui.update(|w, cx| w.right_click(("family-card", 2usize), cx));
+    ui.simulate_keystrokes("end up enter");
+    let preview = |ui: &mut VisualTestContext, family: &str| {
+        ui.update(|w, cx| {
+            let app = shell.read(cx);
+            assert!(app.is_family_selected(family));
+            assert_eq!(w.find("preview-scope").label(), Some(family));
+            assert!(app.detail_state.focus.contains_focused(w, cx));
+        })
+    };
+    preview(ui, "Family 02");
+    ui.update(|w, cx| w.right_click("detail-panel-header", cx));
+    ui.simulate_keystrokes("1 7 escape");
+    ui.update(|_, cx| assert!(shell.read(cx).context_menu.is_some()));
+    ui.simulate_keystrokes("escape");
+    preview(ui, "Family 02");
+    ui.update(|w, cx| w.right_click("detail-panel-header", cx));
+    ui.simulate_keystrokes("1 7 enter");
+    preview(ui, "Family 17");
+    ui.simulate_keystrokes("escape");
+    ui.update(|w, cx| {
+        assert!(shell.read(cx).root_focus.is_focused(w));
+        assert!(w.find(("family-card", 17usize)).visible());
+    });
+}
+
+#[test]
+fn tab_wraps_inside_preview_and_reveals_the_focused_note() {
+    let Library { ui, shell, .. } = &mut Library::new();
+    ui.update(|w, cx| w.click(("family-card", 2usize), cx));
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        w.press("tab", cx);
+        let first = w.focused(cx).unwrap();
+        w.press("shift-tab", cx);
+        assert!(shell.read(cx).detail_state.focus.contains_focused(w, cx));
+        assert!(!first.is_focused(w));
+        w.press("shift-tab", cx);
+        w.input("draft", cx);
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        let app = shell.read(cx);
+        assert_eq!(
+            app.detail_state.note_input.read(cx).value().as_str(),
+            "draft"
+        );
+        assert!(
+            w.find("preview-note").visible(),
+            "note {:?}, active {}",
+            w.find("preview-note").bounds(),
+            w.is_window_active()
+        );
+        w.press("tab", cx);
+        w.press("tab", cx);
+        w.press("enter", cx);
+        assert!(!shell.read(cx).detail_state.is_open());
+        assert!(shell.read(cx).root_focus.is_focused(w));
+    });
 }

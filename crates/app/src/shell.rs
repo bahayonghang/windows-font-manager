@@ -918,6 +918,14 @@ impl AppShell {
         &self.snapshots
     }
 
+    fn browser_or_preview_focus(&self) -> &FocusHandle {
+        if self.detail_state.is_open() {
+            &self.detail_state.focus
+        } else {
+            &self.root_focus
+        }
+    }
+
     pub fn focus_root(&self, window: &mut Window, cx: &mut App) {
         window.focus(&self.root_focus, cx);
     }
@@ -1284,7 +1292,7 @@ impl AppShell {
         let weak_select = cx.entity().downgrade();
         let weak_jump = cx.entity().downgrade();
         let weak_dismiss = cx.entity().downgrade();
-        let return_focus = Some(self.root_focus.clone());
+        let return_focus = Some(self.browser_or_preview_focus().clone());
 
         let menu = cx.new(|cx| {
             ContextMenu::new("family-context-menu", anchor, items, window, cx)
@@ -1645,7 +1653,7 @@ impl AppShell {
         }
         if self.trash_state.pending_confirm.is_some() {
             self.trash_state.pending_confirm = None;
-            window.focus(&self.root_focus, cx);
+            window.focus(self.browser_or_preview_focus(), cx);
             cx.notify();
             return true;
         }
@@ -1670,8 +1678,7 @@ impl AppShell {
             return true;
         }
         if self.detail_state.is_open() {
-            self.close_detail_panel(cx);
-            window.focus(&self.root_focus, cx);
+            self.close_detail_panel(window, cx);
             return true;
         }
         if self.settings_state.open {
@@ -1707,8 +1714,12 @@ impl AppShell {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
 
-        // `Ctrl+K` ALWAYS toggles Command Palette (even inside an Input or Settings).
-        if mods.control && !mods.alt && key.eq_ignore_ascii_case("k") {
+        // Global palette shortcuts must not steal focus from the Family preview.
+        if !self.detail_state.is_open()
+            && mods.control
+            && !mods.alt
+            && key.eq_ignore_ascii_case("k")
+        {
             toggle_command_palette(self, window, cx);
             return true;
         }
@@ -1718,12 +1729,10 @@ impl AppShell {
             return true;
         }
 
-        // Context Menu owns type-to-search & Esc (first clears query, second closes).
-        if let Some(menu) = self.context_menu.clone() {
-            let handled = menu.update(cx, |m, cx| m.handle_key_from_shell(event, window, cx));
-            if handled {
-                return true;
-            }
+        // The focused menu captures its own keys. Its actions update this shell,
+        // so dispatching them here would recursively borrow the same entity.
+        if self.context_menu.is_some() {
+            return false;
         }
 
         // Shortcuts Modal closes on Esc or `?`.
@@ -1761,7 +1770,8 @@ impl AppShell {
         if self.settings_state.open {
             return handle_settings_key_down(self, event, window, cx);
         }
-        if self.command_palette.open
+        if self.detail_state.is_open()
+            || self.command_palette.open
             || self.shortcuts_modal_open
             || self.context_menu.is_some()
             || self.modal_kind.is_some()
@@ -1832,9 +1842,10 @@ impl AppShell {
         open_detail_for_family(self, &family, window, cx);
     }
 
-    pub fn close_detail_panel(&mut self, cx: &mut Context<Self>) {
+    pub fn close_detail_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.detail_state.is_open() {
             self.detail_state.close();
+            self.focus_root(window, cx);
             cx.notify();
         }
     }
@@ -3828,7 +3839,9 @@ impl Render for AppShell {
                 }
             }))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                handle_external_paths_drop(this, paths, cx);
+                if !this.detail_state.is_open() {
+                    handle_external_paths_drop(this, paths, cx);
+                }
             }))
             .child(TitleBar::new().child(title_row))
             .child(

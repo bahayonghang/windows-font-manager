@@ -34,6 +34,19 @@ pub fn restore_focus(return_focus: Option<&FocusHandle>, window: &mut Window, cx
     }
 }
 
+/// GPUI synthesizes clicks for Enter/Space on a focused action. Reserve the
+/// focus border up front so traversing a dialog never shifts its content.
+pub fn dialog_action(id: impl Into<ElementId>, tokens: Tokens) -> Stateful<Div> {
+    let ring = tokens.accent.color();
+    div()
+        .id(id)
+        .role(Role::Button)
+        .tab_index(0)
+        .border_1()
+        .border_color(crate::theme::clear())
+        .focus_visible(move |s| s.border_color(ring))
+}
+
 /// Base opaque, 1 px bordered, shadow-free surface shared by popovers, menus, and dialogs.
 pub fn opaque_panel(id: impl Into<ElementId>, tokens: Tokens) -> Stateful<Div> {
     let solid = tokens.opaque();
@@ -605,7 +618,7 @@ impl ContextMenu {
     }
 
     /// Handle a key event forwarded from the shell's capture phase (e.g. `Esc` layered close).
-    pub fn handle_key_from_shell(
+    fn handle_key(
         &mut self,
         event: &KeyDownEvent,
         window: &mut Window,
@@ -646,17 +659,18 @@ impl ContextMenu {
     }
 
     fn activate(&self, id: &SharedString, window: &mut Window, cx: &mut App) {
+        // Return focus before dispatch: an action can open a new focus scope.
+        self.dismiss(window, cx);
         if let Some(ref cb) = self.on_select {
             cb(id, window, cx);
         }
-        self.dismiss(window, cx);
     }
 
     fn jump_family(&self, family: &str, window: &mut Window, cx: &mut App) {
+        self.dismiss(window, cx);
         if let Some(ref cb) = self.on_jump_family {
             cb(family, window, cx);
         }
-        self.dismiss(window, cx);
     }
 }
 
@@ -912,6 +926,7 @@ impl Render for ContextMenu {
 
         let panel = opaque_panel(self.id.clone(), solid)
             .accessibility_id("context-menu")
+            .occlude()
             .min_w(self.min_width)
             .max_w(px(340.))
             .p(px(SPACE_XS))
@@ -920,8 +935,8 @@ impl Render for ContextMenu {
             .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, window, cx| {
                 this.dismiss(window, cx);
             }))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if this.handle_key_from_shell(event, window, cx) {
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if this.handle_key(event, window, cx) {
                     cx.stop_propagation();
                 }
             }))
