@@ -580,6 +580,7 @@ mod platform {
                 from_resource: true,
             };
         }
+        // SAFETY: fallback to the stock system application icon when resource loading fails.
         let fallback = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default();
         LoadedTrayIcon {
             hicon: fallback,

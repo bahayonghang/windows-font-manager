@@ -781,6 +781,8 @@ pub struct ResolvedTypography {
     pub rem_size_px: f32,
 }
 
+/// Private read-mirror of `UiTheme.typography`, written exclusively inside `install_with_config`
+/// so zero-arg `TypeScale::type_code()` reads the active code font without changing view signatures.
 static ACTIVE_TYPOGRAPHY: LazyLock<RwLock<ResolvedTypography>> = LazyLock::new(|| {
     RwLock::new(resolve_typography_with(
         &AppearanceConfig::default(),

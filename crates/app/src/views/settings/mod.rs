@@ -650,22 +650,34 @@ fn persist_and_apply_appearance(
     mutate: impl FnOnce(&mut font_core::model::AppearanceConfig),
     window: &mut Window,
     cx: &mut Context<AppShell>,
-) {
+) -> bool {
     let (mut next, facts) = {
         let ui = cx.global::<UiTheme>();
         (ui.appearance.clone(), ui.facts)
     };
     mutate(&mut next);
-    if let Some(svc) = shell.service_arc() {
-        if let Err(err) = svc.update_appearance(next.clone()) {
-            shell.set_error(Some(err.to_string()));
-        } else {
-            shell.set_error(None);
+    let mut persisted_ok = true;
+    let applied = if let Some(svc) = shell.service_arc() {
+        match svc.update_appearance(next.clone()) {
+            Ok(normalized) => {
+                shell.set_error(None);
+                normalized
+            }
+            Err(err) => {
+                persisted_ok = false;
+                shell.set_error(Some(err.to_string()));
+                next.normalized()
+            }
         }
+    } else {
+        next.normalized()
+    };
+    if persisted_ok {
+        theme::apply_appearance(window, cx, &applied, &facts);
+        shell.refresh_tray_snapshot(cx);
     }
-    theme::apply_appearance(window, cx, &next, &facts);
-    shell.refresh_tray_snapshot(cx);
     cx.notify();
+    persisted_ok
 }
 
 pub fn set_theme_mode_pref(
@@ -751,7 +763,7 @@ pub fn reset_typography_defaults(
     cx: &mut Context<AppShell>,
 ) {
     let lang = shell.language();
-    persist_and_apply_appearance(
+    if !persist_and_apply_appearance(
         shell,
         |a| {
             a.ui_font_family = None;
@@ -760,7 +772,9 @@ pub fn reset_typography_defaults(
         },
         window,
         cx,
-    );
+    ) {
+        return;
+    }
     shell.set_notice(Some(
         tr(lang, StrKey::SettingsTypographyResetNotice).to_owned(),
     ));
@@ -774,7 +788,9 @@ pub fn save_default_preview_text(
     cx: &mut Context<AppShell>,
 ) {
     let lang = shell.language();
-    persist_and_apply_appearance(shell, |a| a.preview_text = text.clone(), window, cx);
+    if !persist_and_apply_appearance(shell, |a| a.preview_text = text.clone(), window, cx) {
+        return;
+    }
     shell
         .settings_state
         .default_preview_text_input
@@ -816,12 +832,14 @@ pub fn set_default_preview_size(
     cx: &mut Context<AppShell>,
 ) {
     let clamped = clamp_preview_size_px(size_px);
+    if !persist_and_apply_appearance(shell, |a| a.preview_size = clamped, window, cx) {
+        return;
+    }
     shell.settings_state.default_preview_size_draft = clamped;
     shell
         .settings_state
         .default_preview_size_slider
         .update(cx, |state, cx| state.set_value(clamped as f32, window, cx));
-    persist_and_apply_appearance(shell, |a| a.preview_size = clamped, window, cx);
     shell.apply_toolbar_preview_size(clamped, window, cx);
 }
 
@@ -844,7 +862,7 @@ pub fn adopt_toolbar_as_default_preview(
     let lang = shell.language();
     let text = shell.raw_preview_text().to_owned();
     let size = clamp_preview_size_px(shell.preview_size().max(0.0).round() as u32);
-    persist_and_apply_appearance(
+    if !persist_and_apply_appearance(
         shell,
         |a| {
             a.preview_text = text.clone();
@@ -852,7 +870,9 @@ pub fn adopt_toolbar_as_default_preview(
         },
         window,
         cx,
-    );
+    ) {
+        return;
+    }
     shell
         .settings_state
         .default_preview_text_input
@@ -876,7 +896,7 @@ pub fn reset_default_preview(
     cx: &mut Context<AppShell>,
 ) {
     let lang = shell.language();
-    persist_and_apply_appearance(
+    if !persist_and_apply_appearance(
         shell,
         |a| {
             a.preview_text.clear();
@@ -884,7 +904,9 @@ pub fn reset_default_preview(
         },
         window,
         cx,
-    );
+    ) {
+        return;
+    }
     shell
         .settings_state
         .default_preview_text_input
@@ -1916,6 +1938,7 @@ pub fn render_settings_view(
 
     let category_header = v_flex()
         .w_full()
+        .flex_shrink_0()
         .max_w(px(SETTINGS_MAX_CONTENT_WIDTH))
         .pb(px(SPACE_SM))
         .gap(px(SPACE_XS))
@@ -2069,7 +2092,7 @@ pub fn render_settings_font_picker_popover(
         .id("settings-font-picker-scroll")
         .accessibility_id("settings-font-picker-list")
         .w_full()
-        .max_h(px(280.))
+        .max_h(px(220.))
         .overflow_y_scroll()
         .track_scroll(&shell.settings_state.font_picker_scroll)
         .gap(px(2.));

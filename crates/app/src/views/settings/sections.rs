@@ -23,7 +23,10 @@ use crate::i18n::{
     repair_kind_label, theme_mode_label, tr, ui_scale_label,
 };
 use crate::shell::AppShell;
-use crate::theme::{self, RADIUS_CONTROL, SPACE_MD, SPACE_SM, SPACE_XS, TypeScale, UiTheme};
+use crate::theme::{
+    self, RADIUS_CONTROL, SETTINGS_MAX_CONTENT_WIDTH, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL,
+    SPACE_XS, TypeScale, UiTheme,
+};
 use crate::views::settings::index::{
     EXPANDER_AGENT_CLIENTS, EXPANDER_AGENT_POLICY, EXPANDER_AUDIT_LOG, EXPANDER_BACKDROP,
     EXPANDER_DEFAULT_PREVIEW, EXPANDER_HTTP_API, EXPANDER_LIBRARIES, EXPANDER_MCP_CONFIG,
@@ -85,6 +88,8 @@ pub fn render_appearance_section(
     let code_font_missing = ui.typography.code_font_missing.clone();
     let hi = shell.settings_state.highlighted_entry_id;
     let lang = shell.language();
+    let scale_factor = appearance.ui_scale.factor();
+    let wrap_at = |w: f32| should_wrap_card_control(window_width, rail_width, w * scale_factor);
 
     // Card 0 (scroll_index = 1): Theme mode
     let mut theme_pills = h_flex().flex_wrap().gap(px(SPACE_XS)).items_center();
@@ -105,7 +110,7 @@ pub fn render_appearance_section(
         tr(lang, StrKey::SettingsThemeTitle),
         tr(lang, StrKey::SettingsThemeDesc),
         theme_pills.into_any_element(),
-        should_wrap_card_control(window_width, rail_width, 320.0),
+        wrap_at(320.0),
         hi == Some("appearance-theme"),
         t,
     );
@@ -211,7 +216,7 @@ pub fn render_appearance_section(
             tr(lang, StrKey::SettingsReduceMotionTitle),
             tr(lang, StrKey::SettingsReduceMotionDesc),
             motion_badge.into_any_element(),
-            should_wrap_card_control(window_width, rail_width, 140.0),
+            wrap_at(140.0),
             hi == Some("appearance-reduce-motion"),
             t,
         )
@@ -227,7 +232,7 @@ pub fn render_appearance_section(
         backdrop_desc,
         Some(backdrop_pills.into_any_element()),
         shell.settings_state.is_expanded(EXPANDER_BACKDROP),
-        should_wrap_card_control(window_width, rail_width, 220.0),
+        wrap_at(260.0),
         hi == Some("appearance-backdrop"),
         backdrop_children,
         t,
@@ -290,16 +295,24 @@ pub fn render_appearance_section(
         tr(lang, StrKey::SettingsAccentTitle),
         tr(lang, StrKey::SettingsAccentDesc),
         swatches.into_any_element(),
-        should_wrap_card_control(window_width, rail_width, 460.0),
+        wrap_at(460.0),
         hi == Some("appearance-accent-preset"),
         t,
     );
 
     // Card 3 (scroll_index = 4): Typography & Layout expander
+    let ui_font_summary = match ui_font_missing.as_deref() {
+        Some(missing) => fmt_settings_font_missing(lang, missing),
+        None => ui_font_active.clone(),
+    };
+    let code_font_summary = match code_font_missing.as_deref() {
+        Some(missing) => fmt_settings_font_missing(lang, missing),
+        None => code_font_active.clone(),
+    };
     let typography_desc = fmt_settings_typography_desc(
         lang,
-        &ui_font_active,
-        &code_font_active,
+        &ui_font_summary,
+        &code_font_summary,
         appearance.ui_scale,
     );
     let active_picker = shell.settings_state.font_picker_target;
@@ -354,10 +367,18 @@ pub fn render_appearance_section(
             })
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 cx.stop_propagation();
+                let right_pane = (window_width - rail_width).max(0.0);
+                let card_outer =
+                    (right_pane - 2.0 * SPACE_XL).clamp(0.0, SETTINGS_MAX_CONTENT_WIDTH);
+                let anchor_x = if wrap_control {
+                    rail_width + SPACE_XL + 56.0
+                } else {
+                    rail_width + SPACE_XL + card_outer - SPACE_LG
+                };
                 open_font_picker(
                     this,
                     target,
-                    Point::new(ev.position().x, ev.position().y + px(16.)),
+                    Point::new(px(anchor_x), ev.position().y + px(18.)),
                     corner,
                     window,
                     cx,
@@ -401,24 +422,16 @@ pub fn render_appearance_section(
             .into_any_element()
     };
 
-    let ui_wrap = should_wrap_card_control(
-        window_width,
-        rail_width,
-        if ui_font_missing.is_some() {
-            420.0
-        } else {
-            340.0
-        },
-    );
-    let code_wrap = should_wrap_card_control(
-        window_width,
-        rail_width,
-        if code_font_missing.is_some() {
-            420.0
-        } else {
-            340.0
-        },
-    );
+    let ui_wrap = wrap_at(if ui_font_missing.is_some() {
+        420.0
+    } else {
+        340.0
+    });
+    let code_wrap = wrap_at(if code_font_missing.is_some() {
+        420.0
+    } else {
+        340.0
+    });
 
     let ui_font_row = render_expander_child_row(
         "settings-row-ui-font",
@@ -473,7 +486,7 @@ pub fn render_appearance_section(
         tr(lang, StrKey::SettingsUiScaleTitle),
         tr(lang, StrKey::SettingsUiScaleDesc),
         scale_pills.into_any_element(),
-        should_wrap_card_control(window_width, rail_width, 420.0),
+        wrap_at(420.0),
         hi == Some("appearance-ui-scale"),
         t,
     );
@@ -711,7 +724,7 @@ pub fn render_appearance_section(
         tr(lang, StrKey::SettingsPreviewSizeTitle),
         tr(lang, StrKey::SettingsPreviewSizeDesc),
         preview_size_controls.into_any_element(),
-        should_wrap_card_control(window_width, rail_width, 360.0),
+        wrap_at(360.0),
         hi == Some("appearance-preview-size"),
         t,
     );
@@ -744,7 +757,7 @@ pub fn render_appearance_section(
         tr(lang, StrKey::SettingsPreviewSyncTitle),
         tr(lang, StrKey::SettingsPreviewSyncDesc),
         preview_sync_buttons.into_any_element(),
-        should_wrap_card_control(window_width, rail_width, 340.0),
+        wrap_at(340.0),
         hi == Some("appearance-preview-sync"),
         t,
     );

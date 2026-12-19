@@ -353,7 +353,7 @@ define_strings! {
     SettingsTypographyPreviewTitle => ("实时排版预览", "Live Typography Preview"),
     SettingsTypographyPreviewSampleTitle => (
         "字体管理器 · Native Glass 排版预览",
-        "Font Manager · Native Glass Specimen"
+        "Font Manager · Native Glass Typography Preview"
     ),
     SettingsTypographyPreviewSampleBody => (
         "清晰易读的中文与 Latin 正文层次，实时反映当前字体与缩放。",
@@ -375,12 +375,12 @@ define_strings! {
     SettingsDefaultPreviewTitle => ("默认预览", "Default Preview"),
     SettingsPreviewTextTitle => ("默认预览文本", "Default Preview Text"),
     SettingsPreviewTextDesc => (
-        "留空则按字族文种自动选择样张；支持一键填入预设并同步主工具栏",
-        "Leave empty for script-aware per-Family samples; pick a preset to save and sync the toolbar"
+        "留空则按字族文种自动选择默认预览文本；支持一键填入预设并同步主工具栏",
+        "Leave empty for script-aware per-Family default preview text; pick a preset to save and sync the toolbar"
     ),
     SettingsPreviewTextPlaceholder => (
-        "留空则按字族文种自动选择样张…",
-        "Leave empty for script-aware per-Family sample…"
+        "留空则按字族文种自动选择默认预览文本…",
+        "Leave empty for script-aware per-Family default preview text…"
     ),
     SettingsPreviewSizeTitle => ("默认预览字号", "Default Preview Size"),
     SettingsPreviewSizeDesc => (
