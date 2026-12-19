@@ -640,6 +640,42 @@ fn space_uses_the_activation_applied_by_a_collection_or_snapshot_in_compare() {
 }
 
 #[test]
+fn a_filtered_compare_shortcut_cannot_expand_a_primary_name_to_an_alias() {
+    let Library { ui, shell, _dir } = &mut Library::filtered_compare();
+    let svc = ui.update(|_, cx| shell.read(cx).service_arc().unwrap());
+    let alias = TestFontSpec::regular("Other").with_localized_family("Family 00");
+    fs::write(_dir.path().join("fonts/Other.ttf"), build_ttf(&alias)).unwrap();
+    svc.scan().unwrap();
+    assert_eq!(
+        svc.get_family_detail("Other", false)
+            .unwrap()
+            .localized_family
+            .as_deref(),
+        Some("Family 00")
+    );
+    ui.simulate_keystrokes("escape space");
+    ui.run_until_parked();
+    assert!(!svc.get_family_detail("Other", false).unwrap().is_active());
+    assert!(
+        !svc.get_family_detail("Family 00", false)
+            .unwrap()
+            .is_active()
+    );
+    ui.simulate_keystrokes("delete");
+    ui.run_until_parked();
+    assert!(svc.list_trash().unwrap().is_empty());
+    ui.update(|w, cx| {
+        assert!(visible(w, "多个字族使用名称「Family 00」"));
+        w.click("btn-take-partial-snapshot", cx);
+        w.click(("input", shell.read(cx).modal_input.entity_id()), cx);
+        w.input("Ambiguous", cx);
+        w.click("curation-modal-confirm", cx);
+    });
+    ui.run_until_parked();
+    assert!(svc.list_snapshots(false).unwrap().snapshots.is_empty());
+}
+
+#[test]
 fn space_toggles_only_the_selected_compare_column_outside_the_filter() {
     let Library { ui, shell, .. } = &mut Library::filtered_compare();
     ui.simulate_keystrokes("escape");

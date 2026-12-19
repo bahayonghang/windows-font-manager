@@ -978,6 +978,15 @@ pub fn fmt_conflicts_count(lang: LanguagePref, count: usize) -> String {
     }
 }
 
+pub fn fmt_ambiguous_compare_name(lang: LanguagePref, family: &str) -> String {
+    match lang {
+        LanguagePref::ZhCn => format!("多个字族使用名称「{family}」，未执行操作"),
+        LanguagePref::En => {
+            format!("Multiple families use the name \"{family}\". No changes made.")
+        }
+    }
+}
+
 pub fn fmt_missing_family(lang: LanguagePref, family: &str) -> String {
     match lang {
         LanguagePref::ZhCn => format!("目录中已找不到字族「{family}」"),

@@ -1648,6 +1648,13 @@ impl AppShell {
             .collect()
     }
 
+    pub(crate) fn is_filtered_compare_selection(&self, family: &str) -> bool {
+        self.compare_state.active
+            && !self.detail_state.is_open()
+            && self.is_family_selected(family)
+            && !self.families.iter().any(|f| f.family == family)
+    }
+
     pub fn toggle_activation_for_selection(&mut self, cx: &mut Context<Self>) {
         let non_sys: Vec<_> = self
             .selected_targets()
@@ -2268,9 +2275,13 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) {
         let lang = self.language;
+        let check_name = self.is_filtered_compare_selection(&family);
         self.spawn_service_mutation(
             cx,
             move |svc| {
+                if check_name {
+                    crate::views::compare::check_compare_name(svc, &family, lang)?;
+                }
                 let targets = [family];
                 if currently_active {
                     svc.deactivate_fonts(&targets).map(|r| {
@@ -2502,8 +2513,13 @@ impl AppShell {
                     self.close_curation_modal(cx);
                     return;
                 }
-                svc.take_snapshot(&name, Some(&selected), None).map(|r| {
-                    match (lang, r.overwritten) {
+                let check_name = self.is_filtered_compare_selection(&selected[0]);
+                let save = move |svc: &FontService| {
+                    if check_name {
+                        crate::views::compare::check_compare_name(svc, &selected[0], lang)?;
+                    }
+                    let r = svc.take_snapshot(&name, Some(&selected), None)?;
+                    Ok(match (lang, r.overwritten) {
                         (LanguagePref::ZhCn, true) => format!(
                             "已覆盖部分快照「{}」（{} 个字重）",
                             r.snapshot.name, r.snapshot.face_count
@@ -2520,8 +2536,14 @@ impl AppShell {
                             "Saved partial Snapshot \"{}\" ({} face(s))",
                             r.snapshot.name, r.snapshot.face_count
                         ),
-                    }
-                })
+                    })
+                };
+                if check_name {
+                    self.close_curation_modal(cx);
+                    self.spawn_service_mutation(cx, move |svc| save(svc).map(Some), false);
+                    return;
+                }
+                save(svc)
             }
         };
         match res {

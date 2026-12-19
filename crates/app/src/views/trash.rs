@@ -464,10 +464,17 @@ pub fn move_families_to_trash(
         return;
     }
     shell.trash_state.moving_to_trash = true;
+    let check_name = targets.len() == 1 && shell.is_filtered_compare_selection(&targets[0]);
+    let lang = shell.language();
     cx.spawn(async move |this, cx| {
         let res = cx
             .background_executor()
-            .spawn(async move { svc.move_to_trash(&targets) })
+            .spawn(async move {
+                if check_name {
+                    super::compare::check_compare_name(&svc, &targets[0], lang)?;
+                }
+                svc.move_to_trash(&targets)
+            })
             .await;
         let _ = this.update(cx, |shell, cx| {
             shell.trash_state.moving_to_trash = false;
