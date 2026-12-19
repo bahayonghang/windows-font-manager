@@ -1587,6 +1587,38 @@ fn a_background_picker_cannot_consume_the_previews_escape() {
 }
 
 #[test]
+fn escape_dismisses_a_stacked_confirmation_before_the_preview_and_returns_focus() {
+    let Library { ui, shell, .. } = &mut Library::new();
+    // Shift+Delete is intentionally blocked inside the preview. Exercise the
+    // defensive stack with a real browser confirmation and the shared preview
+    // entry, not a new user shortcut. Keep the upper dialog focused.
+    ui.simulate_keystrokes("shift-delete");
+    ui.update(|w, cx| {
+        let confirm = shell.read(cx).trash_state.dialog_focus.clone();
+        assert!(confirm.is_focused(w));
+        shell.update(cx, |app, cx| {
+            app.open_detail_panel("Family 00".into(), w, cx)
+        });
+        w.focus(&confirm, cx);
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        assert!(shell.read(cx).trash_state.dialog_focus.is_focused(w));
+        w.press("escape", cx);
+        let app = shell.read(cx);
+        assert!(app.trash_state.pending_confirm.is_none());
+        assert_eq!(w.find("preview-scope").label(), Some("Family 00"));
+        assert!(app.detail_state.focus.contains_focused(w, cx));
+        assert!(!app.root_focus.is_focused(w));
+        w.press("escape", cx);
+        assert!(w.try_find("preview-scope").is_none());
+        assert!(shell.read(cx).root_focus.is_focused(w));
+    });
+    ui.run_until_parked();
+    ui.update(|_, cx| assert!(shell.read(cx).trash_state.trash_items.is_empty()));
+}
+
+#[test]
 fn keys_belong_to_the_preview_until_focus_returns_to_the_browser() {
     let Library { ui, shell, .. } = &mut Library::new();
     ui.update(|w, cx| w.click(("family-card", 1usize), cx));
