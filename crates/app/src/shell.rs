@@ -973,7 +973,7 @@ impl AppShell {
             }
             InputEvent::PressEnter { .. } => {
                 *slot(self) = next;
-                self.reload_cached(cx);
+                self.reload_for_filter(cx);
                 cx.notify();
             }
             _ => {}
@@ -1270,7 +1270,7 @@ impl AppShell {
             self.leave_compare();
             self.active_collection_filter = None;
             self.active_tag_filter = None;
-            self.reload_cached(cx);
+            self.reload_for_filter(cx);
             self.preview_cache.bump_generation();
             cx.notify();
         }
@@ -2571,7 +2571,7 @@ impl AppShell {
             self.active_collection_filter = Some(collection_name);
             self.nav = Nav::Library;
         }
-        self.reload_cached(cx);
+        self.reload_for_filter(cx);
         self.preview_cache.bump_generation();
         cx.notify();
     }
@@ -2587,7 +2587,7 @@ impl AppShell {
             self.active_tag_filter = Some(tag_name);
             self.nav = Nav::Library;
         }
-        self.reload_cached(cx);
+        self.reload_for_filter(cx);
         self.preview_cache.bump_generation();
         cx.notify();
     }
@@ -2947,14 +2947,14 @@ impl AppShell {
         } else {
             Some(fmt)
         };
-        self.reload_cached(cx);
+        self.reload_for_filter(cx);
         self.preview_cache.bump_generation();
         cx.notify();
     }
 
     pub fn toggle_variable_filter(&mut self, cx: &mut Context<Self>) {
         self.filter_state.variable_only = !self.filter_state.variable_only;
-        self.reload_cached(cx);
+        self.reload_for_filter(cx);
         self.preview_cache.bump_generation();
         cx.notify();
     }
@@ -2970,7 +2970,7 @@ impl AppShell {
         } else {
             Some(script.to_owned())
         };
-        self.reload_cached(cx);
+        self.reload_for_filter(cx);
         self.preview_cache.bump_generation();
         cx.notify();
     }
@@ -2981,7 +2981,7 @@ impl AppShell {
         } else {
             Some(license)
         };
-        self.reload_cached(cx);
+        self.reload_for_filter(cx);
         self.preview_cache.bump_generation();
         cx.notify();
     }
@@ -3000,7 +3000,7 @@ impl AppShell {
             .update(cx, |state, cx| state.set_value("", window, cx));
         self.opentype_feature_input
             .update(cx, |state, cx| state.set_value("", window, cx));
-        self.reload_cached(cx);
+        self.reload_for_filter(cx);
         self.preview_cache.bump_generation();
         cx.notify();
     }
@@ -3223,7 +3223,7 @@ impl AppShell {
             cx.background_executor().timer(INPUT_DEBOUNCE_DELAY).await;
             let _ = this.update(cx, |shell, cx| {
                 if shell.input_debounce.should_fire(token) {
-                    shell.reload_cached(cx);
+                    shell.reload_for_filter(cx);
                 }
             });
         })
@@ -3250,7 +3250,7 @@ impl AppShell {
         self.dismiss_unavailable_preview(missing, window, cx);
     }
 
-    fn reconcile_catalog_targets(&mut self, cat: &LoadedCatalog) {
+    fn reconcile_catalog_targets(&mut self, cat: &LoadedCatalog, filtered: Option<&str>) {
         // Removing a pin also drops its cached detail.
         for name in self.compare_state.families.clone() {
             if !cat.contains_family(&name) {
@@ -3266,9 +3266,19 @@ impl AppShell {
             }
             return;
         }
-        // Keep intentional deselection across refreshes. Only a newly
-        // populated browser needs an initial cursor.
-        let initialize = self.families.is_empty() && !self.compare_state.active;
+        // Only a user filter can transfer a still-existing, unchanged single
+        // selection. A mutation, removed column or dismissed jump never can.
+        if let Some(name) = filtered
+            && self.filter_selection() == Some(name)
+            && cat.contains_family(name)
+            && !cat.families.iter().any(|f| f.family == name)
+            && let Some(first) = cat.families.first()
+        {
+            self.select_only(&first.family);
+            return;
+        }
+        // An empty filtered view is not a cold start.
+        let initialize = self.cached_search_candidates.is_empty() && !self.compare_state.active;
         if initialize || self.selected_family.is_some() || !self.selected_families.is_empty() {
             reconcile_family_selection(
                 &cat.families,
@@ -3279,7 +3289,29 @@ impl AppShell {
         }
     }
 
+    fn filter_selection(&self) -> Option<&str> {
+        if self.compare_state.active
+            || self.selection_from_compare
+            || self.detail_state.is_open()
+            || self.pending_jump.is_some()
+            || self.trash_state.moving_to_trash
+            || self.pending_trash.is_some()
+            || self.selected_families.len() != 1
+        {
+            return None;
+        }
+        self.primary_selection().map(String::as_str)
+    }
+
+    fn reload_for_filter(&mut self, cx: &mut Context<Self>) {
+        self.reload_catalog(self.filter_selection().map(str::to_owned), cx);
+    }
+
     pub(crate) fn reload_cached(&mut self, cx: &mut Context<Self>) {
+        self.reload_catalog(None, cx);
+    }
+
+    fn reload_catalog(&mut self, filtered: Option<String>, cx: &mut Context<Self>) {
         self.input_debounce.cancel_pending();
         let Some(svc) = self.service.clone() else {
             return;
@@ -3292,6 +3324,7 @@ impl AppShell {
         let tag_filter = self.active_tag_filter.clone();
 
         let requested_by = self.feedback_owner();
+        let session = self.detail_state.session;
         self.detail_state.invalidate_load();
 
         cx.spawn(async move |this, cx| {
@@ -3329,7 +3362,10 @@ impl AppShell {
                 }
                 match outcome {
                     Ok(cat) => {
-                        shell.reconcile_catalog_targets(&cat);
+                        let filtered = filtered
+                            .as_deref()
+                            .filter(|_| shell.detail_state.session == session);
+                        shell.reconcile_catalog_targets(&cat, filtered);
                         shell
                             .trash_state
                             .apply_loaded(Some(cat.trash_items), libraries);

@@ -79,7 +79,7 @@ pub struct TrashAndLibraryState {
     pub pending_confirm: Option<TrashConfirmAction>,
     pub dialog_focus: FocusHandle,
     pub importing: bool,
-    moving_to_trash: bool,
+    pub(crate) moving_to_trash: bool,
     watch_manager: LibraryWatchManager,
     watch_signal: Arc<WatchSignal>,
 }

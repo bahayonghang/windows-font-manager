@@ -339,6 +339,35 @@ fn dragging_and_independent_controls_do_not_dispatch_a_family_click() {
 }
 
 #[test]
+fn search_defaults_to_the_first_match_only_for_a_filtered_single_selection() {
+    for deselect in [false, true] {
+        let Library { ui, shell, .. } = &mut Library::new();
+        ui.update(|w, cx| {
+            assert!(shell.read(cx).is_family_selected("Family 00"));
+            if deselect {
+                w.click_with_modifiers(
+                    ("family-card", 0usize),
+                    Modifiers {
+                        control: true,
+                        ..Default::default()
+                    },
+                    cx,
+                );
+            }
+            w.press("/", cx);
+            w.input("Family 1", cx);
+            w.press("enter", cx);
+        });
+        ui.run_until_parked();
+        ui.update(|_, cx| {
+            let app = shell.read(cx);
+            assert_eq!(app.families()[0].family, "Family 10");
+            assert_eq!(app.is_family_selected("Family 10"), !deselect);
+        });
+    }
+}
+
+#[test]
 fn ctrl_deselection_leaves_a_range_anchor_not_a_shortcut_target() {
     let Library { ui, shell, .. } = &mut Library::new();
     ui.update(|w, cx| {
