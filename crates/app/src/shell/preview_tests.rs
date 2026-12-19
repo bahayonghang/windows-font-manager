@@ -1664,6 +1664,57 @@ fn unreadable_catalog(dir: &TempDir) -> Arc<FontService> {
 }
 
 #[test]
+fn failed_catalog_after_trash_releases_only_a_preview_with_a_moved_file() {
+    for affected in [true, false] {
+        let Library { ui, shell, _dir } = &mut Library::new();
+        let card = ("family-card", 1usize);
+        ui.update(|w, cx| w.click(card, cx));
+        ui.run_until_parked();
+        let original = ui.update(|w, cx| {
+            assert!(w.find("detail-fav-btn").visible());
+            if affected {
+                request_preview_trash(w, cx);
+            } else {
+                shell.update(cx, |app, cx| {
+                    crate::views::trash::move_families_to_trash(app, vec!["Family 00".into()], cx)
+                });
+            }
+            // The move uses the original service; only the follow-up read fails.
+            shell.update(cx, |app, _| {
+                app.service.replace(unreadable_catalog(_dir)).unwrap()
+            })
+        });
+        while !ui.update(|_, cx| shell.read(cx).catalog_coord.is_loading()) {
+            assert!(ui.dispatcher.tick(false));
+        }
+        assert_eq!(original.list_trash().unwrap().len(), 1);
+        ui.update(|w, cx| {
+            w.render_frame(cx);
+            assert_eq!(w.try_find("detail-fav-btn").is_none(), affected);
+            if affected {
+                w.right_click("detail-panel-header", cx);
+                assert!(w.try_find_by_label("移入回收站").is_none());
+            }
+        });
+        ui.run_until_parked();
+        ui.update(|w, cx| {
+            assert_eq!(w.try_find("preview-scope").is_none(), affected);
+            if affected {
+                assert!(w.try_find("detail-fav-btn").is_none());
+                assert!(!shell.read(cx).is_family_selected("Family 01"));
+                assert!(visible(w, "已将 1 个字体文件移入回收站"));
+            } else {
+                assert_eq!(w.find("preview-scope").label(), Some("Family 01"));
+                assert!(w.find("detail-fav-btn").visible());
+                w.press("escape", cx);
+            }
+            assert!(shell.read(cx).root_focus.is_focused(w));
+            assert!(visible(w, "no such table"));
+        });
+    }
+}
+
+#[test]
 fn failed_preview_reread_keeps_the_browser_trash_error_visible() {
     let Library { ui, shell, _dir } = &mut Library::new();
     fs::remove_file(_dir.path().join("fonts/Family 00.ttf")).unwrap();

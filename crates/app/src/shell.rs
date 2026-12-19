@@ -3300,7 +3300,16 @@ impl AppShell {
         let missing = match catalog {
             Some(cat) if cat.contains_family(&open) => return refresh_open_detail(self, cx),
             Some(_) if !moved => Some(fmt_missing_family(self.language, &open)),
-            // A failed read is not evidence that a loaded Family disappeared.
+            // A failed catalog read leaves the old rows in place. A confirmed
+            // move still invalidates the preview and its shortcut target.
+            None if moved => {
+                self.clear_selection();
+                None
+            }
+            None if trash.is_some() && self.detail_state.detail.is_some() => {
+                self.detail_state.loading = false;
+                return;
+            }
             None if !self.detail_state.loading => return,
             _ => None,
         };

@@ -56,6 +56,8 @@ pub enum DetailApplyOutcome {
 pub struct DetailLoadCoordinator {
     pub open_family: Option<String>,
     pub detail: Option<FamilyDetail>,
+    // Retain Face identity and the draft for a partial move, never its controls.
+    pub moved_file: bool,
     pub loading: bool,
     pub generation: u64,
     pub selected_face_idx: usize,
@@ -76,6 +78,7 @@ impl DetailLoadCoordinator {
         self.open_family = Some(family.to_owned());
         self.loading = true;
         if switching_family {
+            self.moved_file = false;
             self.detail = None;
             self.selected_face_idx = 0;
         }
@@ -91,6 +94,7 @@ impl DetailLoadCoordinator {
     pub fn close(&mut self) {
         self.invalidate_load();
         self.open_family = None;
+        self.moved_file = false;
         self.detail = None;
         self.loading = false;
     }
@@ -123,6 +127,7 @@ impl DetailLoadCoordinator {
                     .and_then(|face| position(&face.id))
                     .or_else(|| detail.sample_face_id().and_then(position))
                     .unwrap_or(0);
+                self.moved_file = false;
                 self.open_family = Some(detail.family.clone());
                 self.detail = Some(detail);
                 DetailApplyOutcome::Applied { note_to_sync }
@@ -262,7 +267,8 @@ fn load_detail(shell: &mut AppShell, family: &str, cx: &mut Context<AppShell>) {
     cx.notify();
     // A still-visible card may have lost its last Face in a just-moved TTC.
     // The pending catalog will resume or dismiss this preview.
-    if shell.pending_trash.is_some() {
+    if let Some(trash) = &shell.pending_trash {
+        shell.detail_state.moved_file = trash.moved_families.contains(family);
         return;
     }
     let target_family = family.to_owned();
@@ -443,7 +449,12 @@ pub fn render_detail_modal(
     let width = (f32::from(viewport.width) - 2.0 * theme::SPACE_XL).min(theme::PREVIEW_MAX_WIDTH);
     let height =
         (f32::from(viewport.height) - 2.0 * theme::SPACE_XL).min(theme::PREVIEW_MAX_HEIGHT);
-    let detail = shell.detail_state.detail.clone();
+    let detail = shell
+        .detail_state
+        .detail
+        .as_ref()
+        .filter(|_| !shell.detail_state.moved_file)
+        .cloned();
     let title = render_title(
         family.clone(),
         detail.as_ref().and_then(|d| d.localized_family.clone()),
@@ -707,7 +718,9 @@ fn render_title(
             MouseButton::Right,
             cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
-                this.open_family_context_menu(ctx_family.clone(), ev.position, window, cx);
+                if !this.detail_state.moved_file {
+                    this.open_family_context_menu(ctx_family.clone(), ev.position, window, cx);
+                }
             }),
         )
         .items_center()

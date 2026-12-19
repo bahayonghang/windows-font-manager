@@ -476,7 +476,7 @@ pub fn move_families_to_trash(
                 svc.move_to_trash(&targets)
             })
             .await;
-        let _ = this.update(cx, |shell, cx| {
+        let _ = this.update_in(cx, |shell, window, cx| {
             shell.trash_state.moving_to_trash = false;
             let lang = shell.language();
             match res {
@@ -506,8 +506,19 @@ pub fn move_families_to_trash(
                             m
                         }
                     };
+                    let moved_families = shell.families_in_moved_files(&res.moved);
+                    if shell
+                        .detail_state
+                        .open_family
+                        .as_ref()
+                        .is_some_and(|name| moved_families.contains(name))
+                    {
+                        shell.detail_state.moved_file = true;
+                        shell.close_context_menu(cx);
+                        window.focus(&shell.detail_state.focus, cx);
+                    }
                     shell.pending_trash = Some(TrashFeedback {
-                        moved_families: shell.families_in_moved_files(&res.moved),
+                        moved_families,
                         owner,
                         notice: (!res.moved.is_empty() || res.errors.is_empty()).then_some(msg),
                         error: (!res.errors.is_empty()).then(|| res.errors.join("\n")),
