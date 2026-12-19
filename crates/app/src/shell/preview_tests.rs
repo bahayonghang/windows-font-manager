@@ -872,6 +872,99 @@ fn closing_a_loading_family_and_refreshing_the_next_only_shows_the_next_note() {
 }
 
 #[test]
+fn late_specimen_bitmap_cannot_replace_the_next_familys_painted_face() {
+    use crate::preview_cache::{
+        PreviewCache, PreviewLookup, PreviewRequest, ink_channels_from_tint,
+    };
+
+    let Library { ui, shell, _dir } = &mut Library::new();
+    let fonts = _dir.path().join("fonts");
+    for name in ["Family 00.ttf", "Family 01.ttf"] {
+        fs::remove_file(fonts.join(name)).unwrap();
+    }
+    fs::write(
+        fonts.join("pair.ttc"),
+        build_ttc(&[
+            TestFontSpec::regular("Family 00").with_glyph_variant(0),
+            TestFontSpec::regular("Family 01").with_glyph_variant(1),
+        ]),
+    )
+    .unwrap();
+    ui.update(|w, cx| {
+        shell.update(cx, |app, cx| {
+            app.service_arc().unwrap().scan().unwrap();
+            app.apply_toolbar_preview_text("Abc".into(), w, cx);
+            app.reload_cached(cx);
+        });
+    });
+    ui.run_until_parked();
+
+    // The desktop completion pump is disabled on TestPlatform. Give these two
+    // real raster jobs a dedicated queue so grid jobs cannot affect delivery order.
+    let (mut workers, done) = PreviewCache::new(1024 * 1024);
+    let mut open = |index: usize| {
+        ui.update(|w, cx| w.click(("card-info", index), cx));
+        ui.run_until_parked();
+        let req = ui.update(|w, cx| PreviewRequest {
+            face_id: shell.read(cx).families()[index].sample_face_id.clone(),
+            text: "Abc".into(),
+            size_px: 28.,
+            dpi_scale: w.scale_factor(),
+            ink_channels: ink_channels_from_tint(cx.global::<UiTheme>().tokens.ink),
+            max_width_px: 898, // Specimen line inside the 980 px dialog at this viewport.
+            max_lines: 2,
+        });
+        assert!(matches!(
+            workers.request_or_get(req.clone()),
+            PreviewLookup::Loading
+        ));
+        let batch = done.wait_drain_blocking().unwrap();
+        if index == 0 {
+            ui.simulate_keystrokes("escape");
+        }
+        (req, batch)
+    };
+    let (a, late) = open(0);
+    let (b, first) = open(1);
+    assert_eq!(a.face_id.path, b.face_id.path);
+    assert_ne!(a.face_id.index, b.face_id.index);
+    let deliver = |ui: &mut VisualTestContext, request, batch| {
+        ui.update(|w, cx| {
+            let image = shell.update(cx, |app, cx| {
+                let cache = app.preview_cache_mut();
+                cache.ingest_completed(batch);
+                let PreviewLookup::Ready(bitmap) = cache.request_or_get(request) else {
+                    panic!("worker did not deliver a specimen");
+                };
+                cx.notify();
+                bitmap.image
+            });
+            w.render_frame(cx);
+            image
+        })
+    };
+    let next = deliver(ui, b.clone(), first);
+    ui.update(|w, _| assert!(w.has_image_atlas_entry(&next)));
+    let previous = deliver(ui, a, late);
+    assert_ne!(previous.as_bytes(0).unwrap(), next.as_bytes(0).unwrap());
+    ui.update(|w, cx| {
+        assert_eq!(w.find("preview-scope").label(), Some("Family 01"));
+        assert!(w.has_image_atlas_entry(&next));
+        assert!(!w.has_image_atlas_entry(&previous));
+        shell.update(cx, |app, _| {
+            let PreviewLookup::Ready(line) = app.preview_cache_mut().request_or_get(b) else {
+                panic!("B's specimen was lost");
+            };
+            assert_eq!(line.image.as_bytes(0).unwrap(), next.as_bytes(0).unwrap());
+        });
+        w.press("escape", cx);
+        w.click(("card-info", 0usize), cx);
+    });
+    ui.run_until_parked();
+    ui.update(|w, _| assert!(w.has_image_atlas_entry(&previous)));
+}
+
+#[test]
 fn overlapping_delete_cannot_replace_the_first_trash_failure() {
     for during_refresh in [false, true] {
         let Library { ui, shell, _dir } = &mut Library::new();
