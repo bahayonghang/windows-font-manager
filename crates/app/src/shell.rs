@@ -1936,7 +1936,12 @@ impl AppShell {
             self.last_notice = self.detail_state.notice.take();
             self.last_error = Some(error);
         } else if let Some(error) = load_error {
-            self.last_error = Some(error);
+            if self.last_error.is_some() {
+                // Keep the browser's file error when a later detail read fails.
+                self.catalog_error = Some(error);
+            } else {
+                self.last_error = Some(error);
+            }
         }
         self.close_detail_panel(window, cx);
     }

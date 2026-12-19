@@ -1257,6 +1257,42 @@ fn unreadable_catalog(dir: &TempDir) -> Arc<FontService> {
 }
 
 #[test]
+fn failed_preview_reread_keeps_the_browser_trash_error_visible() {
+    let Library { ui, shell, _dir } = &mut Library::new();
+    fs::remove_file(_dir.path().join("fonts/Family 00.ttf")).unwrap();
+    ui.simulate_keystrokes("delete");
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        assert!(visible(w, "Family 00.ttf"));
+        w.click(("family-card", 1usize), cx);
+    });
+    ui.run_until_parked();
+    let original = ui.update(|w, cx| {
+        assert_eq!(w.find("preview-scope").label(), Some("Family 01"));
+        shell.update(cx, |app, cx| {
+            // The catalog refresh uses the original service; only the detail reread fails.
+            app.reload_cached(cx);
+            app.service.replace(unreadable_catalog(_dir)).unwrap()
+        })
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        assert!(shell.read(cx).root_focus.is_focused(w));
+        assert!(visible(w, "no such table"));
+        assert!(visible(w, "Family 00.ttf"));
+        shell.update(cx, |app, cx| {
+            app.service = Some(original);
+            app.reload_cached(cx);
+        });
+    });
+    ui.run_until_parked();
+    ui.update(|w, _| {
+        assert!(!visible(w, "no such table"));
+        assert!(visible(w, "Family 00.ttf"));
+    });
+}
+
+#[test]
 fn catalog_retry_clears_only_the_read_error_not_the_failed_trash_operation() {
     let Library { ui, shell, _dir } = &mut Library::new();
     fs::remove_file(_dir.path().join("fonts/Family 00.ttf")).unwrap();
