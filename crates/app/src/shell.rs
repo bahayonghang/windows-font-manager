@@ -325,6 +325,19 @@ impl CatalogLoadCoordinator {
     }
 }
 
+/// A preview session survives detail refreshes, but not closing and reopening.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FeedbackOwner {
+    Browser,
+    Preview(u64),
+}
+
+pub(crate) struct TrashFeedback {
+    pub owner: FeedbackOwner,
+    pub notice: String,
+    pub error: Option<String>,
+}
+
 pub struct AppShell {
     nav: Nav,
     view_mode: ViewMode,
@@ -379,7 +392,9 @@ pub struct AppShell {
     scan_progress: Option<font_core::scanner::ScanProgress>,
     last_notice: Option<String>,
     last_error: Option<String>,
+    catalog_error: Option<String>,
     pub(crate) trash_state: TrashAndLibraryState,
+    pub(crate) pending_trash: Option<TrashFeedback>,
     pub(crate) detail_state: DetailPanelState,
     pub(crate) specimen_state: SpecimenWallState,
     pub(crate) compare_state: CompareState,
@@ -744,7 +759,9 @@ impl AppShell {
             scan_progress: None,
             last_notice: None,
             last_error,
+            catalog_error: None,
             trash_state,
+            pending_trash: None,
             detail_state,
             specimen_state,
             compare_state,
@@ -1897,12 +1914,6 @@ impl AppShell {
     pub fn close_detail_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.detail_state.is_open() {
             self.pending_jump_family = None;
-            if self.detail_state.awaiting_trash_catalog {
-                // The batch may also have failed on another Family. Keep its
-                // result visible when the deleted target's preview goes away.
-                self.last_notice = self.detail_state.notice.take();
-                self.last_error = self.detail_state.error.take();
-            }
             self.detail_state.close();
             self.release_hidden_selection();
             self.focus_root(window, cx);
@@ -2008,7 +2019,6 @@ impl AppShell {
         let message = match self.compare_state.toggle_family(family.clone()) {
             CompareToggleOutcome::Added => {
                 let count = self.compare_state.count();
-                self.set_error(None);
                 match lang {
                     LanguagePref::ZhCn => {
                         format!("已将「{family}」加入对比（{count}/{MAX_COMPARE_FAMILIES}）")
@@ -2020,7 +2030,6 @@ impl AppShell {
             }
             CompareToggleOutcome::Removed => {
                 self.release_hidden_selection();
-                self.set_error(None);
                 match lang {
                     LanguagePref::ZhCn => format!("已将「{family}」移出对比"),
                     LanguagePref::En => format!("Removed \"{family}\" from Compare"),
@@ -2035,7 +2044,7 @@ impl AppShell {
                 ),
             },
         };
-        self.set_notice(Some(message));
+        self.report_feedback(self.feedback_owner(), Some(message), None);
         cx.notify();
     }
 
@@ -2124,6 +2133,7 @@ impl AppShell {
         let Some(svc) = self.service.clone() else {
             return;
         };
+        let owner = self.feedback_owner();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -2133,18 +2143,15 @@ impl AppShell {
                 match res {
                     Ok(notice) => {
                         if notice.is_some() {
-                            shell.set_notice(notice);
+                            shell.report_feedback(owner, notice, None);
                         }
-                        shell.set_error(None);
                         shell.compare_state.invalidate_cache();
                         shell.reload_cached(cx);
                         if refresh_tray {
                             shell.refresh_tray_snapshot(cx);
                         }
                     }
-                    Err(err) => {
-                        shell.set_error(Some(err.to_string()));
-                    }
+                    Err(err) => shell.report_feedback(owner, None, Some(err.to_string())),
                 }
                 cx.notify();
             });
@@ -2933,22 +2940,38 @@ impl AppShell {
         self.service.clone()
     }
 
-    // Feedback belongs to the foreground surface. Leave existing browser
-    // banners in place so even a long error cannot move the virtual list.
-    pub(crate) fn set_notice(&mut self, msg: Option<String>) {
+    pub(crate) fn feedback_owner(&self) -> FeedbackOwner {
         if self.detail_state.is_open() {
-            self.detail_state.notice = msg;
+            FeedbackOwner::Preview(self.detail_state.session)
         } else {
-            self.last_notice = msg;
+            FeedbackOwner::Browser
         }
     }
 
-    pub(crate) fn set_error(&mut self, msg: Option<String>) {
-        if self.detail_state.is_open() {
-            self.detail_state.error = msg;
+    // A completed operation still matters after dismissal, but belongs to
+    // the browser then, never to a later preview (even of the same Family).
+    pub(crate) fn report_feedback(
+        &mut self,
+        owner: FeedbackOwner,
+        notice: Option<String>,
+        error: Option<String>,
+    ) {
+        if owner != FeedbackOwner::Browser && owner == self.feedback_owner() {
+            self.detail_state.notice = notice;
+            self.detail_state.error = error;
         } else {
-            self.last_error = msg;
+            self.last_notice = notice;
+            self.last_error = error;
         }
+    }
+
+    // Browser-only actions (Settings, Library, Trash view) never target a preview.
+    pub(crate) fn set_notice(&mut self, msg: Option<String>) {
+        self.last_notice = msg;
+    }
+
+    pub(crate) fn set_error(&mut self, msg: Option<String>) {
+        self.last_error = msg;
     }
 
     pub(crate) fn last_notice(&self) -> Option<&str> {
@@ -2963,7 +2986,7 @@ impl AppShell {
         if self.detail_state.is_open() {
             self.detail_state.error.as_deref()
         } else {
-            self.last_error.as_deref()
+            self.last_error.as_deref().or(self.catalog_error.as_deref())
         }
     }
 
@@ -3113,8 +3136,10 @@ impl AppShell {
         // Only the unfiltered catalog distinguishes a deleted Family from one
         // outside the current search. Removing a pin also drops its cached detail.
         let exists = |name: &str| cat.jump_candidates.iter().any(|f| f.family == name);
-        if self.detail_state.awaiting_trash_catalog {
-            if self.detail_state.open_family.as_deref().is_some_and(exists) {
+        if self.pending_trash.is_some()
+            && let Some(open) = &self.detail_state.open_family
+        {
+            if exists(open) {
                 refresh_open_detail(self, cx);
             } else {
                 self.close_context_menu(cx);
@@ -3160,11 +3185,9 @@ impl AppShell {
         let col_filter = self.active_collection_filter.clone();
         let tag_filter = self.active_tag_filter.clone();
 
-        if !self.detail_state.awaiting_trash_catalog {
+        if self.pending_trash.is_none() {
             refresh_open_detail(self, cx);
         }
-        let preview_generation = self.detail_state.generation;
-        let previous_error = self.last_error().map(str::to_owned);
 
         cx.spawn(async move |this, cx| {
             let (cat_res, libraries) = cx
@@ -3214,24 +3237,19 @@ impl AppShell {
                         {
                             shell.scroll_to_family_index(idx);
                         }
-                        // A successful read resolves only a pre-existing error,
-                        // never a concurrent preview failure or Trash warning.
-                        if shell.detail_state.generation == preview_generation
-                            && shell.last_error() == previous_error.as_deref()
-                        {
-                            shell.set_error(None);
-                        }
+                        shell.catalog_error = None;
                     }
                     Err(err) => {
                         shell.trash_state.apply_loaded(None, libraries);
-                        if shell.detail_state.awaiting_trash_catalog {
+                        if shell.pending_trash.is_some() && shell.detail_state.is_open() {
                             shell.close_context_menu(cx);
                             shell.close_detail_panel(window, cx);
-                            shell.last_error.get_or_insert(err);
-                        } else {
-                            shell.set_error(Some(err));
                         }
+                        shell.catalog_error = Some(err);
                     }
+                }
+                if let Some(result) = shell.pending_trash.take() {
+                    shell.report_feedback(result.owner, Some(result.notice), result.error);
                 }
                 shell.refresh_tray_snapshot(cx);
                 shell.preview_cache.bump_generation();
@@ -3324,7 +3342,7 @@ impl AppShell {
                                 shell.refresh_tray_snapshot(cx);
                             }
                             Err(err) => {
-                                shell.last_error = Some(err);
+                                shell.catalog_error = Some(err);
                             }
                         }
                     }
@@ -4024,17 +4042,17 @@ impl Render for AppShell {
                                         .child(note),
                                 )
                             })
-                            .when_some(self.last_error.clone(), |el, err| {
-                                let message = SharedString::from(fmt_error_banner(lang, &err));
-                                el.child(
+                            .children(self.last_error.iter().chain(&self.catalog_error).map(
+                                |err| {
+                                    let message = SharedString::from(fmt_error_banner(lang, err));
                                     div()
                                         .px(px(SPACE_XL))
                                         .pb(px(SPACE_SM))
                                         .type_meta()
                                         .text_color(t.danger.color())
-                                        .child(message.clone().test_text(message)),
-                                )
-                            })
+                                        .child(message.clone().test_text(message))
+                                },
+                            ))
                             .child(div().h(px(1.)).bg(t.divider.color()))
                             .child(
                                 h_flex()

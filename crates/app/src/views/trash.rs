@@ -18,7 +18,7 @@ use crate::i18n::{
     fmt_trash_confirm_move_body, fmt_trash_summary, tr,
 };
 use crate::overlays::ConfirmDialog;
-use crate::shell::AppShell;
+use crate::shell::{AppShell, FeedbackOwner, TrashFeedback};
 use crate::theme::{self, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, TypeScale, UiTheme};
 
 /// Confirmation state for destructive **Trash** actions.
@@ -260,10 +260,8 @@ pub fn start_import_paths(shell: &mut AppShell, paths: Vec<PathBuf>, cx: &mut Co
 
     let lang = shell.language();
     shell.trash_state.importing = true;
-    shell.set_notice(Some(
-        crate::i18n::pick(lang, "正在导入字体文件…", "Importing font files…").to_owned(),
-    ));
-    shell.set_error(None);
+    let progress = crate::i18n::pick(lang, "正在导入字体文件…", "Importing font files…");
+    shell.report_feedback(FeedbackOwner::Browser, Some(progress.to_owned()), None);
     cx.notify();
 
     cx.spawn(async move |this, cx| {
@@ -276,16 +274,13 @@ pub fn start_import_paths(shell: &mut AppShell, paths: Vec<PathBuf>, cx: &mut Co
             shell.trash_state.importing = false;
             match res {
                 Ok(outcome) => {
-                    shell.set_notice(Some(summarize_import_result_for_lang(
-                        &outcome,
-                        shell.language(),
-                    )));
-                    shell.set_error(None);
+                    let msg = summarize_import_result_for_lang(&outcome, shell.language());
+                    shell.report_feedback(FeedbackOwner::Browser, Some(msg), None);
                     shell.reload_cached(cx);
                     shell.bump_preview_generation();
                 }
                 Err(err) => {
-                    shell.set_error(Some(err.to_string()));
+                    shell.report_feedback(FeedbackOwner::Browser, None, Some(err.to_string()))
                 }
             }
             cx.notify();
@@ -454,6 +449,7 @@ pub fn move_families_to_trash(
     if targets.is_empty() {
         return;
     }
+    let owner = shell.feedback_owner();
     cx.spawn(async move |this, cx| {
         let res = cx
             .background_executor()
@@ -465,11 +461,6 @@ pub fn move_families_to_trash(
                 Ok(res) => {
                     for item in &res.moved {
                         shell.evict_preview_path(&item.original_path);
-                    }
-                    if let Some(open) = &shell.detail_state.open_family
-                        && res.moved.iter().any(|item| &item.family_name == open)
-                    {
-                        shell.detail_state.wait_for_trash_catalog();
                     }
                     let msg = match lang {
                         LanguagePref::ZhCn => {
@@ -493,20 +484,26 @@ pub fn move_families_to_trash(
                             m
                         }
                     };
-                    shell.set_notice(
-                        (!res.moved.is_empty() || res.errors.is_empty()).then_some(msg),
-                    );
-                    shell.set_error(None);
+                    let error = res.errors.into_iter().next();
+                    if let Some(open) = &shell.detail_state.open_family
+                        && res.moved.iter().any(|item| &item.family_name == open)
+                    {
+                        shell.detail_state.invalidate_load();
+                        shell.pending_trash = Some(TrashFeedback {
+                            owner,
+                            notice: msg,
+                            error,
+                        });
+                    } else {
+                        let notice = (!res.moved.is_empty() || error.is_none()).then_some(msg);
+                        shell.report_feedback(owner, notice, error);
+                    }
                     shell.specimen_state.invalidate_face_cache();
                     shell.compare_state.invalidate_cache();
                     shell.reload_cached(cx);
-                    // The service also reports per-file failures in an Ok result.
-                    shell.set_error(res.errors.into_iter().next());
                     shell.bump_preview_generation();
                 }
-                Err(err) => {
-                    shell.set_error(Some(err.to_string()));
-                }
+                Err(err) => shell.report_feedback(owner, None, Some(err.to_string())),
             }
             cx.notify();
         });

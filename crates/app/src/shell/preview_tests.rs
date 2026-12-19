@@ -775,15 +775,18 @@ fn moving_a_preview_to_trash_dismisses_only_that_family_without_a_load_error() {
             let app = shell.read(cx);
             let moved = &app.trash_state.trash_items;
             assert!(moved.iter().any(|i| i.family_name == family));
-            assert!(app.last_notice().is_some());
             assert_eq!(app.last_error(), None);
             if switch {
                 assert_eq!(w.find("preview-scope").label(), Some("Family 00"));
                 assert!(app.detail_state.focus.contains_focused(w, cx));
-            } else {
-                assert!(!app.detail_state.is_open());
-                assert!(app.root_focus.is_focused(w));
+                assert_eq!(app.last_notice(), None);
+                w.press("escape", cx);
             }
+            let browser = shell.read(cx);
+            assert!(!browser.detail_state.is_open());
+            assert!(browser.root_focus.is_focused(w));
+            assert_eq!(browser.last_notice(), Some("已将 1 个字体文件移入回收站"));
+            assert_eq!(browser.last_error(), None);
         });
     }
 }
@@ -839,6 +842,62 @@ fn failed_trash_keeps_the_preview_and_reports_the_missing_file() {
 }
 
 #[test]
+fn browser_import_finishes_behind_a_later_preview() {
+    let Library { ui, shell, _dir } = &mut Library::new();
+    let source = _dir.path().join("New.ttf");
+    fs::write(&source, build_ttf(&TestFontSpec::regular("New"))).unwrap();
+    ui.update(|w, cx| {
+        shell.update(cx, |app, cx| {
+            crate::views::trash::start_import_paths(app, vec![source], cx)
+        });
+        assert_eq!(shell.read(cx).last_notice(), Some("正在导入字体文件…"));
+        w.click(("family-card", 1usize), cx);
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        assert_eq!(w.find("preview-scope").label(), Some("Family 01"));
+        assert_eq!(shell.read(cx).last_notice(), None);
+        w.press("escape", cx);
+        let app = shell.read(cx);
+        assert!(!app.trash_state.importing);
+        assert!(
+            app.last_notice()
+                .unwrap()
+                .starts_with("已导入 1 个字体文件")
+        );
+    });
+}
+
+#[test]
+fn late_favorite_cannot_post_to_a_different_or_reopened_preview() {
+    for next in [2usize, 1] {
+        let Library { ui, shell, .. } = &mut Library::new();
+        ui.update(|w, cx| w.click(("family-card", 1usize), cx));
+        ui.run_until_parked();
+        ui.update(|w, cx| {
+            w.click("detail-fav-btn", cx);
+            w.press("escape", cx);
+            w.click(("family-card", next), cx);
+        });
+        ui.run_until_parked();
+        ui.update(|w, cx| {
+            let app = shell.read(cx);
+            assert!(app.families()[1].favorite);
+            assert_eq!(
+                w.find("preview-scope").label(),
+                Some(app.families()[next].family.as_str())
+            );
+            assert_eq!(app.last_notice(), None);
+            w.press("escape", cx);
+            assert_eq!(
+                shell.read(cx).last_notice(),
+                Some("已收藏字族「Family 01」")
+            );
+        });
+    }
+}
+
+#[test]
 fn preview_actions_report_in_place_without_replacing_browser_feedback() {
     let Library { ui, shell, .. } = &mut Library::new();
     let card = ("family-card", 1usize);
@@ -853,6 +912,8 @@ fn preview_actions_report_in_place_without_replacing_browser_feedback() {
         w.click("detail-compare-toggle", cx);
         assert_preview_feedback(w, "Family 01");
         w.click("detail-fav-btn", cx);
+        // A watcher refresh supersedes the detail request, not the preview session.
+        shell.update(cx, |app, cx| app.reload_cached(cx));
     });
     ui.run_until_parked();
     ui.update(|w, cx| {
@@ -947,6 +1008,48 @@ fn missing_family_reports_failure_and_releases_focus_and_pointer() {
         assert!(shell.read(cx).is_family_selected("Family 02"));
         w.click(("family-card", 0usize), cx);
         assert_eq!(w.find("preview-scope").label(), Some("Family 00"));
+    });
+}
+
+#[test]
+fn catalog_retry_clears_only_the_read_error_not_the_failed_trash_operation() {
+    let Library { ui, shell, _dir } = &mut Library::new();
+    fs::remove_file(_dir.path().join("fonts/Family 00.ttf")).unwrap();
+    ui.simulate_keystrokes("delete");
+    ui.run_until_parked();
+    let visible = |w: &gpui_kit::Window, text: &str| {
+        gpui_kit::base::test_support::texts(w)
+            .iter()
+            .any(|t| t.visible() && t.text().contains(text))
+    };
+    // A read-only empty SQLite file fails the catalog query without touching the Library.
+    let empty = DataRoot::new(_dir.path().join("empty"), true);
+    fs::create_dir(empty.root()).unwrap();
+    fs::write(empty.db_path(), []).unwrap();
+    let broken =
+        FontService::open_readonly_with_activator(empty, Arc::new(InMemoryFontActivator::new()))
+            .unwrap();
+    let original = ui.update(|w, cx| {
+        assert!(visible(w, "Family 00.ttf"));
+        shell.update(cx, |app, cx| {
+            let original = app.service.replace(Arc::new(broken)).unwrap();
+            app.reload_cached(cx);
+            original
+        })
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        assert!(visible(w, "no such table"));
+        assert!(visible(w, "Family 00.ttf"));
+        shell.update(cx, |app, cx| {
+            app.service = Some(original);
+            app.reload_cached(cx);
+        });
+    });
+    ui.run_until_parked();
+    ui.update(|w, _| {
+        assert!(!visible(w, "no such table"));
+        assert!(visible(w, "Family 00.ttf"));
     });
 }
 

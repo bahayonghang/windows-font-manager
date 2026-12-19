@@ -59,7 +59,6 @@ pub struct DetailLoadCoordinator {
     pub loading: bool,
     pub generation: u64,
     pub selected_face_idx: usize,
-    pub awaiting_trash_catalog: bool,
 }
 
 impl DetailLoadCoordinator {
@@ -75,7 +74,6 @@ impl DetailLoadCoordinator {
             .is_none_or(|cur| !cur.eq_ignore_ascii_case(family));
         self.generation = self.generation.wrapping_add(1);
         self.open_family = Some(family.to_owned());
-        self.awaiting_trash_catalog = false;
         self.loading = true;
         if switching_family {
             self.detail = None;
@@ -86,15 +84,13 @@ impl DetailLoadCoordinator {
 
     /// Invalidate even an initial load. Only the post-move catalog knows
     /// whether this Family still has Faces after a partial batch.
-    pub fn wait_for_trash_catalog(&mut self) {
+    pub fn invalidate_load(&mut self) {
         self.generation = self.generation.wrapping_add(1);
-        self.awaiting_trash_catalog = true;
     }
 
     /// Cancel any in-flight load and close the preview.
     pub fn close(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
-        self.awaiting_trash_catalog = false;
+        self.invalidate_load();
         self.open_family = None;
         self.detail = None;
         self.loading = false;
@@ -143,6 +139,7 @@ impl DetailLoadCoordinator {
 /// UI state shared by the loading and loaded preview.
 pub struct DetailPanelState {
     pub load: DetailLoadCoordinator,
+    pub session: u64,
     pub focus: FocusHandle,
     scroll: ScrollHandle,
     actions_focus: FocusHandle,
@@ -194,6 +191,7 @@ impl DetailPanelState {
         .detach();
         Self {
             load: DetailLoadCoordinator::default(),
+            session: 0,
             actions_focus,
             note_focus,
             focus: cx.focus_handle(),
@@ -259,6 +257,7 @@ fn load_detail(shell: &mut AppShell, family: &str, cx: &mut Context<AppShell>) {
     };
     let (req_gen, switching_family) = shell.detail_state.begin_open(family);
     if switching_family {
+        shell.detail_state.session = req_gen;
         shell.detail_state.scroll = ScrollHandle::new();
         shell.detail_state.notice = None;
         shell.detail_state.error = None;
@@ -316,6 +315,7 @@ pub fn trigger_export_family_dialog(
     let Some(svc) = shell.service_arc() else {
         return;
     };
+    let owner = shell.feedback_owner();
     shell.detail_state.exporting = true;
     cx.notify();
 
@@ -388,12 +388,9 @@ pub fn trigger_export_family_dialog(
                             )
                         }
                     };
-                    shell.set_notice(Some(msg));
-                    shell.set_error(None);
+                    shell.report_feedback(owner, Some(msg), None);
                 }
-                Err(err) => {
-                    shell.set_error(Some(err.to_string()));
-                }
+                Err(err) => shell.report_feedback(owner, None, Some(err.to_string())),
             }
             cx.notify();
         });
