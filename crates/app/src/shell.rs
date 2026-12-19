@@ -394,7 +394,11 @@ pub struct AppShell {
 }
 
 impl AppShell {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        initial_language: LanguagePref,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         // Moment 1: sync DWM immersive dark mode before the first frame paints.
         let initial_dark = cx.global::<UiTheme>().tokens.mode.is_dark();
         material::sync_dwm_dark_mode(window, initial_dark);
@@ -408,10 +412,6 @@ impl AppShell {
             .as_ref()
             .map(|c| c.appearance.clone())
             .unwrap_or_default();
-        let initial_language = initial_config
-            .as_ref()
-            .map(|c| c.language)
-            .unwrap_or_default();
         let initial_system = initial_config
             .as_ref()
             .map(|c| c.system.clone())
@@ -423,8 +423,6 @@ impl AppShell {
         let tags: Vec<TagRecord> = Vec::new();
         let snapshots: Vec<SnapshotSummary> = Vec::new();
         let coverage = LicenseCoverage::default();
-
-        crate::i18n::apply_gpui_locale(initial_language);
 
         let initial_preview_text =
             if initial_appearance.preview_text.trim() == STOCK_MIXED_PREVIEW_TEXT {
