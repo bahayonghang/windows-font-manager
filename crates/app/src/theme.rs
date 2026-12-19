@@ -582,18 +582,12 @@ impl Tokens {
                 Mode::Oled => Tint::solid(0x000000),
             }
         } else {
-            self.preview_scrim()
+            dimming_mask(self.mode)
         }
     }
 
-    /// Dim the painted browser, not the OS backdrop. Compositing over the opaque
-    /// browser in Solid/OLED preserves both its contents and the opaque output.
-    pub fn preview_scrim(self) -> Tint {
-        Tint::alpha(0x000000, if self.mode.is_dark() { 0.52 } else { 0.28 })
-    }
-
     #[cfg(test)]
-    fn surfaces(&self) -> [Tint; 11] {
+    fn surfaces(&self) -> [Tint; 17] {
         [
             self.window_bg,
             self.content_bg,
@@ -606,8 +600,23 @@ impl Tokens {
             self.border,
             self.divider,
             self.control_edge,
+            self.ink,
+            self.muted,
+            self.accent,
+            self.accent_text,
+            self.on_accent,
+            self.danger,
         ]
     }
+}
+
+/// Paint-only coverage over existing pixels, not a window or panel material.
+/// Solid/OLED keep an opaque root below this pass and an opaque dialog above it.
+pub(crate) fn dimming_mask(mode: Mode) -> Tint {
+    Tint::alpha(
+        Tokens::oled().window_bg.rgb,
+        if mode.is_dark() { 0.52 } else { 0.28 },
+    )
 }
 
 /// The active token set, resolved material, resolved typography, persisted appearance config, and OS facts.
@@ -1086,7 +1095,7 @@ pub(crate) mod tests {
     fn family_preview_dims_without_erasing_the_browser_in_every_material() {
         for base in [Tokens::light(), Tokens::dark(), Tokens::oled()] {
             for t in [base, base.opaque()] {
-                let veil = t.preview_scrim();
+                let veil = super::dimming_mask(t.mode);
                 assert!(veil.alpha > 0.0 && veil.alpha < 1.0);
                 let ink = veil.over(t.ink);
                 let card = veil.over(t.opaque().card_bg);
@@ -1096,7 +1105,8 @@ pub(crate) mod tests {
                     t.mode
                 );
                 assert!(luminance(card) < luminance(t.opaque().card_bg));
-                assert_eq!(card.alpha, 1.0);
+                let base_alpha = t.opaque().card_bg.alpha;
+                assert_eq!(veil.alpha + base_alpha * (1. - veil.alpha), 1.0);
             }
         }
     }

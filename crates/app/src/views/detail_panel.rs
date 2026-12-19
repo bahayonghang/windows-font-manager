@@ -545,8 +545,17 @@ pub fn render_detail_modal(
             .flex()
             .items_center()
             .justify_center()
-            .bg(t.preview_scrim().color())
             .occlude()
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, _| {
+                        window.paint_quad(fill(bounds, theme::dimming_mask(t.mode).color()));
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 cx.stop_propagation();
                 this.close_detail_panel(window, cx);

@@ -1606,6 +1606,51 @@ fn painted_control(
 }
 
 #[test]
+fn preview_dims_the_painted_browser_but_keeps_solid_material_and_panel_opaque() {
+    use crate::material::Material;
+    let Library { ui, shell, .. } = &mut Library::new();
+    ui.update(|w, cx| w.click(("family-card", 0usize), cx));
+    ui.run_until_parked();
+    for base in [Tokens::light(), Tokens::dark(), Tokens::oled()] {
+        for t in [base, base.opaque()] {
+            ui.update(|w, cx| {
+                let theme = cx.global_mut::<UiTheme>();
+                theme.tokens = t;
+                theme.material = if t.is_opaque() {
+                    Material::Opaque
+                } else {
+                    Material::Mica
+                };
+                shell.update(cx, |_, cx| cx.notify());
+                w.render_frame(cx);
+                let (panel, ..) = painted_control(w, w.find("preview-scope"));
+                assert_eq!(panel, t.opaque().card_bg);
+                assert_eq!(panel.alpha, 1.);
+                let viewport = w.viewport_size().scale(w.scale_factor());
+                let paints: Vec<_> = w
+                    .painted_quads()
+                    .into_iter()
+                    .filter(|q| q.bounds.size == viewport)
+                    .filter_map(|q| q.background.as_solid().filter(|c| c.a > 0.))
+                    .collect();
+                let mask = paints.last().unwrap().to_rgb();
+                assert!(mask.a > 0. && mask.a < 1.);
+                if t.is_opaque() {
+                    let root = paints.first().unwrap();
+                    assert_eq!(*root, t.window_bg.color());
+                    assert_eq!(root.a, 1.);
+                    assert_eq!(mask.a + root.a * (1. - mask.a), 1.);
+                }
+                let card = panel.color().to_rgb();
+                let dimmed = card.blend(mask);
+                assert!(dimmed.r < card.r && dimmed.g < card.g && dimmed.b < card.b);
+                assert_ne!(dimmed, t.ink.color().to_rgb().blend(mask));
+            });
+        }
+    }
+}
+
+#[test]
 fn conflict_paths_and_focused_action_pass_aa_on_the_painted_preview_in_six_groups() {
     let Library { ui, shell, _dir } = &mut Library::new();
     let fonts = _dir.path().join("fonts");
