@@ -228,6 +228,8 @@ define_strings! {
     // --- Compare View ---
     CompareBackToList => ("← 返回列表", "← Back to List"),
     CompareQuickAdd => ("快速添加：", "Quick add:"),
+    CompareRemoveFirst => ("，请先移除一个后再添加", " — remove one first"),
+    CompareCleared => ("已清空对比列表", "Cleared Compare list"),
     CompareEmptyTitle => ("尚未选择要对比的字族", "No families selected to compare"),
     CompareEmptyBody => (
         "可点击上方“快速添加”，或返回列表点击字体卡片上的“对比”按钮（支持 2–4 款字族并排对比）。",
@@ -942,6 +944,27 @@ pub fn fmt_trash_confirm_move_body(lang: LanguagePref, count: usize) -> String {
                 "Deactivate and move {count} selected non-system families to Trash? (System fonts are skipped.)"
             )
         }
+    }
+}
+
+pub fn fmt_compare_added(lang: LanguagePref, family: &str, count: usize, max: usize) -> String {
+    match lang {
+        LanguagePref::ZhCn => format!("已将「{family}」加入对比（{count}/{max}）"),
+        LanguagePref::En => format!("Added \"{family}\" to Compare ({count}/{max})"),
+    }
+}
+
+pub fn fmt_compare_removed(lang: LanguagePref, family: &str) -> String {
+    match lang {
+        LanguagePref::ZhCn => format!("已将「{family}」移出对比"),
+        LanguagePref::En => format!("Removed \"{family}\" from Compare"),
+    }
+}
+
+pub fn fmt_compare_limit(lang: LanguagePref, max: usize) -> String {
+    match lang {
+        LanguagePref::ZhCn => format!("最多同时对比 {max} 个字族"),
+        LanguagePref::En => format!("Compare supports up to {max} families"),
     }
 }
 

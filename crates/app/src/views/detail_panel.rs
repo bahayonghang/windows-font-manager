@@ -519,6 +519,7 @@ pub fn render_detail_modal(
             panel.child(
                 v_flex()
                     .id("preview-feedback")
+                    .font_features(theme::tnum_features())
                     .role(role)
                     .flex_shrink_0()
                     .max_h(px(height / 4.))
@@ -909,7 +910,7 @@ fn render_actions(
             .test_support()
             .tab_stop(!exporting)
             .px(px(SPACE_SM))
-            .py(px(2.))
+            .py(px(SPACE_XS / 2.))
             .rounded(px(RADIUS_CONTROL))
             .bg(t.tile_bg.color())
             .border_1()
@@ -1002,6 +1003,7 @@ fn render_duplicate_conflict_banner(
             div()
                 .type_body()
                 .font_weight(FontWeight::SEMIBOLD)
+                .font_features(theme::tnum_features())
                 .text_color(danger.fg.color())
                 .child(fmt_detail_conflicts_banner(
                     lang,

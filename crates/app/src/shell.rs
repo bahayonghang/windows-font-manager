@@ -37,8 +37,9 @@ use gpui_kit::*;
 use wfm::{FontService, HttpServerHandle, IpcServerHandle, ServiceError, generate_bearer_token};
 
 use crate::i18n::{
-    StrKey, fmt_ctx_add_to_collection, fmt_error_banner, fmt_material_status, fmt_missing_family,
-    fmt_selected_families, fmt_status_summary, fmt_tray_status, tr,
+    StrKey, fmt_compare_added, fmt_compare_limit, fmt_compare_removed, fmt_ctx_add_to_collection,
+    fmt_error_banner, fmt_material_status, fmt_missing_family, fmt_selected_families,
+    fmt_status_summary, fmt_tray_status, tr,
 };
 use crate::material;
 use crate::overlays::{ContextMenu, ContextMenuItem, ContextSearchCandidate};
@@ -2139,27 +2140,14 @@ impl AppShell {
     fn compare_notice(&self, family: &str, outcome: CompareToggleOutcome) -> String {
         let lang = self.language;
         match outcome {
-            CompareToggleOutcome::Added => {
-                let count = self.compare_state.count();
-                match lang {
-                    LanguagePref::ZhCn => {
-                        format!("已将「{family}」加入对比（{count}/{MAX_COMPARE_FAMILIES}）")
-                    }
-                    LanguagePref::En => {
-                        format!("Added \"{family}\" to Compare ({count}/{MAX_COMPARE_FAMILIES})")
-                    }
-                }
-            }
-            CompareToggleOutcome::Removed => match lang {
-                LanguagePref::ZhCn => format!("已将「{family}」移出对比"),
-                LanguagePref::En => format!("Removed \"{family}\" from Compare"),
-            },
-            CompareToggleOutcome::LimitReached => match lang {
-                LanguagePref::ZhCn => format!("最多同时对比 {MAX_COMPARE_FAMILIES} 个字族"),
-                LanguagePref::En => {
-                    format!("Compare supports up to {MAX_COMPARE_FAMILIES} families")
-                }
-            },
+            CompareToggleOutcome::Added => fmt_compare_added(
+                lang,
+                family,
+                self.compare_state.count(),
+                MAX_COMPARE_FAMILIES,
+            ),
+            CompareToggleOutcome::Removed => fmt_compare_removed(lang, family),
+            CompareToggleOutcome::LimitReached => fmt_compare_limit(lang, MAX_COMPARE_FAMILIES),
         }
     }
 
@@ -2169,11 +2157,7 @@ impl AppShell {
         if outcome == CompareToggleOutcome::Removed {
             self.release_hidden_selection();
         } else if outcome == CompareToggleOutcome::LimitReached {
-            message.push_str(crate::i18n::pick(
-                self.language,
-                "，请先移除一个后再添加",
-                " — remove one first",
-            ));
+            message.push_str(tr(self.language, StrKey::CompareRemoveFirst));
         }
         self.report_feedback(self.feedback_owner(), Some(message), None);
         cx.notify();
@@ -2199,9 +2183,7 @@ impl AppShell {
     pub fn clear_compare_families(&mut self, cx: &mut Context<Self>) {
         self.compare_state.clear();
         self.release_hidden_selection();
-        self.last_notice = Some(
-            crate::i18n::pick(self.language, "已清空对比列表", "Cleared Compare list").to_owned(),
-        );
+        self.last_notice = Some(tr(self.language, StrKey::CompareCleared).to_owned());
         cx.notify();
     }
 
@@ -3799,6 +3781,7 @@ impl AppShell {
                     div()
                         .w_full()
                         .type_body()
+                        .font_features(theme::tnum_features())
                         .text_color(t.ink.color())
                         .child(fmt_selected_families(lang, count)),
                 )
@@ -4235,6 +4218,7 @@ impl Render for AppShell {
                                         .px(px(SPACE_XL))
                                         .pb(px(SPACE_SM))
                                         .type_meta()
+                                        .font_features(theme::tnum_features())
                                         .text_color(t.accent_text.color())
                                         .child(message.clone().test_text(message)),
                                 )
@@ -4245,6 +4229,7 @@ impl Render for AppShell {
                                     .px(px(SPACE_XL))
                                     .pb(px(SPACE_SM))
                                     .type_meta()
+                                    .font_features(theme::tnum_features())
                                     .text_color(t.danger.color())
                                     .child(message.clone().test_text(message))
                             }))

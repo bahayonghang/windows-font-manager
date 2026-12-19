@@ -618,7 +618,7 @@ impl ContextMenu {
         self
     }
 
-    /// Handle a key event forwarded from the shell's capture phase (e.g. `Esc` layered close).
+    /// The focused menu captures its own keys, including layered `Esc` dismissal.
     fn handle_key(
         &mut self,
         event: &KeyDownEvent,
