@@ -628,6 +628,40 @@ fn minimum_window_can_reach_edit_and_save_a_note_without_moving_close() {
 }
 
 #[test]
+fn a_dismissed_cross_filter_jump_cannot_replace_or_scroll_a_new_range() {
+    let Library { ui, shell, .. } = &mut Library::new();
+    ui.update(|w, cx| {
+        w.press("/", cx);
+        w.input("Family 0", cx);
+    });
+    ui.run_until_parked();
+    ui.update(|_, cx| shell.update(cx, |app, cx| app.reload_cached(cx)));
+    ui.run_until_parked();
+    let card = ("family-card", 1usize);
+    let before = ui.update(|w, cx| {
+        assert_eq!(shell.read(cx).families().len(), 10);
+        w.right_click(card, cx);
+        for key in ["2", "9", "enter"] {
+            w.press(key, cx);
+        }
+        assert_eq!(w.find("preview-scope").label(), Some("Family 29"));
+        w.press("escape", cx);
+        w.press("home", cx);
+        w.press("shift-right", cx);
+        assert!(shell.read(cx).is_family_selected("Family 01"));
+        w.find(card).bounds()
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        let app = shell.read(cx);
+        assert_eq!(app.families().len(), 31);
+        assert!(app.is_family_selected("Family 00") && app.is_family_selected("Family 01"));
+        assert!(!app.is_family_selected("Family 29"));
+        assert_eq!(w.find(card).bounds(), before);
+    });
+}
+
+#[test]
 fn context_details_and_search_jump_keep_focus_and_escape_on_the_top_layer() {
     let Library { ui, shell, .. } = &mut Library::new();
     ui.update(|w, cx| w.right_click(("family-card", 2usize), cx));

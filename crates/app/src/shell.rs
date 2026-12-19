@@ -1085,6 +1085,13 @@ impl AppShell {
         self.selected_families.contains(family)
     }
 
+    fn select_only(&mut self, family: &str) {
+        self.selected_families.clear();
+        self.selected_families.insert(family.to_owned());
+        self.selected_family = Some(family.to_owned());
+        self.selection_anchor = Some(family.to_owned());
+    }
+
     pub fn handle_family_click(
         &mut self,
         family: String,
@@ -1211,10 +1218,7 @@ impl AppShell {
     ) {
         self.close_popovers(cx);
         if !self.selected_families.contains(&family) {
-            self.selected_families.clear();
-            self.selected_families.insert(family.clone());
-            self.selected_family = Some(family.clone());
-            self.selection_anchor = Some(family.clone());
+            self.select_only(&family);
         }
 
         // Compare can pin a Family outside the current search/filter. Prefer
@@ -1626,10 +1630,7 @@ impl AppShell {
             self.selected_families.insert(next_family.clone());
             self.selected_family = Some(next_family);
         } else {
-            self.selected_families.clear();
-            self.selected_families.insert(next_family.clone());
-            self.selected_family = Some(next_family.clone());
-            self.selection_anchor = Some(next_family);
+            self.select_only(&next_family);
         }
 
         self.scroll_to_family_index(next_idx);
@@ -1838,15 +1839,13 @@ impl AppShell {
         self.close_popovers(cx);
         self.trash_state.library_picker_open = false;
         self.pending_jump_family = None;
-        self.selected_families.clear();
-        self.selected_families.insert(family.clone());
-        self.selected_family = Some(family.clone());
-        self.selection_anchor = Some(family.clone());
+        self.select_only(&family);
         open_detail_for_family(self, &family, window, cx);
     }
 
     pub fn close_detail_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.detail_state.is_open() {
+            self.pending_jump_family = None;
             self.detail_state.close();
             self.focus_root(window, cx);
             cx.notify();
@@ -3085,17 +3084,15 @@ impl AppShell {
                         shell.tags = cat.tags;
                         shell.snapshots = cat.snapshots;
                         shell.coverage = cat.coverage;
+                        // The jump selected its target synchronously. Only the
+                        // scroll needs to wait for the unfiltered list.
                         if let Some(jump_target) = shell.pending_jump_family.take()
+                            && shell.detail_state.open_family.as_ref() == Some(&jump_target)
                             && let Some(idx) = shell
                                 .families
                                 .iter()
                                 .position(|f| f.family.eq_ignore_ascii_case(&jump_target))
                         {
-                            let exact = shell.families[idx].family.clone();
-                            shell.selected_families.clear();
-                            shell.selected_families.insert(exact.clone());
-                            shell.selected_family = Some(exact.clone());
-                            shell.selection_anchor = Some(exact);
                             shell.scroll_to_family_index(idx);
                         }
                         // A failed preview closes its generation. A concurrent
