@@ -171,6 +171,7 @@ fn render_filter_button(
 
     div()
         .id("btn-filter")
+        .test_support()
         .accessibility_id("btn-filter")
         .aria_label(label.clone())
         .track_focus(focus_handle)
@@ -219,6 +220,7 @@ fn render_sort_button(
 
     div()
         .id("btn-sort")
+        .test_support()
         .accessibility_id("btn-sort")
         .aria_label(label.clone())
         .track_focus(focus_handle)

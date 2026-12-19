@@ -1835,6 +1835,8 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_popovers(cx);
+        self.trash_state.library_picker_open = false;
         self.pending_jump_family = None;
         self.selected_families.clear();
         self.selected_families.insert(family.clone());

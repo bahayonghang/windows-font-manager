@@ -452,6 +452,28 @@ fn a_catalog_refresh_cannot_hide_a_concurrent_preview_failure() {
 }
 
 #[test]
+fn a_background_picker_cannot_consume_the_previews_escape() {
+    let Library { ui, shell, .. } = &mut Library::new();
+    for picker in ["library-switcher-pill", "btn-filter", "btn-sort"] {
+        ui.update(|w, cx| {
+            w.click(picker, cx);
+            if picker == "library-switcher-pill" {
+                w.click(("family-card", 1usize), cx);
+            } else {
+                // Use the shared entry while a popover still owns pointer input.
+                shell.update(cx, |app, cx| app.open_detail_panel("Family 01".into(), w, cx));
+                w.render_frame(cx);
+            }
+            assert!(shell.read(cx).detail_state.focus.contains_focused(w, cx));
+            w.press("escape", cx);
+            assert!(!shell.read(cx).detail_state.is_open(), "{picker}");
+            assert!(shell.read(cx).root_focus.is_focused(w));
+        });
+        ui.run_until_parked();
+    }
+}
+
+#[test]
 fn keys_belong_to_the_preview_until_focus_returns_to_the_browser() {
     let Library { ui, shell, .. } = &mut Library::new();
     ui.update(|w, cx| w.click(("family-card", 1usize), cx));

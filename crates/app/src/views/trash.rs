@@ -645,6 +645,7 @@ pub fn render_library_switcher(shell: &AppShell, cx: &mut Context<AppShell>) -> 
     let mut container = v_flex().gap(px(SPACE_XS)).child(
         h_flex()
             .id("library-switcher-pill")
+            .test_support()
             .accessibility_id("library-switcher-pill")
             .aria_label(tr(lang, StrKey::SidebarLibraryLabel))
             .h(px(34.))
