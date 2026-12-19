@@ -10,7 +10,6 @@ use std::collections::{HashMap, hash_map::Entry};
 use font_core::activator::ActivationMode;
 use font_core::curation::normalize_family_key;
 use font_core::export::FamilyDetail;
-use font_core::model::LanguagePref;
 use font_core::raster::{DEFAULT_CJK_PREVIEW_TEXT, DEFAULT_LATIN_PREVIEW_TEXT};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -392,12 +391,12 @@ pub fn render_compare_view(
 
     for (ix, (detail, lookup)) in column_data.into_iter().enumerate() {
         columns = columns.child(render_compare_column(
+            shell,
             &detail,
             ix,
             slot_height,
             lookup,
             tnum.clone(),
-            lang,
             cx,
         ));
     }
@@ -440,14 +439,16 @@ fn resolve_compare_preview_text(shell: &AppShell, detail: &FamilyDetail) -> Stri
 }
 
 fn render_compare_column(
+    shell: &AppShell,
     detail: &FamilyDetail,
     idx: usize,
     slot_height: f32,
     lookup: PreviewLookup,
     tnum: FontFeatures,
-    lang: LanguagePref,
     cx: &mut Context<AppShell>,
 ) -> impl IntoElement {
+    let lang = shell.language();
+    let selected = shell.is_family_selected(&detail.family);
     let t = cx.global::<UiTheme>().tokens;
     let hover = t.hover.color();
     let remove_family = detail.family.clone();
@@ -676,6 +677,7 @@ fn render_compare_column(
 
     v_flex()
         .id(("compare-col", idx))
+        .test_support()
         .flex_1()
         .min_w_0()
         .p(px(SPACE_LG))
@@ -683,7 +685,11 @@ fn render_compare_column(
         .rounded(px(RADIUS_CARD))
         .bg(t.card_bg.color())
         .border_1()
-        .border_color(t.border.color())
+        .border_color(if selected {
+            t.accent.color()
+        } else {
+            t.border.color()
+        })
         .child(header)
         .child(div().h(px(1.)).bg(t.divider.color()))
         .child(render_preview_slot(lookup, slot_height, lang, cx))

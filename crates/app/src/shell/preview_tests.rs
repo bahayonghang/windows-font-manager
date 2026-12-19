@@ -754,6 +754,56 @@ fn a_filtered_compare_shortcut_cannot_expand_a_primary_name_to_an_alias() {
 }
 
 #[test]
+fn compare_marks_only_the_shortcut_target_without_resizing_active_or_inactive_columns() {
+    let Library { ui, shell, .. } = &mut Library::new();
+    ui.update(|w, cx| {
+        for i in 0..2usize {
+            w.click(("card-cmp", i), cx);
+        }
+        w.click("btn-compare", cx);
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| w.click(("compare-col-act", 0usize), cx));
+    ui.run_until_parked();
+    let columns = |ui: &mut VisualTestContext| {
+        ui.update(|w, _| {
+            [0usize, 1].map(|i| {
+                let col = w.find(("compare-col", i));
+                (col.bounds(), painted_control(w, col).1)
+            })
+        })
+    };
+    let initial = columns(ui);
+    assert_eq!(initial[0].1, initial[1].1);
+    for selected in [1usize, 0] {
+        ui.update(|w, cx| w.click(("compare-col-info", selected), cx));
+        ui.run_until_parked();
+        ui.simulate_keystrokes("escape");
+        ui.run_until_parked();
+        let current = columns(ui);
+        assert_eq!(current[1 - selected], initial[1 - selected]);
+        assert_eq!(current[selected].0, initial[selected].0);
+        assert_ne!(current[selected].1, initial[selected].1);
+        ui.simulate_keystrokes("space");
+        ui.run_until_parked();
+        ui.update(|_, cx| {
+            let svc = shell.read(cx).service_arc().unwrap();
+            assert_eq!(
+                svc.get_family_detail("Family 00", false)
+                    .unwrap()
+                    .is_active(),
+                selected == 1
+            );
+            assert!(
+                svc.get_family_detail("Family 01", false)
+                    .unwrap()
+                    .is_active()
+            );
+        });
+    }
+}
+
+#[test]
 fn space_toggles_only_the_selected_compare_column_outside_the_filter() {
     let Library { ui, shell, .. } = &mut Library::filtered_compare();
     ui.simulate_keystrokes("escape");
