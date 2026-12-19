@@ -9,6 +9,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod brand_icon;
 mod i18n;
 mod material;
 mod overlays;

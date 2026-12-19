@@ -60,8 +60,8 @@ use crate::views::detail_panel::{
 use crate::views::filter_popover::{FilterState, render_filter_popover, render_sort_popover};
 use crate::views::settings::{
     SettingsState, close_settings, handle_settings_capture_key_down, handle_settings_key_down,
-    refresh_audit_log, render_settings_confirm_dialog, render_settings_view,
-    toggle_http_api_enabled, toggle_settings,
+    refresh_audit_log, render_settings_confirm_dialog, render_settings_font_picker_popover,
+    render_settings_view, toggle_http_api_enabled, toggle_settings,
 };
 use crate::views::shortcuts_modal::render_shortcuts_modal;
 use crate::views::snapshots::render_snapshots_section;
@@ -398,6 +398,7 @@ impl AppShell {
         // Moment 1: sync DWM immersive dark mode before the first frame paints.
         let initial_dark = cx.global::<UiTheme>().tokens.mode.is_dark();
         material::sync_dwm_dark_mode(window, initial_dark);
+        window.set_rem_size(px(cx.global::<UiTheme>().typography.rem_size_px));
 
         let initial_filter = FilterState::default();
         let initial_config = load_initial_config_nonblocking();
@@ -578,7 +579,14 @@ impl AppShell {
         let detail_state = DetailPanelState::new(initial_language, window, cx);
         let specimen_state = SpecimenWallState::default();
         let compare_state = CompareState::default();
-        let settings_state = SettingsState::new(initial_http_port, initial_language, window, cx);
+        let settings_state = SettingsState::new(
+            initial_http_port,
+            &initial_preview_text,
+            initial_preview_size.round() as u32,
+            initial_language,
+            window,
+            cx,
+        );
         let command_palette = CommandPaletteState::new(initial_language, window, cx);
 
         let window_hwnd = platform_win::window_hwnd(window);
@@ -1016,6 +1024,37 @@ impl AppShell {
 
     pub fn preview_size(&self) -> f32 {
         self.preview_size
+    }
+
+    /// Synchronize the main toolbar preview text input and specimen cache without
+    /// writing to `config.json` (Settings callers persist separately).
+    pub fn apply_toolbar_preview_text(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.preview_text = text.clone();
+        self.preview_input
+            .update(cx, |input, cx| input.set_value(text, window, cx));
+        self.preview_cache.bump_generation();
+        cx.notify();
+    }
+
+    /// Synchronize the main toolbar preview size slider and specimen cache without
+    /// writing to `config.json` (Settings callers persist separately).
+    pub fn apply_toolbar_preview_size(
+        &mut self,
+        size_px: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = (size_px as f32).clamp(MIN_PREVIEW_SIZE, MAX_PREVIEW_SIZE);
+        self.preview_size = next;
+        self.size_slider
+            .update(cx, |slider, cx| slider.set_value(next, window, cx));
+        self.preview_cache.bump_generation();
+        cx.notify();
     }
 
     pub fn preview_cache_mut(&mut self) -> &mut PreviewCache {
@@ -2702,9 +2741,16 @@ impl AppShell {
     }
 
     pub fn close_popovers(&mut self, cx: &mut Context<Self>) {
+        let mut changed = false;
         if self.filter_popover_anchor.is_some() || self.sort_popover_anchor.is_some() {
             self.filter_popover_anchor = None;
             self.sort_popover_anchor = None;
+            changed = true;
+        }
+        if self.settings_state.dismiss_font_picker_state() {
+            changed = true;
+        }
+        if changed {
             cx.notify();
         }
     }
@@ -3555,6 +3601,15 @@ impl Render for AppShell {
         let title_row = h_flex()
             .items_center()
             .gap(px(SPACE_SM))
+            .when_some(crate::brand_icon::titlebar_icon_image(), |el, icon| {
+                el.child(
+                    img(icon)
+                        .w(px(18.))
+                        .h(px(18.))
+                        .flex_shrink_0()
+                        .object_fit(ObjectFit::Contain),
+                )
+            })
             .child(
                 div()
                     .type_body()
@@ -3684,6 +3739,7 @@ impl Render for AppShell {
 
         if settings_open {
             let settings_body = render_settings_view(self, window, cx);
+            let font_picker_popover = render_settings_font_picker_popover(self, cx);
             let repair_confirm = render_settings_confirm_dialog(self, cx);
 
             return v_flex()
@@ -3702,6 +3758,7 @@ impl Render for AppShell {
                 }))
                 .child(TitleBar::new().child(title_row))
                 .child(settings_body)
+                .when_some(font_picker_popover, |el, pop| el.child(pop))
                 .when_some(repair_confirm, |el, dlg| el.child(dlg))
                 .when_some(command_palette_overlay, |el, pal| el.child(pal))
                 .when_some(shortcuts_overlay, |el, dlg| el.child(dlg));

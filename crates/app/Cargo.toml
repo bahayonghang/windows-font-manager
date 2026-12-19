@@ -16,7 +16,7 @@ font-core.workspace = true
 gpui-kit.workspace = true
 raw-window-handle = "0.6"
 rfd = "0.17"
-image = { version = "0.25", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png"] }
 lru = "0.12"
 sha2.workspace = true
 smallvec = "1"
@@ -25,6 +25,9 @@ wfm.workspace = true
 [dev-dependencies]
 font-core = { workspace = true, features = ["test-fixtures"] }
 tempfile.workspace = true
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3.0"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [

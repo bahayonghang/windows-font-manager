@@ -210,12 +210,13 @@ mod platform {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-        GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW, HWND_MESSAGE, HWND_TOPMOST,
-        IDI_APPLICATION, LoadIconW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SW_HIDE,
-        SW_RESTORE, SW_SHOW, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-        ShowWindow, TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
-        WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
-        WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        GWLP_USERDATA, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HICON,
+        HWND_MESSAGE, HWND_TOPMOST, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED,
+        LoadIconW, LoadImageW, MSG, PostMessageW, PostQuitMessage, RegisterClassW, SM_CXSMICON,
+        SM_CYSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_SHOWWINDOW, SetForegroundWindow,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, WA_INACTIVE, WM_ACTIVATE,
+        WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+        WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
     use windows::core::{PCWSTR, PWSTR};
 
@@ -549,8 +550,47 @@ mod platform {
         }
     }
 
+    pub(crate) struct LoadedTrayIcon {
+        pub hicon: HICON,
+        #[cfg_attr(not(test), allow(dead_code))]
+        pub from_resource: bool,
+    }
+
+    pub(crate) fn load_tray_icon_from_current_module(resource_id: u16) -> LoadedTrayIcon {
+        // SAFETY: querying standard small-icon dimensions from the OS.
+        let cx = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+        let cy = unsafe { GetSystemMetrics(SM_CYSMICON) }.max(16);
+        // SAFETY: loading a shared icon resource from the current module; LR_SHARED transfers
+        // lifetime ownership to Windows so the caller must not destroy the returned HICON.
+        if let Ok(module) = unsafe { GetModuleHandleW(None) }
+            && let Ok(handle) = unsafe {
+                LoadImageW(
+                    Some(module.into()),
+                    PCWSTR(resource_id as usize as *const u16),
+                    IMAGE_ICON,
+                    cx,
+                    cy,
+                    LR_DEFAULTCOLOR | LR_SHARED,
+                )
+            }
+            && !handle.is_invalid()
+        {
+            return LoadedTrayIcon {
+                hicon: HICON(handle.0),
+                from_resource: true,
+            };
+        }
+        // SAFETY: fallback to the stock system application icon when resource loading fails.
+        let fallback = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default();
+        LoadedTrayIcon {
+            hicon: fallback,
+            from_resource: false,
+        }
+    }
+
     fn build_notify_data(hwnd: HWND, tip: &str) -> NOTIFYICONDATAW {
-        let icon = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default();
+        let icon =
+            load_tray_icon_from_current_module(crate::brand_icon::APP_ICON_RESOURCE_ID).hicon;
         let mut data = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
@@ -1168,5 +1208,18 @@ mod tests {
 
         // Disabling when already absent is idempotent.
         sync_autostart_at_key(&subkey, "WindowsFontManager", false, &fake_exe).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tray_icon_loader_falls_back_for_missing_resource_and_handles_app_id() {
+        let missing = super::platform::load_tray_icon_from_current_module(u16::MAX);
+        assert!(!missing.from_resource);
+        assert!(!missing.hicon.is_invalid());
+
+        let app_icon = super::platform::load_tray_icon_from_current_module(
+            crate::brand_icon::APP_ICON_RESOURCE_ID,
+        );
+        assert!(!app_icon.hicon.is_invalid());
     }
 }

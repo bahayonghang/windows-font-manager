@@ -23,6 +23,10 @@ impl Render for MaterialPlugin {
 }
 
 impl RootPlugin for MaterialPlugin {
+    fn prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.set_rem_size(px(cx.global::<UiTheme>().typography.rem_size_px));
+    }
+
     fn style(&self, surface: &mut Stateful<Div>, _window: &mut Window, cx: &mut App) {
         let ui = cx.global::<UiTheme>();
         let ground = theme::root_ground(ui);
@@ -31,8 +35,9 @@ impl RootPlugin for MaterialPlugin {
         s.background = Some(ground.into());
         let text = &mut s.text;
         text.color = Some(ink);
-        text.font_family = Some(theme::UI_FONT.into());
-        text.font_fallbacks = Some(theme::ui_font_fallbacks());
+        text.font_family = Some(ui.typography.ui_font.clone());
+        text.font_fallbacks = Some(ui.typography.ui_fallbacks.clone());
+        text.font_size = Some(rems(theme::TEXT_BODY_REM).into());
         text.line_height = Some(relative(theme::LINE_HEIGHT));
     }
 

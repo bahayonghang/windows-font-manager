@@ -481,6 +481,7 @@ impl FontService {
         &self,
         appearance: AppearanceConfig,
     ) -> Result<AppearanceConfig, ServiceError> {
+        let appearance = appearance.normalized();
         self.update_config(|cfg, data_root| {
             cfg.appearance = appearance.clone();
             data_root.save_config(cfg)?;
@@ -1730,7 +1731,7 @@ mod tests {
     use font_core::activator::InMemoryFontActivator;
     use font_core::model::{
         AccentPreset, AgentPolicyConfig, AppearanceConfig, BackdropPref, ClientPermission,
-        HttpApiConfig, LanguagePref, SystemConfig, ThemeModePref,
+        HttpApiConfig, LanguagePref, MAX_PREVIEW_SIZE_PX, SystemConfig, ThemeModePref, UiScalePref,
     };
     use font_core::paths::DataRoot;
     use tempfile::TempDir;
@@ -1748,17 +1749,26 @@ mod tests {
         )
         .unwrap();
 
-        let appearance = AppearanceConfig {
+        let raw_appearance = AppearanceConfig {
             theme: ThemeModePref::Oled,
             backdrop: BackdropPref::MicaAlt,
             accent_preset: AccentPreset::Emerald,
             reduce_transparency: true,
             preview_text: "测试预览".into(),
-            preview_size: 32,
+            preview_size: 200,
+            ui_font_family: Some("   ".into()),
+            code_font_family: Some("  JetBrains Mono  ".into()),
+            ui_scale: UiScalePref::Large,
+        };
+        let expected_appearance = AppearanceConfig {
+            preview_size: MAX_PREVIEW_SIZE_PX,
+            ui_font_family: None,
+            code_font_family: Some("JetBrains Mono".into()),
+            ..raw_appearance.clone()
         };
         assert_eq!(
-            svc.update_appearance(appearance.clone()).unwrap(),
-            appearance
+            svc.update_appearance(raw_appearance).unwrap(),
+            expected_appearance
         );
 
         assert_eq!(
@@ -1825,7 +1835,7 @@ mod tests {
         )
         .unwrap();
         let cfg = reopened.config();
-        assert_eq!(cfg.appearance, appearance);
+        assert_eq!(cfg.appearance, expected_appearance);
         assert_eq!(cfg.language, LanguagePref::En);
         assert_eq!(cfg.system, system);
         assert_eq!(cfg.http_api, http_cfg);

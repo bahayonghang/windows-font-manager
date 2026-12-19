@@ -7,8 +7,9 @@
 
 use std::path::Path;
 
-use font_core::model::{AccentPreset, ClientPermission, LanguagePref, ThemeModePref};
+use font_core::model::{AccentPreset, ClientPermission, LanguagePref, ThemeModePref, UiScalePref};
 use gpui_kit::component::input::Input;
+use gpui_kit::component::slider::Slider;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -17,16 +18,22 @@ use wfm::generate_mcp_client_config;
 use crate::i18n::{
     StrKey, accent_preset_label, backdrop_pref_label, fmt_settings_audit_count,
     fmt_settings_audit_page, fmt_settings_backdrop_desc, fmt_settings_clients_count,
-    fmt_settings_http_running, fmt_settings_libraries_desc, fmt_settings_port_desc,
-    repair_kind_label, theme_mode_label, tr,
+    fmt_settings_default_preview_desc, fmt_settings_font_missing, fmt_settings_http_running,
+    fmt_settings_libraries_desc, fmt_settings_port_desc, fmt_settings_typography_desc,
+    repair_kind_label, theme_mode_label, tr, ui_scale_label,
 };
 use crate::shell::AppShell;
-use crate::theme::{self, RADIUS_CONTROL, SPACE_MD, SPACE_SM, SPACE_XS, TypeScale, UiTheme};
+use crate::theme::{
+    self, RADIUS_CONTROL, SETTINGS_MAX_CONTENT_WIDTH, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL,
+    SPACE_XS, TypeScale, UiTheme,
+};
 use crate::views::settings::index::{
     EXPANDER_AGENT_CLIENTS, EXPANDER_AGENT_POLICY, EXPANDER_AUDIT_LOG, EXPANDER_BACKDROP,
-    EXPANDER_HTTP_API, EXPANDER_LIBRARIES, EXPANDER_MCP_CONFIG, EXPANDER_REGISTRY_REPAIR,
-    EXPANDER_SCAN_SOURCES, available_backdrop_options, backdrop_override_reason_for,
-    merged_agent_clients, resolve_wfm_exe_path, should_wrap_card_control,
+    EXPANDER_DEFAULT_PREVIEW, EXPANDER_HTTP_API, EXPANDER_LIBRARIES, EXPANDER_MCP_CONFIG,
+    EXPANDER_REGISTRY_REPAIR, EXPANDER_SCAN_SOURCES, EXPANDER_TYPOGRAPHY, FontPickerTarget,
+    PreviewPresetKind, available_backdrop_options, backdrop_override_reason_for,
+    clamp_preview_size_px, display_default_preview_text, merged_agent_clients,
+    resolve_wfm_exe_path, should_wrap_card_control,
 };
 use crate::views::settings::widgets::{
     render_action_button, render_expander_body_block, render_expander_child_row,
@@ -34,13 +41,16 @@ use crate::views::settings::widgets::{
     render_switch,
 };
 use crate::views::settings::{
-    AUDIT_PAGE_SIZE, MCP_CLIENTS, apply_http_port_delta, apply_http_port_from_input,
-    clear_audit_filters, copy_text_with_feedback, open_folder_in_explorer, paginate_audit_log,
-    refresh_audit_log, reset_http_token, run_registry_repair_dry_run, set_accent_preset,
+    AUDIT_PAGE_SIZE, MCP_CLIENTS, adopt_toolbar_as_default_preview, apply_default_preview_preset,
+    apply_http_port_delta, apply_http_port_from_input, clear_audit_filters,
+    copy_text_with_feedback, open_folder_in_explorer, open_font_picker, paginate_audit_log,
+    refresh_audit_log, reset_default_preview, reset_http_token, reset_typography_defaults,
+    run_registry_repair_dry_run, save_default_preview_text_from_input, set_accent_preset,
     set_backdrop_pref, set_client_l1_override, set_client_l2_override, set_language_pref,
-    set_theme_mode_pref, toggle_allow_l1_http, toggle_allow_l2, toggle_auto_safety_snapshot,
-    toggle_autostart, toggle_close_to_tray, toggle_http_api_enabled, toggle_reduce_transparency,
-    toggle_scan_system_fonts, toggle_scan_user_fonts, toggle_single_instance,
+    set_theme_mode_pref, set_ui_scale_pref, step_default_preview_size, toggle_allow_l1_http,
+    toggle_allow_l2, toggle_auto_safety_snapshot, toggle_autostart, toggle_close_to_tray,
+    toggle_http_api_enabled, toggle_reduce_transparency, toggle_scan_system_fonts,
+    toggle_scan_user_fonts, toggle_single_instance,
 };
 use crate::views::trash::{detach_library, switch_active_library, trigger_add_library_picker};
 
@@ -72,8 +82,14 @@ pub fn render_appearance_section(
     let facts = ui.facts;
     let appearance = ui.appearance.clone();
     let active_material = ui.material;
+    let ui_font_active = ui.typography.ui_font.to_string();
+    let code_font_active = ui.typography.code_font.to_string();
+    let ui_font_missing = ui.typography.ui_font_missing.clone();
+    let code_font_missing = ui.typography.code_font_missing.clone();
     let hi = shell.settings_state.highlighted_entry_id;
     let lang = shell.language();
+    let scale_factor = appearance.ui_scale.factor();
+    let wrap_at = |w: f32| should_wrap_card_control(window_width, rail_width, w * scale_factor);
 
     // Card 0 (scroll_index = 1): Theme mode
     let mut theme_pills = h_flex().flex_wrap().gap(px(SPACE_XS)).items_center();
@@ -94,7 +110,7 @@ pub fn render_appearance_section(
         tr(lang, StrKey::SettingsThemeTitle),
         tr(lang, StrKey::SettingsThemeDesc),
         theme_pills.into_any_element(),
-        should_wrap_card_control(window_width, rail_width, 320.0),
+        wrap_at(320.0),
         hi == Some("appearance-theme"),
         t,
     );
@@ -200,7 +216,7 @@ pub fn render_appearance_section(
             tr(lang, StrKey::SettingsReduceMotionTitle),
             tr(lang, StrKey::SettingsReduceMotionDesc),
             motion_badge.into_any_element(),
-            should_wrap_card_control(window_width, rail_width, 140.0),
+            wrap_at(140.0),
             hi == Some("appearance-reduce-motion"),
             t,
         )
@@ -216,7 +232,7 @@ pub fn render_appearance_section(
         backdrop_desc,
         Some(backdrop_pills.into_any_element()),
         shell.settings_state.is_expanded(EXPANDER_BACKDROP),
-        should_wrap_card_control(window_width, rail_width, 220.0),
+        wrap_at(260.0),
         hi == Some("appearance-backdrop"),
         backdrop_children,
         t,
@@ -279,15 +295,499 @@ pub fn render_appearance_section(
         tr(lang, StrKey::SettingsAccentTitle),
         tr(lang, StrKey::SettingsAccentDesc),
         swatches.into_any_element(),
-        should_wrap_card_control(window_width, rail_width, 460.0),
+        wrap_at(460.0),
         hi == Some("appearance-accent-preset"),
         t,
+    );
+
+    // Card 3 (scroll_index = 4): Typography & Layout expander
+    let ui_font_summary = match ui_font_missing.as_deref() {
+        Some(missing) => fmt_settings_font_missing(lang, missing),
+        None => ui_font_active.clone(),
+    };
+    let code_font_summary = match code_font_missing.as_deref() {
+        Some(missing) => fmt_settings_font_missing(lang, missing),
+        None => code_font_active.clone(),
+    };
+    let typography_desc = fmt_settings_typography_desc(
+        lang,
+        &ui_font_summary,
+        &code_font_summary,
+        appearance.ui_scale,
+    );
+    let active_picker = shell.settings_state.font_picker_target;
+    let ui_trigger_focus = shell.settings_state.ui_font_trigger_focus.clone();
+    let code_trigger_focus = shell.settings_state.code_font_trigger_focus.clone();
+
+    let render_font_row_trailing = |id: &'static str,
+                                    target: FontPickerTarget,
+                                    configured: Option<&str>,
+                                    missing: Option<&str>,
+                                    focus_handle: FocusHandle,
+                                    wrap_control: bool,
+                                    cx: &mut Context<AppShell>| {
+        let hover = t.hover.color();
+        let pressed = t.pressed.color();
+        let focus_ring = t.accent.color();
+        let is_open = active_picker == Some(target);
+        let display_label: SharedString = configured
+            .map(str::to_owned)
+            .unwrap_or_else(|| tr(lang, StrKey::SettingsFontFollowSystem).to_owned())
+            .into();
+        let corner = if wrap_control {
+            Anchor::TopLeft
+        } else {
+            Anchor::TopRight
+        };
+
+        let trigger = h_flex()
+            .id(id)
+            .accessibility_id(id)
+            .track_focus(&focus_handle)
+            .focus_visible(move |s| s.border_color(focus_ring))
+            .h(px(30.))
+            .min_w(px(160.))
+            .max_w(px(260.))
+            .px(px(SPACE_SM))
+            .gap(px(SPACE_SM))
+            .items_center()
+            .justify_between()
+            .rounded(px(RADIUS_CONTROL))
+            .border_1()
+            .shadow_none()
+            .cursor_pointer()
+            .when(is_open, |el| {
+                el.bg(t.selection.color()).border_color(t.accent.color())
+            })
+            .when(!is_open, |el| {
+                el.bg(t.tile_bg.color())
+                    .border_color(t.control_edge.color())
+                    .hover(move |s| s.bg(hover))
+                    .active(move |s| s.bg(pressed))
+            })
+            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                let right_pane = (window_width - rail_width).max(0.0);
+                let card_outer =
+                    (right_pane - 2.0 * SPACE_XL).clamp(0.0, SETTINGS_MAX_CONTENT_WIDTH);
+                let anchor_x = if wrap_control {
+                    rail_width + SPACE_XL + 56.0
+                } else {
+                    rail_width + SPACE_XL + card_outer - SPACE_LG
+                };
+                open_font_picker(
+                    this,
+                    target,
+                    Point::new(px(anchor_x), ev.position().y + px(18.)),
+                    corner,
+                    window,
+                    cx,
+                );
+            }))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .type_meta()
+                    .when(configured.is_some(), |el| {
+                        el.font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .text_color(if is_open {
+                        t.accent_text.color()
+                    } else {
+                        t.ink.color()
+                    })
+                    .child(display_label),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .type_meta()
+                    .text_color(t.muted.color())
+                    .child("▾"),
+            );
+
+        h_flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(SPACE_SM))
+            .when_some(missing, |el, req| {
+                el.child(render_status_badge(
+                    fmt_settings_font_missing(lang, req),
+                    t.warning(),
+                ))
+            })
+            .child(trigger)
+            .into_any_element()
+    };
+
+    let ui_wrap = wrap_at(if ui_font_missing.is_some() {
+        420.0
+    } else {
+        340.0
+    });
+    let code_wrap = wrap_at(if code_font_missing.is_some() {
+        420.0
+    } else {
+        340.0
+    });
+
+    let ui_font_row = render_expander_child_row(
+        "settings-row-ui-font",
+        tr(lang, StrKey::SettingsUiFontTitle),
+        tr(lang, StrKey::SettingsUiFontDesc),
+        render_font_row_trailing(
+            "settings-ui-font-trigger",
+            FontPickerTarget::Ui,
+            appearance.ui_font_family.as_deref(),
+            ui_font_missing.as_deref(),
+            ui_trigger_focus,
+            ui_wrap,
+            cx,
+        ),
+        ui_wrap,
+        hi == Some("appearance-ui-font"),
+        t,
+    );
+
+    let code_font_row = render_expander_child_row(
+        "settings-row-code-font",
+        tr(lang, StrKey::SettingsCodeFontTitle),
+        tr(lang, StrKey::SettingsCodeFontDesc),
+        render_font_row_trailing(
+            "settings-code-font-trigger",
+            FontPickerTarget::Code,
+            appearance.code_font_family.as_deref(),
+            code_font_missing.as_deref(),
+            code_trigger_focus,
+            code_wrap,
+            cx,
+        ),
+        code_wrap,
+        hi == Some("appearance-code-font"),
+        t,
+    );
+
+    let mut scale_pills = h_flex().flex_wrap().gap(px(SPACE_XS)).items_center();
+    for (idx, scale) in UiScalePref::ALL.into_iter().enumerate() {
+        let selected = appearance.ui_scale == scale;
+        scale_pills = scale_pills.child(render_option_pill(
+            ("settings-ui-scale-opt", idx),
+            ui_scale_label(lang, scale),
+            selected,
+            t,
+            move |this, _, window, cx| set_ui_scale_pref(this, scale, window, cx),
+            cx,
+        ));
+    }
+    let scale_row = render_expander_child_row(
+        "settings-row-ui-scale",
+        tr(lang, StrKey::SettingsUiScaleTitle),
+        tr(lang, StrKey::SettingsUiScaleDesc),
+        scale_pills.into_any_element(),
+        wrap_at(420.0),
+        hi == Some("appearance-ui-scale"),
+        t,
+    );
+
+    let preview_block = render_expander_body_block(
+        "settings-typography-preview",
+        hi == Some("appearance-typography-reset"),
+        t,
+        v_flex()
+            .w_full()
+            .gap(px(SPACE_SM))
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(SPACE_SM))
+                    .child(
+                        div()
+                            .type_meta()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.muted.color())
+                            .child(tr(lang, StrKey::SettingsTypographyPreviewTitle)),
+                    )
+                    .child(render_action_button(
+                        "btn-reset-typography",
+                        tr(lang, StrKey::SettingsTypographyResetBtn),
+                        false,
+                        false,
+                        t,
+                        |this, _, window, cx| reset_typography_defaults(this, window, cx),
+                        cx,
+                    )),
+            )
+            .child(
+                v_flex()
+                    .w_full()
+                    .p(px(SPACE_MD))
+                    .gap(px(SPACE_XS))
+                    .rounded(px(RADIUS_CONTROL))
+                    .bg(t.tile_bg.color())
+                    .border_1()
+                    .border_color(t.border.color())
+                    .shadow_none()
+                    .child(
+                        div()
+                            .type_title()
+                            .text_color(t.ink.color())
+                            .child(tr(lang, StrKey::SettingsTypographyPreviewSampleTitle)),
+                    )
+                    .child(
+                        div()
+                            .type_body()
+                            .text_color(t.ink.color())
+                            .child(tr(lang, StrKey::SettingsTypographyPreviewSampleBody)),
+                    )
+                    .child(
+                        div()
+                            .type_meta()
+                            .font_features(theme::tnum_features())
+                            .text_color(t.muted.color())
+                            .child(format!(
+                                "0123456789 · {}% · 1280×820",
+                                appearance.ui_scale.percent()
+                            )),
+                    )
+                    .child(
+                        div()
+                            .type_code()
+                            .text_color(t.ink.color())
+                            .child(r"C:\Windows\Fonts\CascadiaMono.ttf  liga · tnum · U+6C38"),
+                    ),
+            )
+            .into_any_element(),
+    );
+
+    let typography_expander = render_setting_expander(
+        "settings-card-typography",
+        "settings-header-typography",
+        EXPANDER_TYPOGRAPHY,
+        "Aa",
+        tr(lang, StrKey::SettingsTypographyTitle),
+        typography_desc,
+        None,
+        shell.settings_state.is_expanded(EXPANDER_TYPOGRAPHY),
+        false,
+        hi == Some("appearance-typography"),
+        vec![
+            ui_font_row.into_any_element(),
+            code_font_row.into_any_element(),
+            scale_row.into_any_element(),
+            preview_block.into_any_element(),
+        ],
+        t,
+        cx,
+    );
+
+    // Card 4 (scroll_index = 5): Default Preview text & size expander
+    let display_preview = display_default_preview_text(&appearance.preview_text);
+    let default_preview_desc = fmt_settings_default_preview_desc(
+        lang,
+        display_preview,
+        clamp_preview_size_px(appearance.preview_size),
+    );
+
+    let mut preset_pills = h_flex().flex_wrap().gap(px(SPACE_XS)).items_center();
+    for (idx, preset) in PreviewPresetKind::ALL.into_iter().enumerate() {
+        let selected = display_preview == preset.text();
+        preset_pills = preset_pills.child(render_option_pill(
+            ("settings-preview-preset", idx),
+            preset.label_for(lang),
+            selected,
+            t,
+            move |this, _, window, cx| apply_default_preview_preset(this, preset, window, cx),
+            cx,
+        ));
+    }
+
+    let preview_text_block = render_expander_body_block(
+        "settings-row-preview-text",
+        hi == Some("appearance-preview-text"),
+        t,
+        v_flex()
+            .w_full()
+            .gap(px(SPACE_SM))
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .type_body()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.ink.color())
+                            .child(tr(lang, StrKey::SettingsPreviewTextTitle)),
+                    )
+                    .child(
+                        div()
+                            .type_meta()
+                            .text_color(t.muted.color())
+                            .child(tr(lang, StrKey::SettingsPreviewTextDesc)),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .w_full()
+                    .items_center()
+                    .gap(px(SPACE_SM))
+                    .child(
+                        div().flex_1().min_w(px(180.)).child(
+                            Input::new(&shell.settings_state.default_preview_text_input)
+                                .accessibility_id("settings-default-preview-input")
+                                .cleanable(true),
+                        ),
+                    )
+                    .child(render_action_button(
+                        "btn-save-default-preview",
+                        tr(lang, StrKey::SettingsPreviewSaveBtn),
+                        true,
+                        false,
+                        t,
+                        |this, _, window, cx| {
+                            save_default_preview_text_from_input(this, window, cx)
+                        },
+                        cx,
+                    )),
+            )
+            .child(preset_pills)
+            .into_any_element(),
+    );
+
+    let preview_size_controls = h_flex()
+        .flex_wrap()
+        .gap(px(SPACE_XS))
+        .items_center()
+        .child(render_action_button(
+            "btn-preview-size-dec-4",
+            "−4",
+            false,
+            false,
+            t,
+            |this, _, window, cx| step_default_preview_size(this, -4, window, cx),
+            cx,
+        ))
+        .child(render_action_button(
+            "btn-preview-size-dec-1",
+            "−1",
+            false,
+            false,
+            t,
+            |this, _, window, cx| step_default_preview_size(this, -1, window, cx),
+            cx,
+        ))
+        .child(
+            div().w(px(120.)).child(
+                Slider::new(&shell.settings_state.default_preview_size_slider)
+                    .accessibility_label(tr(lang, StrKey::ToolbarPreviewSizeA11y)),
+            ),
+        )
+        .child(render_action_button(
+            "btn-preview-size-inc-1",
+            "+1",
+            false,
+            false,
+            t,
+            |this, _, window, cx| step_default_preview_size(this, 1, window, cx),
+            cx,
+        ))
+        .child(render_action_button(
+            "btn-preview-size-inc-4",
+            "+4",
+            false,
+            false,
+            t,
+            |this, _, window, cx| step_default_preview_size(this, 4, window, cx),
+            cx,
+        ))
+        .child(
+            div()
+                .w(px(46.))
+                .text_right()
+                .type_meta()
+                .font_features(theme::tnum_features())
+                .text_color(t.muted.color())
+                .child(format!(
+                    "{} px",
+                    shell.settings_state.default_preview_size_draft
+                )),
+        );
+
+    let preview_size_row = render_expander_child_row(
+        "settings-row-preview-size",
+        tr(lang, StrKey::SettingsPreviewSizeTitle),
+        tr(lang, StrKey::SettingsPreviewSizeDesc),
+        preview_size_controls.into_any_element(),
+        wrap_at(360.0),
+        hi == Some("appearance-preview-size"),
+        t,
+    );
+
+    let preview_sync_buttons = h_flex()
+        .flex_wrap()
+        .gap(px(SPACE_SM))
+        .items_center()
+        .child(render_action_button(
+            "btn-adopt-toolbar-preview",
+            tr(lang, StrKey::SettingsPreviewAdoptToolbarBtn),
+            false,
+            false,
+            t,
+            |this, _, window, cx| adopt_toolbar_as_default_preview(this, window, cx),
+            cx,
+        ))
+        .child(render_action_button(
+            "btn-reset-default-preview",
+            tr(lang, StrKey::SettingsPreviewResetBtn),
+            false,
+            false,
+            t,
+            |this, _, window, cx| reset_default_preview(this, window, cx),
+            cx,
+        ));
+
+    let preview_sync_row = render_expander_child_row(
+        "settings-row-preview-sync",
+        tr(lang, StrKey::SettingsPreviewSyncTitle),
+        tr(lang, StrKey::SettingsPreviewSyncDesc),
+        preview_sync_buttons.into_any_element(),
+        wrap_at(340.0),
+        hi == Some("appearance-preview-sync"),
+        t,
+    );
+
+    let default_preview_expander = render_setting_expander(
+        "settings-card-default-preview",
+        "settings-header-default-preview",
+        EXPANDER_DEFAULT_PREVIEW,
+        "¶",
+        tr(lang, StrKey::SettingsDefaultPreviewTitle),
+        default_preview_desc,
+        None,
+        shell.settings_state.is_expanded(EXPANDER_DEFAULT_PREVIEW),
+        false,
+        hi == Some("appearance-default-preview"),
+        vec![
+            preview_text_block.into_any_element(),
+            preview_size_row.into_any_element(),
+            preview_sync_row.into_any_element(),
+        ],
+        t,
+        cx,
     );
 
     vec![
         theme_card.into_any_element(),
         backdrop_expander.into_any_element(),
         accent_card.into_any_element(),
+        typography_expander.into_any_element(),
+        default_preview_expander.into_any_element(),
     ]
 }
 

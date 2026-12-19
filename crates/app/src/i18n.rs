@@ -8,6 +8,7 @@
 use font_core::activator::RepairActionKind;
 use font_core::model::{
     AccentPreset, BackdropPref, LanguagePref, LicenseVerdict, TagColorKey, ThemeModePref,
+    UiScalePref,
 };
 use font_core::query::{LicenseFilter, SortOrder};
 use font_core::snapshot::SnapshotApplyMode;
@@ -333,6 +334,88 @@ define_strings! {
         "6 套预校准强调色，全模式满足 WCAG 2.2 AA 对比度标准",
         "Six WCAG 2.2 AA calibrated accent palettes across Light, Dark, and OLED"
     ),
+    SettingsTypographyTitle => ("字体与排版", "Typography & Layout"),
+    SettingsUiFontTitle => ("界面字体", "UI Font"),
+    SettingsUiFontDesc => (
+        "用于标题、列表与按钮，缺失时自动回退系统字体并即时生效",
+        "Used for titles, lists, and controls; falls back cleanly and applies immediately"
+    ),
+    SettingsCodeFontTitle => ("等宽 / 代码字体", "Monospace / Code Font"),
+    SettingsCodeFontDesc => (
+        "用于文件路径、OpenType 标签与 MCP 配置片段",
+        "Used for file paths, OpenType tags, and MCP snippets"
+    ),
+    SettingsUiScaleTitle => ("界面缩放", "Interface Scale"),
+    SettingsUiScaleDesc => (
+        "按比例调整根 rem 字号，联动缩放界面排版",
+        "Scales root rem size proportionally across the interface"
+    ),
+    SettingsTypographyPreviewTitle => ("实时排版预览", "Live Typography Preview"),
+    SettingsTypographyPreviewSampleTitle => (
+        "字体管理器 · Native Glass 排版预览",
+        "Font Manager · Native Glass Typography Preview"
+    ),
+    SettingsTypographyPreviewSampleBody => (
+        "清晰易读的中文与 Latin 正文层次，实时反映当前字体与缩放。",
+        "Clear Chinese and Latin body hierarchy reflecting the active fonts and scale."
+    ),
+    SettingsTypographyResetBtn => ("恢复默认排版", "Reset Typography"),
+    SettingsFontFollowSystem => ("跟随系统默认", "Follow System Default"),
+    SettingsFontPickerPlaceholder => (
+        "搜索已安装的字体家族…",
+        "Search installed font families…"
+    ),
+    SettingsFontPickerEmpty => ("未找到匹配的可用字体", "No matching font families"),
+    SettingsFontPickerMonoTag => ("等宽", "Mono"),
+    SettingsFontMissingBadge => ("缺失 · 已回退", "Missing · Fallback"),
+    SettingsTypographyResetNotice => (
+        "已恢复默认字体与界面缩放",
+        "Reset UI font, code font, and interface scale to defaults"
+    ),
+    SettingsDefaultPreviewTitle => ("默认预览", "Default Preview"),
+    SettingsPreviewTextTitle => ("默认预览文本", "Default Preview Text"),
+    SettingsPreviewTextDesc => (
+        "留空则按字族文种自动选择默认预览文本；支持一键填入预设并同步主工具栏",
+        "Leave empty for script-aware per-Family default preview text; pick a preset to save and sync the toolbar"
+    ),
+    SettingsPreviewTextPlaceholder => (
+        "留空则按字族文种自动选择默认预览文本…",
+        "Leave empty for script-aware per-Family default preview text…"
+    ),
+    SettingsPreviewSizeTitle => ("默认预览字号", "Default Preview Size"),
+    SettingsPreviewSizeDesc => (
+        "范围 8–96 px；保存后同步主工具栏，临时调整工具栏不会覆盖默认值",
+        "Range 8–96 px; syncs to the toolbar on save without toolbar edits overwriting it"
+    ),
+    SettingsPreviewSyncTitle => ("工具栏联动与恢复", "Toolbar Sync & Reset"),
+    SettingsPreviewSyncDesc => (
+        "主工具栏的文本与字号修改仅当前会话有效；可主动采纳为默认值或恢复默认",
+        "Toolbar text and size edits are session-only; adopt them as defaults or reset here"
+    ),
+    SettingsPreviewSaveBtn => ("保存", "Save"),
+    SettingsPreviewAdoptToolbarBtn => ("采用当前工具栏内容", "Use Current Toolbar"),
+    SettingsPreviewResetBtn => ("恢复默认预览", "Reset Default Preview"),
+    PreviewPresetAuto => ("自动（留空）", "Auto (Empty)"),
+    PreviewPresetEnglish => ("英文", "English"),
+    PreviewPresetChinese => ("中文", "Chinese"),
+    PreviewPresetMixed => ("中英混排", "Mixed"),
+    PreviewPresetNumbersSymbols => ("数字与符号", "Numbers & Symbols"),
+    SettingsPreviewSavedNotice => (
+        "已保存默认预览并同步主工具栏",
+        "Saved default preview and synced toolbar"
+    ),
+    SettingsPreviewAdoptedNotice => (
+        "已将当前工具栏内容设为默认预览",
+        "Adopted current toolbar preview as default"
+    ),
+    SettingsPreviewResetNotice => (
+        "已恢复默认预览文本与字号",
+        "Reset default preview text and size"
+    ),
+    ScaleCompact => ("紧凑 90%", "Compact 90%"),
+    ScaleStandard => ("标准 100%", "Standard 100%"),
+    ScaleComfortable => ("舒适 110%", "Comfortable 110%"),
+    ScaleLarge => ("大号 125%", "Large 125%"),
     OverrideHighContrast => (
         "系统已开启高对比度模式，窗口材质已强制回退为不透明纯色。",
         "Windows High Contrast is enabled; window material is forced to opaque."
@@ -694,6 +777,16 @@ pub const fn accent_preset_label(lang: LanguagePref, preset: AccentPreset) -> &'
     tr(lang, k)
 }
 
+pub const fn ui_scale_label(lang: LanguagePref, scale: UiScalePref) -> &'static str {
+    let k = match scale {
+        UiScalePref::Compact => StrKey::ScaleCompact,
+        UiScalePref::Standard => StrKey::ScaleStandard,
+        UiScalePref::Comfortable => StrKey::ScaleComfortable,
+        UiScalePref::Large => StrKey::ScaleLarge,
+    };
+    tr(lang, k)
+}
+
 pub const fn repair_kind_label(lang: LanguagePref, kind: RepairActionKind) -> &'static str {
     let k = match kind {
         RepairActionKind::RemoveDuplicate => StrKey::RepairRemoveDuplicate,
@@ -1051,6 +1144,48 @@ pub fn fmt_settings_port_desc(lang: LanguagePref, port: u16) -> String {
     }
 }
 
+pub fn fmt_settings_typography_desc(
+    lang: LanguagePref,
+    ui_font: &str,
+    code_font: &str,
+    scale: UiScalePref,
+) -> String {
+    let pct = scale.percent();
+    match lang {
+        LanguagePref::ZhCn => {
+            format!("界面：{ui_font} · 等宽：{code_font} · 缩放 {pct}%")
+        }
+        LanguagePref::En => {
+            format!("UI: {ui_font} · Mono: {code_font} · Scale {pct}%")
+        }
+    }
+}
+
+pub fn fmt_settings_font_missing(lang: LanguagePref, requested: &str) -> String {
+    let badge = tr(lang, StrKey::SettingsFontMissingBadge);
+    match lang {
+        LanguagePref::ZhCn => format!("{badge}：{requested}"),
+        LanguagePref::En => format!("{badge}: {requested}"),
+    }
+}
+
+pub fn fmt_settings_default_preview_desc(lang: LanguagePref, text: &str, size_px: u32) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return match lang {
+            LanguagePref::ZhCn => format!("文本：自动（按字族文种） · 字号 {size_px} px"),
+            LanguagePref::En => format!("Text: Auto (per-Family script) · Size {size_px} px"),
+        };
+    }
+    let mut chars = trimmed.chars();
+    let head: String = chars.by_ref().take(24).collect();
+    let ellipsis = if chars.next().is_some() { "…" } else { "" };
+    match lang {
+        LanguagePref::ZhCn => format!("文本：“{head}{ellipsis}” · 字号 {size_px} px"),
+        LanguagePref::En => format!("Text: \"{head}{ellipsis}\" · Size {size_px} px"),
+    }
+}
+
 pub fn fmt_error_banner(lang: LanguagePref, err: &str) -> String {
     format!("{}：{err}", tr(lang, StrKey::CommonErrorPrefix))
 }
@@ -1059,7 +1194,11 @@ pub fn fmt_error_banner(lang: LanguagePref, err: &str) -> String {
 mod tests {
     use font_core::model::LanguagePref;
 
-    use super::{StrKey, fmt_scan_progress, fmt_tray_status, tr};
+    use super::{
+        StrKey, fmt_scan_progress, fmt_settings_default_preview_desc, fmt_settings_font_missing,
+        fmt_settings_typography_desc, fmt_tray_status, tr, ui_scale_label,
+    };
+    use font_core::model::UiScalePref;
 
     #[test]
     fn every_string_key_has_non_empty_distinct_zh_and_en_translations() {
@@ -1108,5 +1247,91 @@ mod tests {
             fmt_scan_progress(LanguagePref::En, 842, 842),
             "Scanning 842/842"
         );
+    }
+
+    #[test]
+    fn typography_labels_and_formatters_adapt_to_language() {
+        assert_eq!(
+            ui_scale_label(LanguagePref::ZhCn, UiScalePref::Compact),
+            "紧凑 90%"
+        );
+        assert_eq!(
+            ui_scale_label(LanguagePref::En, UiScalePref::Compact),
+            "Compact 90%"
+        );
+        assert_eq!(
+            ui_scale_label(LanguagePref::ZhCn, UiScalePref::Standard),
+            "标准 100%"
+        );
+        assert_eq!(
+            ui_scale_label(LanguagePref::En, UiScalePref::Standard),
+            "Standard 100%"
+        );
+        assert_eq!(
+            ui_scale_label(LanguagePref::ZhCn, UiScalePref::Comfortable),
+            "舒适 110%"
+        );
+        assert_eq!(
+            ui_scale_label(LanguagePref::En, UiScalePref::Comfortable),
+            "Comfortable 110%"
+        );
+        assert_eq!(
+            ui_scale_label(LanguagePref::ZhCn, UiScalePref::Large),
+            "大号 125%"
+        );
+        assert_eq!(
+            ui_scale_label(LanguagePref::En, UiScalePref::Large),
+            "Large 125%"
+        );
+
+        let desc_zh = fmt_settings_typography_desc(
+            LanguagePref::ZhCn,
+            "Noto Sans SC",
+            "JetBrains Mono",
+            UiScalePref::Comfortable,
+        );
+        assert!(desc_zh.contains("Noto Sans SC"));
+        assert!(desc_zh.contains("JetBrains Mono"));
+        assert!(desc_zh.contains("110%"));
+
+        let desc_en = fmt_settings_typography_desc(
+            LanguagePref::En,
+            "Segoe UI Variable Text",
+            "Cascadia Mono",
+            UiScalePref::Standard,
+        );
+        assert!(desc_en.contains("Segoe UI Variable Text"));
+        assert!(desc_en.contains("Cascadia Mono"));
+        assert!(desc_en.contains("100%"));
+
+        let miss_zh = fmt_settings_font_missing(LanguagePref::ZhCn, "Ghost Sans");
+        assert!(miss_zh.contains("Ghost Sans"));
+        assert!(miss_zh.contains(tr(LanguagePref::ZhCn, StrKey::SettingsFontMissingBadge)));
+
+        let miss_en = fmt_settings_font_missing(LanguagePref::En, "Ghost Sans");
+        assert!(miss_en.contains("Ghost Sans"));
+        assert!(miss_en.contains(tr(LanguagePref::En, StrKey::SettingsFontMissingBadge)));
+    }
+
+    #[test]
+    fn default_preview_desc_handles_auto_and_truncates_utf8_safely() {
+        let auto_zh = fmt_settings_default_preview_desc(LanguagePref::ZhCn, "", 28);
+        assert!(auto_zh.contains("28 px"));
+        assert!(auto_zh.contains("自动"));
+
+        let auto_en = fmt_settings_default_preview_desc(LanguagePref::En, "   ", 32);
+        assert!(auto_en.contains("32 px"));
+        assert!(auto_en.contains("Auto"));
+
+        let long_cjk = "永和九年岁在癸丑暮春之初会于会稽山阴之兰亭修禊事也群贤毕至少长咸集";
+        let custom_zh = fmt_settings_default_preview_desc(LanguagePref::ZhCn, long_cjk, 40);
+        assert!(custom_zh.contains("40 px"));
+        assert!(custom_zh.contains('…'));
+        assert!(!custom_zh.contains("群贤毕至"));
+
+        let short_en = fmt_settings_default_preview_desc(LanguagePref::En, "Hello Font", 24);
+        assert!(short_en.contains("Hello Font"));
+        assert!(short_en.contains("24 px"));
+        assert!(!short_en.contains('…'));
     }
 }
