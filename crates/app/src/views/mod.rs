@@ -114,6 +114,7 @@ pub fn render_family_badges(
         badges = badges.child(
             div()
                 .id(("sys-lock", idx))
+                .block_mouse_except_scroll()
                 .px(px(SPACE_SM))
                 .py(px(2.))
                 .rounded(px(theme::RADIUS_CONTROL))
@@ -137,6 +138,7 @@ pub fn render_family_badges(
         badges = badges.child(
             div()
                 .id(("act-toggle", idx))
+                .test_support()
                 .aria_label(toggle_label)
                 .px(px(SPACE_SM))
                 .py(px(2.))

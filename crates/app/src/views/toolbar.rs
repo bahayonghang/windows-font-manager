@@ -121,6 +121,7 @@ fn render_compare_button(
 
     div()
         .id("btn-compare")
+        .test_support()
         .accessibility_id("btn-compare")
         .aria_label(label.clone())
         .h(px(30.))
@@ -324,6 +325,7 @@ fn render_view_switch(
         track = track.child(
             div()
                 .id(mode.id())
+                .test_support()
                 .accessibility_id(mode.id())
                 .aria_label(label)
                 .h(px(26.))

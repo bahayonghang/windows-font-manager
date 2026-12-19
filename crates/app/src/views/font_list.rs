@@ -171,6 +171,7 @@ fn render_list_row(
         .child(
             div()
                 .id(("row-info", idx))
+                .test_support()
                 .px(px(SPACE_SM))
                 .py(px(2.))
                 .rounded(px(theme::RADIUS_CONTROL))
@@ -191,6 +192,7 @@ fn render_list_row(
     div().px(px(SPACE_XL)).py(px(SPACE_XS)).child(
         v_flex()
             .id(("family-row", idx))
+            .test_support()
             .aria_label(family.family.clone())
             .relative()
             .px(px(SPACE_LG))

@@ -373,7 +373,7 @@ fn render_specimen_card(
     lookup: PreviewLookup,
     lang: LanguagePref,
     cx: &mut Context<AppShell>,
-) -> Stateful<Div> {
+) -> impl IntoElement + use<> {
     let t = cx.global::<UiTheme>().tokens;
     let hover = t.hover.color();
     let tnum = theme::tnum_features();
@@ -461,6 +461,7 @@ fn render_specimen_card(
                         .child(
                             div()
                                 .id(("spec-info", idx))
+                                .test_support()
                                 .px(px(SPACE_SM))
                                 .py(px(2.))
                                 .rounded(px(RADIUS_CONTROL))
@@ -487,6 +488,7 @@ fn render_specimen_card(
         .child(
             div()
                 .id(("spec-face-prev", idx))
+                .block_mouse_except_scroll()
                 .px(px(6.))
                 .py(px(1.))
                 .rounded(px(RADIUS_CONTROL))
@@ -523,6 +525,8 @@ fn render_specimen_card(
         .child(
             div()
                 .id(("spec-face-next", idx))
+                .block_mouse_except_scroll()
+                .test_support()
                 .px(px(6.))
                 .py(px(1.))
                 .rounded(px(RADIUS_CONTROL))
@@ -571,6 +575,8 @@ fn render_specimen_card(
         .child(
             div()
                 .id(("spec-size-val", idx))
+                .block_mouse_except_scroll()
+                .test_support()
                 .w(px(44.))
                 .text_center()
                 .type_meta()
@@ -592,6 +598,7 @@ fn render_specimen_card(
         .child(
             div()
                 .id(("spec-size-inc", idx))
+                .test_support()
                 .px(px(6.))
                 .py(px(1.))
                 .rounded(px(RADIUS_CONTROL))
@@ -618,6 +625,7 @@ fn render_specimen_card(
 
     v_flex()
         .id(("specimen-card", idx))
+        .test_support()
         .flex_1()
         .min_w_0()
         .p(px(SPACE_LG))

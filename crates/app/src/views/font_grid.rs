@@ -184,6 +184,7 @@ fn render_grid_card(
                                 .child(
                                     div()
                                         .id(("card-cmp", idx))
+                                        .test_support()
                                         .px(px(SPACE_SM))
                                         .py(px(1.))
                                         .rounded(px(theme::RADIUS_CONTROL))
@@ -221,6 +222,7 @@ fn render_grid_card(
                                 .child(
                                     div()
                                         .id(("card-info", idx))
+                                        .test_support()
                                         .px(px(SPACE_SM))
                                         .py(px(1.))
                                         .rounded(px(theme::RADIUS_CONTROL))

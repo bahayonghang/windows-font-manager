@@ -600,6 +600,7 @@ fn render_compare_column(
                 .child(
                     div()
                         .id(("compare-col-info", idx))
+                        .test_support()
                         .px(px(SPACE_SM))
                         .py(px(2.))
                         .rounded(px(RADIUS_CONTROL))

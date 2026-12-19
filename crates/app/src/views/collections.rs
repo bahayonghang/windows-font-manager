@@ -381,7 +381,7 @@ pub fn render_favorite_star_button(
     family: &FamilySummary,
     idx: usize,
     cx: &mut Context<AppShell>,
-) -> Stateful<Div> {
+) -> impl IntoElement + use<> {
     let t = cx.global::<UiTheme>().tokens;
     let hover = t.hover.color();
     let star_tint = t.tag_tint(TagColorKey::Amber);
@@ -390,6 +390,7 @@ pub fn render_favorite_star_button(
 
     div()
         .id(("fav-star", idx))
+        .test_support()
         .px(px(SPACE_XS))
         .py(px(2.))
         .rounded(px(RADIUS_CONTROL))

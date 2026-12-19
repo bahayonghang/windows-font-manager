@@ -97,6 +97,62 @@ impl Library {
 }
 
 #[test]
+fn family_click_and_details_share_a_target_but_modified_clicks_only_select() {
+    let Library { ui, shell, .. } = &mut Library::new();
+    for (view, row, info, next_row) in [
+        ("view-grid", "family-card", "card-info", "Family 03"),
+        ("view-list", "family-row", "row-info", "Family 01"),
+        ("view-specimen", "specimen-card", "spec-info", "Family 02"),
+    ] {
+        ui.update(|w, cx| w.click(view, cx));
+        ui.run_until_parked();
+        ui.update(|w, cx| {
+            let before = w.find((row, 0usize)).bounds();
+            w.click((row, 0usize), cx);
+            assert_eq!(w.find("preview-scope").label(), Some("Family 00"));
+            assert_eq!(w.find((row, 0usize)).bounds(), before);
+            assert!(shell.read(cx).is_family_selected("Family 00"));
+            w.press("escape", cx);
+            assert_eq!(w.find((row, 0usize)).bounds(), before);
+            w.press("down", cx);
+            assert!(shell.read(cx).is_family_selected(next_row));
+            w.press("up", cx);
+            for (control, shift, target) in
+                [(true, false, 2usize), (true, true, 3), (false, true, 1)]
+            {
+                w.click_with_modifiers(
+                    (row, target),
+                    Modifiers {
+                        control,
+                        shift,
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                let app = shell.read(cx);
+                assert!(!app.detail_state.is_open());
+                assert!(app.is_family_selected("Family 02"));
+                assert_eq!(app.is_family_selected("Family 00"), control);
+                assert_eq!(app.is_family_selected("Family 03"), control && shift);
+            }
+            w.click((info, 0usize), cx);
+            assert_eq!(w.find("preview-scope").label(), Some("Family 00"));
+            w.click("detail-close-btn", cx);
+            w.press("shift-right", cx);
+            let app = shell.read(cx);
+            assert!(
+                app.is_family_selected("Family 00"),
+                "{view}: Details resets the range anchor"
+            );
+            assert!(app.is_family_selected("Family 01"));
+            assert!(!app.is_family_selected("Family 02"));
+        });
+        ui.run_until_parked();
+        ui.update(|_, cx| assert!(!shell.read(cx).detail_state.is_open()));
+    }
+}
+
+#[test]
 fn grid_click_keeps_three_columns_and_navigation_at_the_same_position() {
     let Library { ui, shell, .. } = &mut Library::new();
     let positions = |ui: &mut VisualTestContext| {
@@ -120,6 +176,57 @@ fn grid_click_keeps_three_columns_and_navigation_at_the_same_position() {
     assert_eq!(positions(ui), before);
     ui.simulate_keystrokes("down");
     ui.update(|_, cx| assert!(shell.read(cx).is_family_selected("Family 04")));
+}
+
+#[test]
+fn dragging_and_independent_controls_do_not_dispatch_a_family_click() {
+    let Library { ui, shell, .. } = &mut Library::new();
+    ui.update(|w, cx| {
+        w.drag_to(("family-card", 1usize), ("family-card", 0usize), cx);
+        assert!(!shell.read(cx).detail_state.is_open());
+        w.click(("fav-star", 1usize), cx);
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        assert!(shell.read(cx).families()[1].favorite);
+        assert!(!shell.read(cx).detail_state.is_open());
+        w.click(("act-toggle", 1usize), cx);
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        assert!(shell.read(cx).families()[1].is_active());
+        assert!(!shell.read(cx).detail_state.is_open());
+        w.click(("card-cmp", 1usize), cx);
+        w.click(("card-cmp", 2usize), cx);
+        assert_eq!(shell.read(cx).compare_state.count(), 2);
+        assert!(!shell.read(cx).detail_state.is_open());
+        w.click("btn-compare", cx);
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        let before = w.find(("compare-col-info", 1usize)).bounds();
+        w.click(("compare-col-info", 1usize), cx);
+        assert_eq!(w.find("preview-scope").label(), Some("Family 02"));
+        assert_eq!(w.find(("compare-col-info", 1usize)).bounds(), before);
+        w.press("escape", cx);
+        assert!(shell.read(cx).compare_state.active);
+        assert_eq!(shell.read(cx).compare_state.count(), 2);
+        w.click("btn-compare", cx);
+        w.click("view-specimen", cx);
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        // A single-Face Family has no next Face. Neither this nor the inactive
+        // reset control should fall through to the underlying specimen card.
+        for control in ["spec-face-next", "spec-size-val", "spec-size-inc"] {
+            w.click((control, 1usize), cx);
+            assert!(!shell.read(cx).detail_state.is_open(), "{control}");
+        }
+        assert!(shell.read(cx).specimen_state.has_custom_size("Family 01"));
+        w.click(("spec-size-val", 1usize), cx);
+        assert!(!shell.read(cx).specimen_state.has_custom_size("Family 01"));
+        assert!(!shell.read(cx).detail_state.is_open());
+    });
 }
 
 #[test]

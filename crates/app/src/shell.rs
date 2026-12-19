@@ -1132,12 +1132,7 @@ impl AppShell {
             window.focus(&self.root_focus, cx);
             cx.notify();
         } else {
-            self.selected_families.clear();
-            self.selected_families.insert(family.clone());
-            self.selected_family = Some(family.clone());
-            self.selection_anchor = Some(family.clone());
-            window.focus(&self.root_focus, cx);
-            open_detail_for_family(self, &family, window, cx);
+            self.open_detail_panel(family, window, cx);
         }
     }
 
@@ -1380,12 +1375,8 @@ impl AppShell {
             .position(|f| f.family.eq_ignore_ascii_case(&family))
         {
             let exact = self.families[idx].family.clone();
-            self.selected_families.clear();
-            self.selected_families.insert(exact.clone());
-            self.selected_family = Some(exact.clone());
-            self.selection_anchor = Some(exact.clone());
             self.scroll_to_family_index(idx);
-            open_detail_for_family(self, &exact, window, cx);
+            self.open_detail_panel(exact, window, cx);
         } else {
             self.nav = Nav::Library;
             self.active_collection_filter = None;
@@ -1397,14 +1388,10 @@ impl AppShell {
                 .update(cx, |s, cx| s.set_value("", window, cx));
             self.opentype_feature_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
-            self.selected_families.clear();
-            self.selected_families.insert(family.clone());
-            self.selected_family = Some(family.clone());
-            self.selection_anchor = Some(family.clone());
-            self.pending_jump_family = Some(family.clone());
             self.reload_cached(cx);
             self.preview_cache.bump_generation();
-            open_detail_for_family(self, &family, window, cx);
+            self.open_detail_panel(family.clone(), window, cx);
+            self.pending_jump_family = Some(family);
         }
     }
 
@@ -1836,9 +1823,11 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.pending_jump_family = None;
         self.selected_families.clear();
         self.selected_families.insert(family.clone());
         self.selected_family = Some(family.clone());
+        self.selection_anchor = Some(family.clone());
         open_detail_for_family(self, &family, window, cx);
     }
 
@@ -3422,7 +3411,7 @@ impl AppShell {
                 .gap(px(SPACE_SM))
                 .items_center()
                 .bg(t.bar_bg.color())
-                .border_b_1()
+                .border_t_1()
                 .border_color(t.divider.color())
                 .child(
                     div()
@@ -3861,7 +3850,6 @@ impl Render for AppShell {
                             .border_color(t.border.color())
                             .rounded_tl(px(theme::RADIUS_CARD))
                             .child(toolbar)
-                            .when_some(self.render_batch_bar(cx), |el, bar| el.child(bar))
                             .when_some(self.last_notice.clone(), |el, note| {
                                 el.child(
                                     div()
@@ -3890,7 +3878,10 @@ impl Render for AppShell {
                                     .w_full()
                                     .items_start()
                                     .child(content),
-                            ),
+                            )
+                            // Collapsing multi-selection to the preview target must
+                            // not shift the top of any virtualized browser.
+                            .when_some(self.render_batch_bar(cx), |el, bar| el.child(bar)),
                     ),
             )
             .when_some(detail_modal, |el, dlg| el.child(dlg))
