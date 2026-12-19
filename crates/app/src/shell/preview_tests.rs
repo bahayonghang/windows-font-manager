@@ -771,9 +771,9 @@ fn context_details_and_search_jump_keep_focus_and_escape_on_the_top_layer() {
 // snapping to device pixels. This also catches a view using the wrong tokens.
 fn painted_control(
     w: &gpui_kit::Window,
-    id: impl Into<gpui_kit::ElementId>,
+    element: gpui_kit::test::ElementSnapshot,
 ) -> (Tint, Tint, gpui_kit::BorderStyle) {
-    let bounds = w.find(id).bounds().scale(w.scale_factor());
+    let bounds = element.bounds().scale(w.scale_factor());
     let mut quads = w.painted_quads().into_iter().filter(|q| {
         let near = |a, b| (f64::from(a) - f64::from(b)).abs() <= 1.;
         near(q.bounds.left(), bounds.left())
@@ -810,8 +810,8 @@ fn selected_face_metadata_passes_aa_on_the_painted_preview_in_six_groups() {
                     cx.global_mut::<UiTheme>().tokens = t;
                     shell.update(cx, |_, cx| cx.notify());
                     w.render_frame(cx);
-                    let (card, ..) = painted_control(w, "preview-scope");
-                    let (fill, edge, _) = painted_control(w, ("detail-face-row", 0usize));
+                    let (card, ..) = painted_control(w, w.find("preview-scope"));
+                    let (fill, edge, _) = painted_control(w, w.find_by_label("Regular"));
                     assert_eq!(card.alpha, 1.);
                     let bg = fill.over(card);
                     let contrast = ratio(t.muted, bg);
@@ -833,12 +833,13 @@ fn keyboard_focus_is_distinct_from_selection_without_resizing_a_face() {
     ui.simulate_keystrokes("tab shift-tab shift-tab shift-tab shift-tab");
     ui.run_until_parked();
     ui.update(|w, cx| {
-        let face = ("detail-face-row", 0usize);
-        let bounds = w.find(face).bounds();
+        let face = w.find_by_label("Regular");
+        let bounds = face.bounds();
         let (fill, focus, focused_style) = painted_control(w, face);
         w.press("tab", cx);
+        let face = w.find_by_label("Regular");
+        assert_eq!(bounds, face.bounds());
         let (selected, idle, idle_style) = painted_control(w, face);
-        assert_eq!(bounds, w.find(face).bounds());
         assert_eq!(fill, selected);
         assert_ne!(focus, idle);
         assert_ne!(focused_style, idle_style);
@@ -872,7 +873,7 @@ fn keyboard_face_choice_stays_visible_and_survives_a_catalog_reorder() {
     });
     ui.run_until_parked();
     ui.update(|w, cx| {
-        assert!(w.find(("detail-face-row", 1usize)).visible());
+        assert!(w.find_by_label("Bold").visible());
         w.press("enter", cx);
     });
     ui.run_until_parked();
@@ -894,6 +895,15 @@ fn keyboard_face_choice_stays_visible_and_survives_a_catalog_reorder() {
         bold,
         "keep the Face, not its previous list index"
     );
+    ui.update(|w, cx| {
+        let detail = shell.read(cx).detail_state.detail.as_ref().unwrap();
+        assert_eq!(detail.faces[2].id, bold);
+        let row = w.find_by_label("Bold");
+        assert!(row.visible());
+        assert_eq!(painted_control(w, row).2, gpui_kit::BorderStyle::Dashed);
+        w.press("enter", cx);
+    });
+    assert_eq!(selected(ui), bold, "Enter must still select Bold");
 }
 
 #[test]

@@ -1494,8 +1494,15 @@ fn render_face_row(
         .map(format_file_size)
         .unwrap_or_else(|| "—".to_owned());
 
-    scrollable_action(("detail-face-row", idx), window, cx)
+    // The focus handle and the row must follow the file and TTC index,
+    // not the position occupied by this Face before a catalog refresh.
+    let row_id = (
+        ElementId::Path(face.id.path.clone().into()),
+        format!("detail-face-row-{}", face.id.index),
+    );
+    scrollable_action(row_id, window, cx)
         .test_support()
+        .aria_label(face.style.clone())
         .flex()
         .flex_col()
         .aria_selected(selected)
