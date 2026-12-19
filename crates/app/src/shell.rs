@@ -1922,6 +1922,23 @@ impl AppShell {
         }
     }
 
+    pub(crate) fn dismiss_unavailable_preview(
+        &mut self,
+        load_error: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A forced dismissal must not replace the operation's file paths with
+        // a secondary read failure. Keep any partial success with its error.
+        if let Some(error) = self.detail_state.error.take() {
+            self.last_notice = self.detail_state.notice.take();
+            self.last_error = Some(error);
+        } else if let Some(error) = load_error {
+            self.last_error = Some(error);
+        }
+        self.close_detail_panel(window, cx);
+    }
+
     pub fn set_family_license_override(
         &mut self,
         family: String,
@@ -3138,25 +3155,19 @@ impl AppShell {
         let Some(open) = self.detail_state.open_family.clone() else {
             return;
         };
-        if let Some(cat) = catalog {
-            if cat.jump_candidates.iter().any(|f| f.family == open) {
+        let missing = match catalog {
+            Some(cat) if cat.jump_candidates.iter().any(|f| f.family == open) => {
                 return refresh_open_detail(self, cx);
             }
-            // A rescan can remove the last failed Face. Preserve the file
-            // error instead of issuing a doomed detail query over it.
-            if let Some(error) = self.detail_state.error.take() {
-                self.last_notice = self.detail_state.notice.take();
-                self.last_error = Some(error);
-            } else if !after_trash && self.last_error.is_none() {
-                self.last_error = Some(match self.language {
-                    LanguagePref::ZhCn => format!("目录中已找不到字族「{open}」"),
-                    LanguagePref::En => format!("Family \"{open}\" is no longer in the catalog"),
-                });
-            }
-        } else if !self.detail_state.loading {
-            return; // A failed read is not evidence that a loaded Family disappeared.
-        }
-        self.close_detail_panel(window, cx);
+            Some(_) if !after_trash && self.last_error.is_none() => Some(match self.language {
+                LanguagePref::ZhCn => format!("目录中已找不到字族「{open}」"),
+                LanguagePref::En => format!("Family \"{open}\" is no longer in the catalog"),
+            }),
+            // A failed read is not evidence that a loaded Family disappeared.
+            None if !self.detail_state.loading => return,
+            _ => None,
+        };
+        self.dismiss_unavailable_preview(missing, window, cx);
     }
 
     fn reconcile_catalog_targets(&mut self, cat: &LoadedCatalog) {

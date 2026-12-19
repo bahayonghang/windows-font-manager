@@ -831,6 +831,12 @@ fn moving_a_preview_to_trash_dismisses_only_that_family_without_a_load_error() {
     }
 }
 
+fn visible(w: &gpui_kit::Window, text: &str) -> bool {
+    gpui_kit::base::test_support::texts(w)
+        .iter()
+        .any(|t| t.visible() && t.text().contains(text))
+}
+
 fn assert_preview_feedback(w: &gpui_kit::Window, message: &str) {
     let dialog = w.find("preview-scope").bounds();
     let header = w.find("detail-panel-header").bounds();
@@ -881,9 +887,9 @@ fn failed_trash_keeps_the_preview_and_reports_the_missing_file() {
     });
 }
 
-#[test]
-fn rescan_removing_the_last_failed_face_preserves_the_file_error() {
-    let Library { ui, shell, _dir } = &mut Library::new();
+fn preview_with_failed_trash() -> Library {
+    let mut lib = Library::new();
+    let Library { ui, _dir, .. } = &mut lib;
     ui.update(|w, cx| w.click(("family-card", 1usize), cx));
     ui.run_until_parked();
     fs::remove_file(_dir.path().join("fonts/Family 01.ttf")).unwrap();
@@ -893,8 +899,47 @@ fn rescan_removing_the_last_failed_face_preserves_the_file_error() {
         w.press("enter", cx);
     });
     ui.run_until_parked();
-    ui.update(|w, cx| {
-        assert_preview_feedback(w, "Family 01.ttf");
+    ui.update(|w, _| assert_preview_feedback(w, "Family 01.ttf"));
+    lib
+}
+
+#[test]
+fn failed_reread_returns_the_file_error_to_the_browser_not_a_reopened_preview() {
+    for catalog_supersedes_detail in [true, false] {
+        let Library { ui, shell, _dir } = &mut preview_with_failed_trash();
+        let original = ui.update(|_, cx| {
+            shell.update(cx, |app, cx| {
+                let original = app.service.replace(unreadable_catalog(_dir)).unwrap();
+                crate::views::detail_panel::refresh_open_detail(app, cx);
+                if catalog_supersedes_detail {
+                    app.reload_cached(cx);
+                }
+                original
+            })
+        });
+        ui.run_until_parked();
+        ui.update(|w, cx| {
+            let app = shell.read(cx);
+            assert!(!app.detail_state.is_open() && app.root_focus.is_focused(w));
+            let error = app.last_error().unwrap();
+            assert!(error.contains("Family 01.ttf"), "{error}");
+            shell.update(cx, |app, _| app.service = Some(original));
+            w.click(("family-card", 1usize), cx);
+        });
+        ui.run_until_parked();
+        ui.update(|w, cx| {
+            assert_eq!(w.find("preview-scope").label(), Some("Family 01"));
+            assert_eq!(shell.read(cx).last_error(), None);
+            w.press("escape", cx);
+            assert!(visible(w, "Family 01.ttf"));
+        });
+    }
+}
+
+#[test]
+fn rescan_removing_the_last_failed_face_preserves_the_file_error() {
+    let Library { ui, shell, .. } = &mut preview_with_failed_trash();
+    ui.update(|_, cx| {
         shell.update(cx, |app, cx| {
             app.service_arc().unwrap().scan().unwrap();
             app.reload_cached(cx);
@@ -1182,11 +1227,6 @@ fn catalog_retry_clears_only_the_read_error_not_the_failed_trash_operation() {
     fs::remove_file(_dir.path().join("fonts/Family 00.ttf")).unwrap();
     ui.simulate_keystrokes("delete");
     ui.run_until_parked();
-    let visible = |w: &gpui_kit::Window, text: &str| {
-        gpui_kit::base::test_support::texts(w)
-            .iter()
-            .any(|t| t.visible() && t.text().contains(text))
-    };
     let broken = unreadable_catalog(_dir);
     let original = ui.update(|w, cx| {
         assert!(visible(w, "Family 00.ttf"));

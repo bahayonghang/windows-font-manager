@@ -288,8 +288,7 @@ fn load_detail(shell: &mut AppShell, family: &str, cx: &mut Context<AppShell>) {
                     cx.notify();
                 }
                 DetailApplyOutcome::Failed(err) => {
-                    shell.set_error(Some(err));
-                    shell.close_detail_panel(window, cx);
+                    shell.dismiss_unavailable_preview(Some(err), window, cx);
                 }
             }
         });
