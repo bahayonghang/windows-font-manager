@@ -347,6 +347,7 @@ pub fn render_compare_view(
             picker = picker.child(
                 div()
                     .id(("compare-quick-add", ix))
+                    .test_support()
                     .px(px(SPACE_SM))
                     .py(px(2.))
                     .rounded(px(RADIUS_CONTROL))

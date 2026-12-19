@@ -586,6 +586,45 @@ fn closing_a_loading_family_and_refreshing_the_next_only_shows_the_next_note() {
 }
 
 #[test]
+fn trash_from_compare_frees_the_slot_without_retargeting_delete() {
+    let Library { ui, shell, .. } = &mut Library::filtered_compare();
+    ui.update(|w, cx| {
+        w.right_click("detail-panel-header", cx);
+        w.press("end", cx);
+        w.press("enter", cx);
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        let app = shell.read(cx);
+        assert!(app.compare_state.active && !app.detail_state.is_open());
+        assert_eq!(app.trash_state.trash_items[0].family_name, "Family 00");
+        w.press("delete", cx);
+    });
+    ui.run_until_parked();
+    ui.update(|w, cx| {
+        let app = shell.read(cx);
+        let moved: Vec<_> = app
+            .trash_state
+            .trash_items
+            .iter()
+            .map(|item| item.family_name.as_str())
+            .collect();
+        assert_eq!(
+            (app.compare_state.count(), moved),
+            (3, vec!["Family 00"]),
+            "remaining pins: {:?}",
+            app.compare_state.families
+        );
+        assert!(!app.is_in_compare("Family 00"));
+        for name in ["Family 01", "Family 02", "Family 03"] {
+            assert!(app.is_in_compare(name));
+        }
+        w.click(("compare-quick-add", 0usize), cx);
+        assert!(shell.read(cx).is_in_compare("Family 10"));
+    });
+}
+
+#[test]
 fn moving_a_preview_to_trash_dismisses_only_that_family_without_a_load_error() {
     let Library { ui, shell, .. } = &mut Library::new();
     for (index, switch) in [(1usize, false), (2, true)] {

@@ -1097,16 +1097,21 @@ impl AppShell {
             || (self.compare_state.active && self.is_in_compare(name))
     }
 
+    fn clear_selection(&mut self) {
+        self.selected_families.clear();
+        self.selected_family = None;
+        self.selection_anchor = None;
+    }
+
     // A preview can select a single Family outside the browser filter. Once
     // its owning view is gone, neither it nor a substitute is a batch target.
     fn release_hidden_selection(&mut self) {
-        if let Some(name) = self.selected_family.as_deref()
+        if self.selected_families.len() == 1
+            && let Some(name) = self.selected_family.as_deref()
             && !self.owns_preview_target(name)
             && !self.families.iter().any(|f| f.family == name)
         {
-            self.selected_families.remove(name);
-            self.selected_family = None;
-            self.selection_anchor = None;
+            self.clear_selection();
         }
     }
 
@@ -3053,6 +3058,40 @@ impl AppShell {
         .detach();
     }
 
+    fn reconcile_catalog_targets(&mut self, cat: &LoadedCatalog) {
+        // Only the unfiltered catalog distinguishes a deleted Family from one
+        // outside the current search. Removing a pin also drops its cached detail.
+        let exists = |name: &str| cat.jump_candidates.iter().any(|f| f.family == name);
+        for name in self.compare_state.families.clone() {
+            if !exists(&name) {
+                self.compare_state.remove_family(&name);
+            }
+        }
+        if self.selected_families.len() == 1
+            && let Some(name) = self.selected_family.as_deref()
+        {
+            if !exists(name) {
+                // Delete must not silently acquire the first unrelated result.
+                self.clear_selection();
+                return;
+            }
+            if self.owns_preview_target(name) {
+                return;
+            }
+        }
+        // Keep intentional deselection across refreshes. Only a newly
+        // populated browser needs an initial cursor.
+        let initialize = self.families.is_empty() && !self.compare_state.active;
+        if initialize || self.selected_family.is_some() {
+            reconcile_family_selection(
+                &cat.families,
+                &mut self.selected_family,
+                &mut self.selection_anchor,
+                &mut self.selected_families,
+            );
+        }
+    }
+
     pub(crate) fn reload_cached(&mut self, cx: &mut Context<Self>) {
         self.input_debounce.cancel_pending();
         let Some(svc) = self.service.clone() else {
@@ -3094,25 +3133,7 @@ impl AppShell {
 
                 match outcome {
                     Ok(cat) => {
-                        // A preview (or its Compare column after dismissal) can
-                        // still own the selection outside the filtered browser.
-                        // Only the unfiltered catalog can confirm it still exists.
-                        let keep_target = shell.selected_families.len() == 1
-                            && shell.selected_family.as_ref().is_some_and(|name| {
-                                shell.owns_preview_target(name)
-                                    && cat.jump_candidates.iter().any(|f| &f.family == name)
-                            });
-                        // Keep intentional deselection across refreshes. Only a
-                        // newly populated browser needs an initial cursor.
-                        let initialize = shell.families.is_empty() && !shell.compare_state.active;
-                        if !keep_target && (initialize || shell.selected_family.is_some()) {
-                            reconcile_family_selection(
-                                &cat.families,
-                                &mut shell.selected_family,
-                                &mut shell.selection_anchor,
-                                &mut shell.selected_families,
-                            );
-                        }
+                        shell.reconcile_catalog_targets(&cat);
                         shell
                             .trash_state
                             .apply_loaded(Some(cat.trash_items), libraries);
