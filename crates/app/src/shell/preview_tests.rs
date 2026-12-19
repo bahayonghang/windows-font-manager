@@ -33,6 +33,10 @@ impl Library {
     }
 
     fn with_scale(ui_scale: UiScalePref) -> Self {
+        Self::with_language(ui_scale, LanguagePref::ZhCn)
+    }
+
+    fn with_language(ui_scale: UiScalePref, language: LanguagePref) -> Self {
         let mut cx = TestAppContext::single();
         let exe = std::env::current_exe().unwrap();
         let dir = TempDir::new_in(exe.parent().unwrap()).unwrap();
@@ -91,7 +95,7 @@ impl Library {
         let mut shell = None;
         let window = cx.open_window(size(px(1280.), px(820.)), |window, cx| {
             let view = cx.new(|cx| {
-                let mut app = AppShell::new(LanguagePref::ZhCn, window, cx);
+                let mut app = AppShell::new(language, window, cx);
                 app.service = Some(Arc::new(svc));
                 app.reload_cached(cx);
                 app
@@ -652,6 +656,25 @@ fn keys_belong_to_the_preview_until_focus_returns_to_the_browser() {
     assert!(in_browser(ui));
     ui.simulate_keystrokes("right");
     ui.update(|_, cx| assert!(shell.read(cx).is_family_selected("Family 02")));
+}
+
+#[test]
+fn preview_close_has_a_bilingual_accessible_name_in_the_dictionary() {
+    use crate::i18n::{StrKey, tr};
+
+    let labels = [LanguagePref::ZhCn, LanguagePref::En].map(|lang| {
+        let Library { ui, .. } = &mut Library::with_language(UiScalePref::Standard, lang);
+        ui.update(|w, cx| {
+            w.click(("card-info", 0usize), cx);
+            w.find("detail-close-btn").label().unwrap().to_owned()
+        })
+    });
+    assert_eq!(labels, ["关闭预览", "Close preview"]);
+    assert!(
+        StrKey::ALL
+            .iter()
+            .any(|&key| [tr(LanguagePref::ZhCn, key), tr(LanguagePref::En, key)] == labels)
+    );
 }
 
 #[test]

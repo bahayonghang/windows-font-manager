@@ -687,7 +687,7 @@ fn render_title(
         )
         .child(
             dialog_action("detail-close-btn", t)
-                .aria_label(crate::i18n::pick(lang, "关闭预览", "Close preview"))
+                .aria_label(tr(lang, StrKey::DetailClose))
                 .test_support()
                 .w(px(26.))
                 .h(px(26.))

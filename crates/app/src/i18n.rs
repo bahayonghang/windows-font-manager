@@ -174,6 +174,7 @@ define_strings! {
 
     // --- Detail Panel ---
     DetailLoading => ("正在加载字族详情…", "Loading family details…"),
+    DetailClose => ("关闭预览", "Close preview"),
     DetailFavActive => ("★ 已收藏", "★ Favorited"),
     DetailFavAdd => ("☆ 收藏", "☆ Favorite"),
     DetailCompareAdded => ("已加入对比", "In Compare"),
