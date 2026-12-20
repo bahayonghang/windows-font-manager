@@ -16,7 +16,6 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
-use font_core::activator::RepairRegistryReport;
 use font_core::audit::{AuditEntry, AuditFilter};
 use font_core::model::{
     AccentPreset, BackdropPref, ClientPermission, DEFAULT_PREVIEW_SIZE_PX, LanguagePref,
@@ -44,11 +43,11 @@ use crate::views::settings::companion::{
 };
 use crate::views::settings::index::{
     DEFAULT_EXPANDED_EXPANDERS, DetailScrollItem, EXPANDER_REGISTRY_REPAIR, FontPickerTarget,
-    NavRailKeyOutcome, PreviewPresetKind, SettingIndexEntry, SettingsCategory,
-    SettingsEscapeAction, SettingsNavRailKeyState, SettingsSearchIndex, build_font_picker_options,
-    category_detail_items, clamp_preview_size_px, compute_settings_layout,
-    display_default_preview_text, is_narrow_rail, resolve_scroll_index, resolve_settings_escape,
-    sanitize_system_font_families,
+    GlobalAuditTotalState, NavRailKeyOutcome, PreviewPresetKind, RegistryRepairAttemptState,
+    SettingIndexEntry, SettingsCategory, SettingsEscapeAction, SettingsNavRailKeyState,
+    SettingsSearchIndex, build_font_picker_options, category_detail_items, clamp_preview_size_px,
+    compute_settings_layout, display_default_preview_text, fetch_audit_page_and_global_total,
+    is_narrow_rail, resolve_scroll_index, resolve_settings_escape, sanitize_system_font_families,
 };
 use crate::views::settings::sections::{
     render_agent_section, render_appearance_section, render_libraries_section,
@@ -87,11 +86,12 @@ pub struct SettingsState {
     pub copied_feedback: Option<&'static str>,
     pub copy_seq: u64,
     pub mcp_client_tab: &'static str,
-    pub repair_report: Option<RepairRegistryReport>,
+    pub repair_attempt: RegistryRepairAttemptState,
     pub repair_confirm_open: bool,
     pub repair_dialog_focus: FocusHandle,
     pub audit_entries: Vec<AuditEntry>,
     pub audit_total: usize,
+    pub audit_global_total: GlobalAuditTotalState,
     pub audit_offset: usize,
     pub audit_gen: u64,
     pub font_picker_target: Option<FontPickerTarget>,
@@ -266,11 +266,12 @@ impl SettingsState {
             copied_feedback: None,
             copy_seq: 0,
             mcp_client_tab: "claude",
-            repair_report: None,
+            repair_attempt: RegistryRepairAttemptState::default(),
             repair_confirm_open: false,
             repair_dialog_focus: cx.focus_handle(),
             audit_entries: Vec::new(),
             audit_total: 0,
+            audit_global_total: GlobalAuditTotalState::Loading,
             audit_offset: 0,
             audit_gen: 0,
             font_picker_target: None,
@@ -1100,6 +1101,7 @@ pub fn run_registry_repair_dry_run(shell: &mut AppShell, cx: &mut Context<AppShe
         .settings_state
         .expanded
         .insert(EXPANDER_REGISTRY_REPAIR);
+    shell.settings_state.repair_attempt.begin_dry_run();
     shell.set_notice(Some(
         crate::i18n::pick(
             shell.language(),
@@ -1134,11 +1136,15 @@ pub fn run_registry_repair_dry_run(shell: &mut AppShell, cx: &mut Context<AppShe
                             report.actions.len()
                         ),
                     };
-                    shell.settings_state.repair_report = Some(report);
+                    shell.settings_state.repair_attempt.finish_ok(report);
                     shell.set_notice(Some(msg));
                     shell.set_error(None);
                 }
                 Err(err) => {
+                    shell
+                        .settings_state
+                        .repair_attempt
+                        .finish_err(true, err.to_string());
                     shell.set_error(Some(err.to_string()));
                 }
             }
@@ -1153,6 +1159,7 @@ pub fn execute_registry_repair_apply(shell: &mut AppShell, cx: &mut Context<AppS
         return;
     };
     shell.settings_state.repair_confirm_open = false;
+    shell.settings_state.repair_attempt.begin_apply();
     shell.set_notice(Some(
         crate::i18n::pick(
             shell.language(),
@@ -1196,12 +1203,16 @@ pub fn execute_registry_repair_apply(shell: &mut AppShell, cx: &mut Context<AppS
                         }
                     };
                     shell.set_notice(Some(msg));
-                    shell.settings_state.repair_report = Some(report);
+                    shell.settings_state.repair_attempt.finish_ok(report);
                     shell.set_error(None);
                     shell.reload_cached(cx);
                     refresh_audit_log(shell, cx);
                 }
                 Err(err) => {
+                    shell
+                        .settings_state
+                        .repair_attempt
+                        .finish_err(false, err.to_string());
                     shell.set_error(Some(err.to_string()));
                 }
             }
@@ -1488,12 +1499,14 @@ pub fn refresh_audit_log(shell: &mut AppShell, cx: &mut Context<AppShell>) {
     let offset = shell.settings_state.audit_offset;
     shell.settings_state.audit_gen = shell.settings_state.audit_gen.wrapping_add(1);
     let req_gen = shell.settings_state.audit_gen;
+    shell.settings_state.audit_global_total = GlobalAuditTotalState::Loading;
 
     cx.spawn(async move |this, cx| {
-        let res = cx
+        let (res, global_total) = cx
             .background_executor()
             .spawn(async move {
-                svc.list_audit_log(
+                fetch_audit_page_and_global_total(
+                    &svc,
                     &filter,
                     PageParams::new(Some(AUDIT_PAGE_SIZE), Some(offset)),
                 )
@@ -1504,6 +1517,7 @@ pub fn refresh_audit_log(shell: &mut AppShell, cx: &mut Context<AppShell>) {
             if shell.settings_state.audit_gen != req_gen {
                 return;
             }
+            shell.settings_state.audit_global_total = global_total;
             match res {
                 Ok(page) => {
                     shell.settings_state.audit_entries = page.items;
@@ -1511,7 +1525,7 @@ pub fn refresh_audit_log(shell: &mut AppShell, cx: &mut Context<AppShell>) {
                     shell.set_error(None);
                 }
                 Err(err) => {
-                    shell.set_error(Some(err.to_string()));
+                    shell.set_error(Some(err));
                 }
             }
             cx.notify();
@@ -1858,10 +1872,9 @@ fn render_nav_rail(
                         el.hover(move |s| s.bg(hover))
                             .active(move |s| s.bg(pressed))
                     })
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                         this.settings_state.active_category = cat;
                         this.settings_state.nav_rail_key.focused = cat;
-                        window.focus(&this.settings_state.nav_rail_focus, cx);
                         if cat == SettingsCategory::Agent {
                             refresh_audit_log(this, cx);
                         }
@@ -1966,10 +1979,9 @@ fn render_nav_rail(
                         el.hover(move |s| s.bg(hover))
                             .active(move |s| s.bg(pressed))
                     })
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                         this.settings_state.active_category = cat;
                         this.settings_state.nav_rail_key.focused = cat;
-                        window.focus(&this.settings_state.nav_rail_focus, cx);
                         if cat == SettingsCategory::Agent {
                             refresh_audit_log(this, cx);
                         }
@@ -2469,8 +2481,8 @@ pub fn render_settings_confirm_dialog(
     let lang = shell.language();
     let count = shell
         .settings_state
-        .repair_report
-        .as_ref()
+        .repair_attempt
+        .latest_report()
         .map_or(0, |r| r.actions.len());
     let entity = cx.entity().downgrade();
     let entity_cancel = entity.clone();

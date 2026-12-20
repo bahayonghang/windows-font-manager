@@ -52,7 +52,7 @@ use crate::views::settings::{
 };
 use crate::views::trash::{detach_library, switch_active_library, trigger_add_library_picker};
 
-fn language_label(lang: LanguagePref) -> &'static str {
+pub(super) fn language_label(lang: LanguagePref) -> &'static str {
     match lang {
         LanguagePref::ZhCn => "简体中文 (zh-CN)",
         LanguagePref::En => "English (en)",
@@ -921,7 +921,7 @@ pub fn render_libraries_section(
     );
 
     let mut repair_children: Vec<AnyElement> = Vec::new();
-    match &shell.settings_state.repair_report {
+    match shell.settings_state.repair_attempt.latest_report() {
         None => {
             repair_children.push(
                 render_expander_body_block(

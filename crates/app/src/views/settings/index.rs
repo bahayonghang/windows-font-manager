@@ -7,10 +7,13 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use font_core::audit::AuditEntry;
+use font_core::activator::RepairRegistryReport;
+use font_core::audit::{AuditEntry, AuditFilter};
 use font_core::model::{
-    AgentPolicyConfig, AppearanceConfig, BackdropPref, LanguagePref, ThemeModePref,
+    AgentPolicyConfig, AppearanceConfig, BackdropPref, LanguagePref, Page, StatusSummary,
+    ThemeModePref,
 };
+use wfm::{FontService, PageParams};
 
 use crate::i18n::{StrKey, tr};
 use crate::icons::AppIcon;
@@ -1016,6 +1019,110 @@ pub fn resolve_wfm_exe_path() -> PathBuf {
         }
     }
     PathBuf::from(bin_name)
+}
+
+/// Explicitly configured Agent client entries in `agent_policy.clients`.
+///
+/// Unlike `merged_agent_clients`, this never folds in built-in defaults or audit-only callers.
+pub fn configured_agent_client_count(policy: &AgentPolicyConfig) -> usize {
+    policy.clients.len()
+}
+
+/// Independent unfiltered global Audit log total state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GlobalAuditTotalState {
+    Loading,
+    Ready(usize),
+    Failed(String),
+}
+
+/// Fetch both the filtered paginated audit slice and an independent unfiltered global total.
+pub fn fetch_audit_page_and_global_total(
+    svc: &FontService,
+    filter: &AuditFilter,
+    page: PageParams,
+) -> (Result<Page<AuditEntry>, String>, GlobalAuditTotalState) {
+    let page_res = svc
+        .list_audit_log(filter, page)
+        .map_err(|err| err.to_string());
+    let global_total =
+        match svc.list_audit_log(&AuditFilter::default(), PageParams::new(Some(1), Some(0))) {
+            Ok(unfiltered) => GlobalAuditTotalState::Ready(unfiltered.total),
+            Err(err) => GlobalAuditTotalState::Failed(err.to_string()),
+        };
+    (page_res, global_total)
+}
+
+/// Current-session state machine for the latest HKCU registry dry-run / repair attempt.
+///
+/// Explicitly clears any prior `Succeeded` report when a new attempt fails so stale success
+/// data is never surfaced as the latest outcome.
+#[derive(Debug, Clone, Default)]
+pub enum RegistryRepairAttemptState {
+    #[default]
+    Idle,
+    Running {
+        dry_run: bool,
+    },
+    Succeeded(RepairRegistryReport),
+    Failed {
+        dry_run: bool,
+        error: String,
+    },
+}
+
+impl RegistryRepairAttemptState {
+    pub fn begin_dry_run(&mut self) {
+        *self = Self::Running { dry_run: true };
+    }
+
+    pub fn begin_apply(&mut self) {
+        *self = Self::Running { dry_run: false };
+    }
+
+    pub fn finish_ok(&mut self, report: RepairRegistryReport) {
+        *self = Self::Succeeded(report);
+    }
+
+    pub fn finish_err(&mut self, dry_run: bool, error: String) {
+        *self = Self::Failed { dry_run, error };
+    }
+
+    pub fn latest_report(&self) -> Option<&RepairRegistryReport> {
+        match self {
+            Self::Succeeded(report) => Some(report),
+            _ => None,
+        }
+    }
+}
+
+/// Pure telemetry projection for the Libraries companion panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibrariesTelemetrySummary {
+    pub active_library_name: String,
+    pub library_count: usize,
+    pub total_families: usize,
+    pub total_faces: usize,
+    pub active_families: usize,
+    pub is_portable: bool,
+}
+
+impl LibrariesTelemetrySummary {
+    pub fn from_status(
+        status: &StatusSummary,
+        active_library_name: impl Into<String>,
+        library_count: usize,
+        is_portable: bool,
+    ) -> Self {
+        Self {
+            active_library_name: active_library_name.into(),
+            library_count,
+            total_families: status.total_families,
+            total_faces: status.total_faces,
+            active_families: status.active_families,
+            is_portable,
+        }
+    }
 }
 
 /// Build the deduplicated ordered list of Agent clients for the per-client permission table:
@@ -2060,6 +2167,172 @@ mod tests {
         assert_eq!(nav.handle_key("tab"), NavRailKeyOutcome::Ignored);
         assert_eq!(nav.handle_key("escape"), NavRailKeyOutcome::Ignored);
         assert_eq!(nav.handle_key("a"), NavRailKeyOutcome::Ignored);
+    }
+
+    #[test]
+    fn configured_agent_client_count_excludes_builtins_and_audit_only_callers() {
+        use super::configured_agent_client_count;
+
+        let mut policy = AgentPolicyConfig::default();
+        let audit = vec![AuditEntry {
+            id: 1,
+            timestamp: "2026-01-01T00:00:00Z".into(),
+            channel: "http_api".into(),
+            client_name: Some("http:audit-only".into()),
+            action: "activate_fonts".into(),
+            target_summary: "Alpha".into(),
+            safety_snapshot: None,
+            success: true,
+            error_code: None,
+            error_message: None,
+        }];
+        assert_eq!(configured_agent_client_count(&policy), 0);
+        assert!(merged_agent_clients(&policy, &audit).len() >= 5);
+
+        policy
+            .clients
+            .insert("mcp:custom-a".into(), ClientPermission::default());
+        policy
+            .clients
+            .insert("http:custom-b".into(), ClientPermission::default());
+        assert_eq!(configured_agent_client_count(&policy), 2);
+    }
+
+    #[test]
+    fn global_audit_total_stays_unfiltered_and_distinguishes_loading_zero_and_error() {
+        use super::{GlobalAuditTotalState, fetch_audit_page_and_global_total};
+        use font_core::activator::InMemoryFontActivator;
+        use font_core::audit::AuditFilter;
+        use font_core::model::AgentPolicyConfig;
+        use font_core::paths::DataRoot;
+        use wfm::{CallerContext, FontService, PageParams};
+
+        assert_ne!(
+            GlobalAuditTotalState::Loading,
+            GlobalAuditTotalState::Ready(0)
+        );
+        assert_ne!(
+            GlobalAuditTotalState::Ready(0),
+            GlobalAuditTotalState::Failed("boom".into())
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = DataRoot::new(dir.path().to_owned(), true);
+        let svc = FontService::open_with_activator(
+            root,
+            None,
+            std::sync::Arc::new(InMemoryFontActivator::default()),
+        )
+        .unwrap();
+
+        // Empty DB yields Ready(0), not Loading or Failed.
+        let (empty_page, empty_global) = fetch_audit_page_and_global_total(
+            &svc,
+            &AuditFilter::default(),
+            PageParams::new(Some(10), Some(0)),
+        );
+        assert_eq!(empty_page.unwrap().total, 0);
+        assert_eq!(empty_global, GlobalAuditTotalState::Ready(0));
+
+        // Seed 3 real audit entries via service policy changes / registry dry-run caller.
+        let caller = CallerContext::gui();
+        let _ = svc.repair_registry_for_caller(&caller, false);
+        let p1 = AgentPolicyConfig {
+            allow_l1_http: true,
+            ..Default::default()
+        };
+        let _ = svc.set_agent_policy(p1.clone());
+        let _ = svc.set_agent_policy(p1);
+        let _ = svc.repair_registry_for_caller(&caller, false);
+
+        let unfiltered = svc
+            .list_audit_log(&AuditFilter::default(), PageParams::new(Some(20), Some(0)))
+            .unwrap();
+        let expected_total = unfiltered.total;
+        assert!(
+            expected_total >= 2,
+            "expected seeded audit rows, got {expected_total}"
+        );
+
+        // Applying a non-matching action filter and offset > 0 changes page total to 0,
+        // while the independent global total stays equal to expected_total.
+        let filter = AuditFilter {
+            action: Some("nonexistent_action_xyz".into()),
+            client_name: None,
+            channel: None,
+            success: None,
+        };
+        let (filtered_page, global_state) =
+            fetch_audit_page_and_global_total(&svc, &filter, PageParams::new(Some(1), Some(1)));
+        assert_eq!(filtered_page.unwrap().total, 0);
+        assert_eq!(global_state, GlobalAuditTotalState::Ready(expected_total));
+    }
+
+    #[test]
+    fn registry_repair_attempt_clears_stale_success_after_failure() {
+        use super::RegistryRepairAttemptState;
+        use font_core::activator::RepairRegistryReport;
+
+        let mut attempt = RegistryRepairAttemptState::default();
+        assert!(matches!(attempt, RegistryRepairAttemptState::Idle));
+        assert!(attempt.latest_report().is_none());
+
+        attempt.begin_dry_run();
+        assert!(matches!(
+            attempt,
+            RegistryRepairAttemptState::Running { dry_run: true }
+        ));
+        assert!(attempt.latest_report().is_none());
+
+        attempt.finish_ok(RepairRegistryReport {
+            dry_run: true,
+            backup_path: None,
+            actions: Vec::new(),
+            applied_count: 0,
+        });
+        assert!(attempt.latest_report().is_some());
+
+        attempt.begin_apply();
+        assert!(matches!(
+            attempt,
+            RegistryRepairAttemptState::Running { dry_run: false }
+        ));
+        assert!(attempt.latest_report().is_none());
+
+        attempt.finish_err(false, "access denied".into());
+        assert!(matches!(
+            attempt,
+            RegistryRepairAttemptState::Failed { dry_run: false, .. }
+        ));
+        assert!(
+            attempt.latest_report().is_none(),
+            "stale prior success report must never remain visible after a failed attempt"
+        );
+    }
+
+    #[test]
+    fn libraries_telemetry_summary_maps_active_families_distinct_from_faces() {
+        use super::LibrariesTelemetrySummary;
+        use font_core::model::StatusSummary;
+
+        let status = StatusSummary {
+            total_files: 12,
+            total_faces: 48,
+            total_families: 20,
+            active_families: 7,
+            inactive_families: 13,
+            system_families: 5,
+            favorite_families: 2,
+            trash_count: 1,
+            ..StatusSummary::default()
+        };
+        let summary = LibrariesTelemetrySummary::from_status(&status, "Studio Library", 3, true);
+        assert_eq!(summary.active_library_name, "Studio Library");
+        assert_eq!(summary.library_count, 3);
+        assert_eq!(summary.total_families, 20);
+        assert_eq!(summary.total_faces, 48);
+        assert_eq!(summary.active_families, 7);
+        assert!(summary.is_portable);
     }
 
     #[test]

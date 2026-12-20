@@ -526,6 +526,8 @@ pub fn render_action_button(
 /// Small non-interactive status badge (flat, 1 px border, shadow-none).
 pub fn render_status_badge(label: impl Into<SharedString>, badge: crate::theme::BadgeTint) -> Div {
     div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .px(px(SPACE_SM))
         .py(px(2.))
         .rounded(px(RADIUS_CONTROL))

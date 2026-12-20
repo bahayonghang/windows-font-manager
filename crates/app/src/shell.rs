@@ -3102,6 +3102,10 @@ impl AppShell {
         }
     }
 
+    pub(crate) fn status_summary(&self) -> &StatusSummary {
+        &self.status
+    }
+
     pub(crate) fn http_running_port(&self) -> Option<u16> {
         self.http_server.as_ref().map(|h| h.port())
     }
@@ -4000,6 +4004,12 @@ impl Render for AppShell {
                 })
         };
 
+        let title_bar_bg = if cx.global::<UiTheme>().tokens.is_opaque() {
+            t.window_bg.color()
+        } else {
+            theme::clear()
+        };
+
         let mut title_row = h_flex().items_center().gap(px(SPACE_SM));
         if settings_open {
             title_row = title_row.child(
@@ -4107,7 +4117,7 @@ impl Render for AppShell {
                         cx.stop_propagation();
                     }
                 }))
-                .child(TitleBar::new().child(title_row))
+                .child(TitleBar::new().bg(title_bar_bg).child(title_row))
                 .child(settings_body)
                 .when_some(font_picker_popover, |el, pop| el.child(pop))
                 .when_some(repair_confirm, |el, dlg| el.child(dlg))
@@ -4185,7 +4195,7 @@ impl Render for AppShell {
                     handle_external_paths_drop(this, paths, cx);
                 }
             }))
-            .child(TitleBar::new().child(title_row))
+            .child(TitleBar::new().bg(title_bar_bg).child(title_row))
             .child(
                 h_flex()
                     .flex_1()
