@@ -206,6 +206,18 @@ pub struct BadgeTint {
     pub border: Tint,
 }
 
+/// Neutral selected navigation row colours for the Settings left rail.
+///
+/// Under Mica / Mica Alt, `bg` uses translucent `tile_bg`; under OLED Pure Black
+/// and Opaque fallback, `bg` resolves to solid `tile_bg` (`alpha == 1.0`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SettingsNavSelectedTints {
+    pub bg: Tint,
+    pub fg: Tint,
+    pub icon: Tint,
+    pub pill: Tint,
+}
+
 /// Borderless ghost utility button colours for the custom title bar.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GhostButtonTints {
@@ -580,6 +592,16 @@ impl Tokens {
         match self.mode {
             Mode::Light => Tint::solid(0xFFFFFF),
             Mode::Dark | Mode::Oled => Tint::solid(0x101418),
+        }
+    }
+
+    /// Neutral selected row colours for the Settings navigation rail (3 px accent capsule + ink).
+    pub const fn settings_nav_selected(self) -> SettingsNavSelectedTints {
+        SettingsNavSelectedTints {
+            bg: self.tile_bg,
+            fg: self.ink,
+            icon: self.ink,
+            pill: self.accent,
         }
     }
 
@@ -1075,6 +1097,53 @@ pub(crate) mod tests {
             t.preset,
             t.mode
         );
+    }
+
+    #[test]
+    fn settings_nav_selected_passes_wcag_aa_and_opacity_across_all_presets_and_groups() {
+        for preset in AccentPreset::ALL {
+            for t in [
+                Tokens::light_with(preset),
+                Tokens::dark_with(preset),
+                Tokens::oled_with(preset),
+                Tokens::light_with(preset).opaque(),
+                Tokens::dark_with(preset).opaque(),
+                Tokens::oled_with(preset).opaque(),
+            ] {
+                let nav = t.settings_nav_selected();
+                if t.is_opaque() {
+                    for tint in [nav.bg, nav.fg, nav.icon, nav.pill] {
+                        assert_eq!(
+                            tint.alpha, 1.0,
+                            "{preset:?}/{:?} opaque settings nav selected tint {tint:?} must be alpha == 1.0",
+                            t.mode
+                        );
+                    }
+                }
+                let bg = nav.bg.over(t.window_bg);
+                let r_fg = ratio(nav.fg, bg);
+                let r_icon = ratio(nav.icon, bg);
+                let r_pill = ratio(nav.pill, bg);
+                assert!(
+                    r_fg >= 4.5,
+                    "{preset:?}/{:?} (opaque={}) nav selected fg = {r_fg:.2} < 4.5",
+                    t.mode,
+                    t.is_opaque()
+                );
+                assert!(
+                    r_icon >= 4.5,
+                    "{preset:?}/{:?} (opaque={}) nav selected icon = {r_icon:.2} < 4.5",
+                    t.mode,
+                    t.is_opaque()
+                );
+                assert!(
+                    r_pill >= 3.0,
+                    "{preset:?}/{:?} (opaque={}) nav selected pill = {r_pill:.2} < 3.0",
+                    t.mode,
+                    t.is_opaque()
+                );
+            }
+        }
     }
 
     #[test]

@@ -13,6 +13,7 @@ use font_core::model::{
 };
 
 use crate::i18n::{StrKey, tr};
+use crate::icons::AppIcon;
 use crate::material::{MICA_MIN_BUILD, OsFacts};
 use crate::theme::{
     SETTINGS_COMPACT_RAIL_WIDTH, SETTINGS_MAX_CONTENT_WIDTH, SETTINGS_MIN_LABEL_WIDTH,
@@ -23,31 +24,23 @@ use crate::theme::{
 pub const DEFAULT_AGENT_CLIENTS: [&str; 4] =
     ["mcp:claude", "mcp:cursor", "mcp:codex", "mcp:antigravity"];
 
-/// Five top-level Settings navigation categories.
+/// Four top-level Settings navigation categories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingsCategory {
     Appearance,
     Libraries,
     Agent,
-    Language,
     System,
 }
 
 impl SettingsCategory {
-    pub const ALL: [Self; 5] = [
-        Self::Appearance,
-        Self::Libraries,
-        Self::Agent,
-        Self::Language,
-        Self::System,
-    ];
+    pub const ALL: [Self; 4] = [Self::Appearance, Self::Libraries, Self::Agent, Self::System];
 
     pub const fn id(self) -> &'static str {
         match self {
             Self::Appearance => "settings-cat-appearance",
             Self::Libraries => "settings-cat-libraries",
             Self::Agent => "settings-cat-agent",
-            Self::Language => "settings-cat-language",
             Self::System => "settings-cat-system",
         }
     }
@@ -61,7 +54,6 @@ impl SettingsCategory {
             Self::Appearance => StrKey::SettingsCatAppearance,
             Self::Libraries => StrKey::SettingsCatLibraries,
             Self::Agent => StrKey::SettingsCatAgent,
-            Self::Language => StrKey::SettingsCatLanguage,
             Self::System => StrKey::SettingsCatSystem,
         };
         tr(lang, key)
@@ -77,20 +69,67 @@ impl SettingsCategory {
             Self::Appearance => StrKey::SettingsDescAppearance,
             Self::Libraries => StrKey::SettingsDescLibraries,
             Self::Agent => StrKey::SettingsDescAgent,
-            Self::Language => StrKey::SettingsDescLanguage,
             Self::System => StrKey::SettingsDescSystem,
         };
         tr(lang, key)
     }
 
-    /// Crisp monochrome glyph shown in the navigation rail and compact 56 px strip.
-    pub const fn glyph(self) -> &'static str {
+    /// Monochrome Lucide SVG icon shown in the navigation rail and compact 56 px strip.
+    pub const fn icon(self) -> AppIcon {
         match self {
-            Self::Appearance => "◐",
-            Self::Libraries => "▤",
-            Self::Agent => "◈",
-            Self::Language => "文",
-            Self::System => "⚙",
+            Self::Appearance => AppIcon::Palette,
+            Self::Libraries => AppIcon::Folder,
+            Self::Agent => AppIcon::Bot,
+            Self::System => AppIcon::SlidersHorizontal,
+        }
+    }
+}
+
+/// Outcome of handling a keystroke inside the focused Settings navigation rail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NavRailKeyOutcome {
+    MovedFocus(SettingsCategory),
+    Activate(SettingsCategory),
+    Ignored,
+}
+
+/// Pure keyboard-navigation state machine for the Settings left rail (wide and compact).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingsNavRailKeyState {
+    pub focused: SettingsCategory,
+}
+
+impl Default for SettingsNavRailKeyState {
+    fn default() -> Self {
+        Self {
+            focused: SettingsCategory::Appearance,
+        }
+    }
+}
+
+impl SettingsNavRailKeyState {
+    pub fn handle_key(&mut self, key: &str) -> NavRailKeyOutcome {
+        let all = SettingsCategory::ALL;
+        let idx = all.iter().position(|&c| c == self.focused).unwrap_or(0);
+        match key {
+            "down" => {
+                self.focused = all[(idx + 1) % all.len()];
+                NavRailKeyOutcome::MovedFocus(self.focused)
+            }
+            "up" => {
+                self.focused = all[(idx + all.len() - 1) % all.len()];
+                NavRailKeyOutcome::MovedFocus(self.focused)
+            }
+            "home" => {
+                self.focused = all[0];
+                NavRailKeyOutcome::MovedFocus(self.focused)
+            }
+            "end" => {
+                self.focused = all[all.len() - 1];
+                NavRailKeyOutcome::MovedFocus(self.focused)
+            }
+            "enter" | "space" => NavRailKeyOutcome::Activate(self.focused),
+            _ => NavRailKeyOutcome::Ignored,
         }
     }
 }
@@ -459,23 +498,22 @@ const ENTRIES: &[SettingIndexEntry] = &[
         description: "按动作或客户端筛选并分页查阅不可篡改的操作审计记录",
         config_keys: &["audit_log", "audit", "history", "log"],
     },
-    // --- Section 4: Language ---
+    // --- Section 4: General & System (includes Display Language at top) ---
     SettingIndexEntry {
         id: "language-pref",
-        category: SettingsCategory::Language,
+        category: SettingsCategory::System,
         expander_id: None,
         scroll_index: 1,
         title: "界面语言",
         title_en: "Display Language",
         description: "在简体中文（zh-CN）与 English（en）间切换并持久化至 config.json",
-        config_keys: &["language", "zh-CN", "en", "i18n", "locale"],
+        config_keys: &["language", "zh-CN", "en", "i18n", "locale", "语言"],
     },
-    // --- Section 5: System ---
     SettingIndexEntry {
         id: "system-single-instance",
         category: SettingsCategory::System,
         expander_id: None,
-        scroll_index: 1,
+        scroll_index: 2,
         title: "单实例运行",
         title_en: "Single Instance",
         description: "重复启动应用时唤醒已有窗口，避免多实例争用写入锁",
@@ -485,7 +523,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         id: "system-close-to-tray",
         category: SettingsCategory::System,
         expander_id: None,
-        scroll_index: 2,
+        scroll_index: 3,
         title: "关闭窗口最小化到托盘",
         title_en: "Minimize to Tray on Close",
         description: "关闭主窗口时保持后台会话激活与本地服务在系统托盘常驻",
@@ -495,7 +533,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         id: "system-autostart",
         category: SettingsCategory::System,
         expander_id: None,
-        scroll_index: 3,
+        scroll_index: 4,
         title: "开机自动启动",
         title_en: "Start with Windows",
         description: "登录 Windows 后自动在后台启动字体管理器",
@@ -505,7 +543,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         id: "system-scan-system-fonts",
         category: SettingsCategory::System,
         expander_id: Some(EXPANDER_SCAN_SOURCES),
-        scroll_index: 4,
+        scroll_index: 5,
         title: "扫描系统字体目录",
         title_en: "Scan System Fonts",
         description: "索引 Windows 系统字体目录（始终保持只读保护）",
@@ -515,7 +553,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         id: "system-scan-user-fonts",
         category: SettingsCategory::System,
         expander_id: Some(EXPANDER_SCAN_SOURCES),
-        scroll_index: 4,
+        scroll_index: 5,
         title: "扫描用户字体目录",
         title_en: "Scan User Fonts",
         description: "索引当前用户的本地已安装字体目录",
@@ -524,7 +562,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
 ];
 
 impl SettingsSearchIndex {
-    /// Return every indexed setting entry across all 5 categories and closed expanders.
+    /// Return every indexed setting entry across all 4 categories and closed expanders.
     pub fn all_entries() -> &'static [SettingIndexEntry] {
         ENTRIES
     }
@@ -1031,7 +1069,7 @@ mod tests {
             ("clients", "agent-clients", SettingsCategory::Agent),
             ("mcp", "agent-mcp-config", SettingsCategory::Agent),
             ("audit_log", "agent-audit-log", SettingsCategory::Agent),
-            ("language", "language-pref", SettingsCategory::Language),
+            ("language", "language-pref", SettingsCategory::System),
             (
                 "single_instance",
                 "system-single-instance",
@@ -1486,6 +1524,93 @@ mod tests {
             resolve_settings_escape(false, false, false),
             SettingsEscapeAction::CloseSettings
         );
+    }
+
+    #[test]
+    fn categories_consolidate_to_four_and_language_aliases_top_hit_in_system() {
+        use font_core::model::LanguagePref;
+
+        assert_eq!(
+            SettingsCategory::ALL,
+            [
+                SettingsCategory::Appearance,
+                SettingsCategory::Libraries,
+                SettingsCategory::Agent,
+                SettingsCategory::System,
+            ]
+        );
+        assert_eq!(
+            SettingsCategory::System.label_for(LanguagePref::ZhCn),
+            "常规与系统"
+        );
+        assert_eq!(
+            SettingsCategory::System.label_for(LanguagePref::En),
+            "General & System"
+        );
+        for cat in SettingsCategory::ALL {
+            assert!(!cat.label_for(LanguagePref::ZhCn).trim().is_empty());
+            assert!(!cat.label_for(LanguagePref::En).trim().is_empty());
+            assert!(!cat.description_for(LanguagePref::ZhCn).trim().is_empty());
+            assert!(!cat.description_for(LanguagePref::En).trim().is_empty());
+        }
+
+        for query in ["语言", "language", "zh-CN", "en", "i18n", "locale"] {
+            let hits = SettingsSearchIndex::search(query);
+            assert!(!hits.is_empty(), "expected hits for `{query}`");
+            assert_eq!(hits[0].id, "language-pref", "top hit for `{query}`");
+            assert_eq!(hits[0].category, SettingsCategory::System);
+            assert_eq!(hits[0].scroll_index, 1);
+        }
+
+        let mut owner_by_scroll = std::collections::HashMap::new();
+        for entry in SettingsSearchIndex::all_entries()
+            .iter()
+            .filter(|e| e.category == SettingsCategory::System)
+        {
+            let owner = entry.expander_id.unwrap_or(entry.id);
+            if let Some(prev_owner) = owner_by_scroll.insert(entry.scroll_index, owner) {
+                assert_eq!(
+                    prev_owner, owner,
+                    "scroll_index {} collision in System between {prev_owner} and {owner}",
+                    entry.scroll_index
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nav_rail_keyboard_state_machine_traverses_wraps_and_activates() {
+        use super::{NavRailKeyOutcome, SettingsNavRailKeyState};
+
+        let mut nav = SettingsNavRailKeyState::default();
+        assert_eq!(nav.focused, SettingsCategory::Appearance);
+        assert_eq!(
+            nav.handle_key("up"),
+            NavRailKeyOutcome::MovedFocus(SettingsCategory::System)
+        );
+        assert_eq!(
+            nav.handle_key("down"),
+            NavRailKeyOutcome::MovedFocus(SettingsCategory::Appearance)
+        );
+        assert_eq!(
+            nav.handle_key("end"),
+            NavRailKeyOutcome::MovedFocus(SettingsCategory::System)
+        );
+        assert_eq!(
+            nav.handle_key("enter"),
+            NavRailKeyOutcome::Activate(SettingsCategory::System)
+        );
+        assert_eq!(
+            nav.handle_key("home"),
+            NavRailKeyOutcome::MovedFocus(SettingsCategory::Appearance)
+        );
+        assert_eq!(
+            nav.handle_key("space"),
+            NavRailKeyOutcome::Activate(SettingsCategory::Appearance)
+        );
+        assert_eq!(nav.handle_key("tab"), NavRailKeyOutcome::Ignored);
+        assert_eq!(nav.handle_key("escape"), NavRailKeyOutcome::Ignored);
+        assert_eq!(nav.handle_key("a"), NavRailKeyOutcome::Ignored);
     }
 
     #[test]

@@ -1577,7 +1577,7 @@ impl AppShell {
         handle.scroll_to_item(idx / cols, ScrollStrategy::Nearest);
     }
 
-    fn is_text_input_focused(&self, window: &Window, cx: &App) -> bool {
+    pub(crate) fn is_text_input_focused(&self, window: &Window, cx: &App) -> bool {
         [
             &self.search,
             &self.preview_input,
@@ -1591,6 +1591,8 @@ impl AppShell {
             &self.settings_state.add_client_input,
             &self.settings_state.audit_action_input,
             &self.settings_state.audit_client_input,
+            &self.settings_state.font_picker_search_input,
+            &self.settings_state.default_preview_text_input,
         ]
         .iter()
         .any(|input| input.focus_handle(cx).is_focused(window))

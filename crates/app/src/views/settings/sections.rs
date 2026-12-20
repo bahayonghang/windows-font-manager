@@ -1,9 +1,8 @@
-//! Live-wired rendering for all 5 Settings sections:
+//! Live-wired rendering for all 4 Settings sections:
 //! 1. 外观 (Appearance)
 //! 2. 字体库与注册表修复 (Libraries & Registry Repair)
 //! 3. AI Agent 与本地服务 (AI Agent, HTTP API, Per-Client Policy, MCP Snippets, Audit Log)
-//! 4. 语言 (Language)
-//! 5. 系统 (System)
+//! 4. 常规与系统 (Language, System Behavior & Scan Sources)
 
 use std::path::Path;
 
@@ -22,6 +21,7 @@ use crate::i18n::{
     fmt_settings_libraries_desc, fmt_settings_port_desc, fmt_settings_typography_desc,
     repair_kind_label, theme_mode_label, tr, ui_scale_label,
 };
+use crate::icons::{AppIcon, render_icon};
 use crate::shell::AppShell;
 use crate::theme::{
     self, RADIUS_CONTROL, SETTINGS_MAX_CONTENT_WIDTH, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL,
@@ -106,7 +106,7 @@ pub fn render_appearance_section(
     }
     let theme_card = render_setting_card(
         "settings-card-theme",
-        "◐",
+        AppIcon::SunMoon,
         tr(lang, StrKey::SettingsThemeTitle),
         tr(lang, StrKey::SettingsThemeDesc),
         theme_pills.into_any_element(),
@@ -227,7 +227,7 @@ pub fn render_appearance_section(
         "settings-card-backdrop",
         "settings-header-backdrop",
         EXPANDER_BACKDROP,
-        "▤",
+        AppIcon::Layers,
         tr(lang, StrKey::SettingsBackdropTitle),
         backdrop_desc,
         Some(backdrop_pills.into_any_element()),
@@ -291,7 +291,7 @@ pub fn render_appearance_section(
     }
     let accent_card = render_setting_card(
         "settings-card-accent",
-        "◈",
+        AppIcon::SwatchBook,
         tr(lang, StrKey::SettingsAccentTitle),
         tr(lang, StrKey::SettingsAccentDesc),
         swatches.into_any_element(),
@@ -403,9 +403,10 @@ pub fn render_appearance_section(
             .child(
                 div()
                     .flex_shrink_0()
-                    .type_meta()
-                    .text_color(t.muted.color())
-                    .child("▾"),
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(render_icon(AppIcon::ChevronDown, 14.0, t.muted.color())),
             );
 
         h_flex()
@@ -568,7 +569,7 @@ pub fn render_appearance_section(
         "settings-card-typography",
         "settings-header-typography",
         EXPANDER_TYPOGRAPHY,
-        "Aa",
+        AppIcon::Type,
         tr(lang, StrKey::SettingsTypographyTitle),
         typography_desc,
         None,
@@ -766,7 +767,7 @@ pub fn render_appearance_section(
         "settings-card-default-preview",
         "settings-header-default-preview",
         EXPANDER_DEFAULT_PREVIEW,
-        "¶",
+        AppIcon::Eye,
         tr(lang, StrKey::SettingsDefaultPreviewTitle),
         default_preview_desc,
         None,
@@ -882,7 +883,7 @@ pub fn render_libraries_section(
         "settings-card-libraries",
         "settings-header-libraries",
         EXPANDER_LIBRARIES,
-        "▤",
+        AppIcon::Folder,
         tr(lang, StrKey::SettingsMultiLibTitle),
         fmt_settings_libraries_desc(lang, libraries.len()),
         Some(add_btn.into_any_element()),
@@ -929,7 +930,7 @@ pub fn render_libraries_section(
         ));
     let data_root_card = render_setting_card(
         "settings-card-data-root",
-        "⌂",
+        AppIcon::HardDrive,
         tr(lang, StrKey::SettingsDataRootTitle),
         data_root_path.display().to_string(),
         data_root_trailing.into_any_element(),
@@ -1156,7 +1157,7 @@ pub fn render_libraries_section(
         "settings-card-repair-registry",
         "settings-header-repair-registry",
         EXPANDER_REGISTRY_REPAIR,
-        "⚒",
+        AppIcon::Wrench,
         tr(lang, StrKey::SettingsRepairTitle),
         tr(lang, StrKey::SettingsRepairDesc),
         Some(dry_run_btn.into_any_element()),
@@ -1352,7 +1353,7 @@ pub fn render_agent_section(
         "settings-card-http-api",
         "settings-header-http-api",
         EXPANDER_HTTP_API,
-        "⇄",
+        AppIcon::Server,
         tr(lang, StrKey::SettingsHttpTitle),
         tr(lang, StrKey::SettingsHttpDesc),
         Some(http_header_trailing.into_any_element()),
@@ -1382,7 +1383,7 @@ pub fn render_agent_section(
         "settings-card-agent-policy",
         "settings-header-agent-policy",
         EXPANDER_AGENT_POLICY,
-        "⛨",
+        AppIcon::Shield,
         tr(lang, StrKey::SettingsPolicyTitle),
         tr(lang, StrKey::SettingsPolicyDesc),
         Some(
@@ -1642,7 +1643,7 @@ pub fn render_agent_section(
         "settings-card-agent-clients",
         "settings-header-agent-clients",
         EXPANDER_AGENT_CLIENTS,
-        "◎",
+        AppIcon::Users,
         tr(lang, StrKey::SettingsClientsTitle),
         tr(lang, StrKey::SettingsClientsDesc),
         Some(
@@ -1744,7 +1745,7 @@ pub fn render_agent_section(
         "settings-card-mcp-config",
         "settings-header-mcp-config",
         EXPANDER_MCP_CONFIG,
-        "⌘",
+        AppIcon::Code,
         tr(lang, StrKey::SettingsMcpTitle),
         tr(lang, StrKey::SettingsMcpDesc),
         Some(
@@ -1962,7 +1963,7 @@ pub fn render_agent_section(
         "settings-card-audit-log",
         "settings-header-audit-log",
         EXPANDER_AUDIT_LOG,
-        "☰",
+        AppIcon::ScrollText,
         tr(lang, StrKey::SettingsAuditTitle),
         tr(lang, StrKey::SettingsAuditDesc),
         Some(audit_header_trailing.into_any_element()),
@@ -1984,47 +1985,7 @@ pub fn render_agent_section(
 }
 
 // ---------------------------------------------------------------------------
-// Section 4: 语言 (Language)
-// ---------------------------------------------------------------------------
-
-pub fn render_language_section(
-    shell: &AppShell,
-    window_width: f32,
-    rail_width: f32,
-    cx: &mut Context<AppShell>,
-) -> Vec<AnyElement> {
-    let t = cx.global::<UiTheme>().tokens;
-    let hi = shell.settings_state.highlighted_entry_id;
-    let current_lang = shell.language();
-
-    let mut pills = h_flex().flex_wrap().gap(px(SPACE_XS)).items_center();
-    for (idx, lang) in LanguagePref::ALL.into_iter().enumerate() {
-        pills = pills.child(render_option_pill(
-            ("settings-lang-opt", idx),
-            language_label(lang),
-            current_lang == lang,
-            t,
-            move |this, _, window, cx| set_language_pref(this, lang, window, cx),
-            cx,
-        ));
-    }
-
-    let card = render_setting_card(
-        "settings-card-language",
-        "文",
-        tr(current_lang, StrKey::SettingsLanguageTitle),
-        tr(current_lang, StrKey::SettingsLanguageDesc),
-        pills.into_any_element(),
-        should_wrap_card_control(window_width, rail_width, 280.0),
-        hi == Some("language-pref"),
-        t,
-    );
-
-    vec![card.into_any_element()]
-}
-
-// ---------------------------------------------------------------------------
-// Section 5: 系统 (System)
+// Section 4: 常规与系统 (General & System — includes Display Language)
 // ---------------------------------------------------------------------------
 
 pub fn render_system_section(
@@ -2041,9 +2002,32 @@ pub fn render_system_section(
         .map(|svc| svc.config().system)
         .unwrap_or_default();
 
+    let mut lang_pills = h_flex().flex_wrap().gap(px(SPACE_XS)).items_center();
+    for (idx, option) in LanguagePref::ALL.into_iter().enumerate() {
+        lang_pills = lang_pills.child(render_option_pill(
+            ("settings-lang-opt", idx),
+            language_label(option),
+            lang == option,
+            t,
+            move |this, _, window, cx| set_language_pref(this, option, window, cx),
+            cx,
+        ));
+    }
+
+    let language_card = render_setting_card(
+        "settings-card-language",
+        AppIcon::Languages,
+        tr(lang, StrKey::SettingsLanguageTitle),
+        tr(lang, StrKey::SettingsLanguageDesc),
+        lang_pills.into_any_element(),
+        should_wrap_card_control(window_width, rail_width, 280.0),
+        hi == Some("language-pref"),
+        t,
+    );
+
     let single_instance_card = render_setting_card(
         "settings-card-single-instance",
-        "▣",
+        AppIcon::AppWindow,
         tr(lang, StrKey::SettingsSingleInstanceTitle),
         tr(lang, StrKey::SettingsSingleInstanceDesc),
         render_switch(
@@ -2062,7 +2046,7 @@ pub fn render_system_section(
 
     let close_to_tray_card = render_setting_card(
         "settings-card-close-to-tray",
-        "⌵",
+        AppIcon::PanelBottom,
         tr(lang, StrKey::SettingsCloseToTrayTitle),
         tr(lang, StrKey::SettingsCloseToTrayDesc),
         render_switch(
@@ -2081,7 +2065,7 @@ pub fn render_system_section(
 
     let autostart_card = render_setting_card(
         "settings-card-autostart",
-        "↻",
+        AppIcon::Power,
         tr(lang, StrKey::SettingsAutostartTitle),
         tr(lang, StrKey::SettingsAutostartDesc),
         render_switch(
@@ -2102,7 +2086,7 @@ pub fn render_system_section(
         "settings-card-scan-sources",
         "settings-header-scan-sources",
         EXPANDER_SCAN_SOURCES,
-        "⌕",
+        AppIcon::ScanSearch,
         tr(lang, StrKey::SettingsScanSourcesTitle),
         tr(lang, StrKey::SettingsScanSourcesDesc),
         None,
@@ -2152,6 +2136,7 @@ pub fn render_system_section(
     );
 
     vec![
+        language_card.into_any_element(),
         single_instance_card.into_any_element(),
         close_to_tray_card.into_any_element(),
         autostart_card.into_any_element(),

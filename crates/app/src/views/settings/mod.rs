@@ -28,6 +28,7 @@ use gpui_kit::*;
 use wfm::{CallerContext, PageParams, generate_bearer_token};
 
 use crate::i18n::{StrKey, fmt_error_banner, fmt_settings_repair_confirm_body, tr};
+use crate::icons::{AppIcon, render_icon};
 use crate::overlays::{self, AnchoredPopover, ConfirmDialog};
 use crate::platform_win;
 use crate::shell::AppShell;
@@ -36,14 +37,15 @@ use crate::theme::{
     SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, TypeScale, UiTheme,
 };
 use crate::views::settings::index::{
-    EXPANDER_LIBRARIES, EXPANDER_REGISTRY_REPAIR, FontPickerTarget, PreviewPresetKind,
-    SettingIndexEntry, SettingsCategory, SettingsEscapeAction, SettingsSearchIndex,
-    build_font_picker_options, clamp_preview_size_px, display_default_preview_text,
-    effective_rail_width, is_narrow_rail, resolve_settings_escape, sanitize_system_font_families,
+    EXPANDER_LIBRARIES, EXPANDER_REGISTRY_REPAIR, FontPickerTarget, NavRailKeyOutcome,
+    PreviewPresetKind, SettingIndexEntry, SettingsCategory, SettingsEscapeAction,
+    SettingsNavRailKeyState, SettingsSearchIndex, build_font_picker_options, clamp_preview_size_px,
+    display_default_preview_text, effective_rail_width, is_narrow_rail, resolve_settings_escape,
+    sanitize_system_font_families,
 };
 use crate::views::settings::sections::{
-    render_agent_section, render_appearance_section, render_language_section,
-    render_libraries_section, render_system_section,
+    render_agent_section, render_appearance_section, render_libraries_section,
+    render_system_section,
 };
 use crate::views::settings::widgets::render_status_badge;
 
@@ -60,6 +62,8 @@ pub const MCP_CLIENTS: [(&str, &str); 4] = [
 pub struct SettingsState {
     pub open: bool,
     pub active_category: SettingsCategory,
+    pub nav_rail_focus: FocusHandle,
+    pub nav_rail_key: SettingsNavRailKeyState,
     pub search_input: Entity<InputState>,
     pub search_query: String,
     pub search_selected_idx: usize,
@@ -225,6 +229,8 @@ impl SettingsState {
         Self {
             open: false,
             active_category: SettingsCategory::Appearance,
+            nav_rail_focus: cx.focus_handle(),
+            nav_rail_key: SettingsNavRailKeyState::default(),
             search_input,
             search_query: String::new(),
             search_selected_idx: 0,
@@ -326,6 +332,7 @@ impl SettingsState {
 pub fn open_settings(shell: &mut AppShell, window: &mut Window, cx: &mut Context<AppShell>) {
     shell.close_popovers(cx);
     shell.settings_state.open = true;
+    shell.settings_state.nav_rail_key.focused = shell.settings_state.active_category;
     if let Some(svc) = shell.service_arc() {
         let port = svc.config().http_api.port;
         shell.settings_state.port_input.update(cx, |state, cx| {
@@ -403,6 +410,7 @@ pub fn jump_to_setting_entry(
     cx: &mut Context<AppShell>,
 ) {
     shell.settings_state.active_category = entry.category;
+    shell.settings_state.nav_rail_key.focused = entry.category;
     if let Some(expander) = entry.expander_id {
         shell.settings_state.expanded.insert(expander);
     }
@@ -1666,12 +1674,56 @@ fn render_nav_rail(
     narrow: bool,
     rail_width: f32,
     hits: &[&'static SettingIndexEntry],
+    window: &Window,
     cx: &mut Context<AppShell>,
 ) -> Div {
-    let t = cx.global::<UiTheme>().tokens;
+    let ui = cx.global::<UiTheme>();
+    let t = ui.tokens;
+    let nav_sel = t.settings_nav_selected();
+    let material_label = ui.material.label_for(shell.language());
     let hover = t.hover.color();
     let pressed = t.pressed.color();
     let lang = shell.language();
+    let nav_focused = shell.settings_state.nav_rail_focus.is_focused(window);
+    let nav_focus_cat = shell.settings_state.nav_rail_key.focused;
+    let focus_ring = t.accent.color();
+    let is_portable = shell
+        .service_arc()
+        .is_some_and(|svc| svc.data_root().is_portable());
+
+    let handle_rail_key = cx.listener(|this, event: &KeyDownEvent, window, cx| {
+        if !this.settings_state.nav_rail_focus.is_focused(window)
+            || !this.settings_state.search_query.trim().is_empty()
+            || this.is_text_input_focused(window, cx)
+        {
+            return;
+        }
+        let mods = event.keystroke.modifiers;
+        if mods.control || mods.alt {
+            return;
+        }
+        match this
+            .settings_state
+            .nav_rail_key
+            .handle_key(event.keystroke.key.as_str())
+        {
+            NavRailKeyOutcome::MovedFocus(_) => {
+                cx.stop_propagation();
+                cx.notify();
+            }
+            NavRailKeyOutcome::Activate(cat) => {
+                this.settings_state.active_category = cat;
+                this.settings_state.nav_rail_key.focused = cat;
+                this.settings_state.detail_scroll.scroll_to_item(0);
+                if cat == SettingsCategory::Agent {
+                    refresh_audit_log(this, cx);
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }
+            NavRailKeyOutcome::Ignored => {}
+        }
+    });
 
     let mut rail = v_flex()
         .w(px(rail_width))
@@ -1698,14 +1750,8 @@ fn render_nav_rail(
                     .items_center()
                     .justify_center()
                     .rounded(px(RADIUS_CONTROL))
-                    .type_body()
-                    .text_color(if shell.settings_state.narrow_search_expanded {
-                        t.accent_text.color()
-                    } else {
-                        t.ink.color()
-                    })
                     .when(shell.settings_state.narrow_search_expanded, |el| {
-                        el.bg(t.selection.color())
+                        el.bg(nav_sel.bg.color())
                     })
                     .when(!shell.settings_state.narrow_search_expanded, |el| {
                         el.hover(move |s| s.bg(hover))
@@ -1721,14 +1767,31 @@ fn render_nav_rail(
                             focus_settings_search(this, window, cx);
                         }
                     }))
-                    .child("⌕"),
+                    .child(render_icon(
+                        AppIcon::Search,
+                        16.0,
+                        if shell.settings_state.narrow_search_expanded {
+                            nav_sel.icon.color()
+                        } else {
+                            t.ink.color()
+                        },
+                    )),
             )
             .child(div().w(px(32.)).h(px(1.)).bg(t.divider.color()));
 
+        let mut compact_nav = v_flex()
+            .id("settings-nav-rail-list")
+            .tab_index(0)
+            .track_focus(&shell.settings_state.nav_rail_focus)
+            .items_center()
+            .gap(px(2.))
+            .on_key_down(handle_rail_key);
+
         for cat in SettingsCategory::ALL {
             let selected = shell.settings_state.active_category == cat;
+            let show_focus = nav_focused && nav_focus_cat == cat;
             let label = cat.label_for(lang);
-            rail = rail.child(
+            compact_nav = compact_nav.child(
                 div()
                     .id(cat.id())
                     .accessibility_id(cat.id())
@@ -1740,16 +1803,16 @@ fn render_nav_rail(
                     .items_center()
                     .justify_center()
                     .rounded(px(RADIUS_CONTROL))
-                    .type_body()
-                    .text_color(if selected {
-                        t.accent_text.color()
+                    .border_1()
+                    .border_color(if show_focus {
+                        focus_ring
                     } else {
-                        t.ink.color()
+                        theme::clear()
                     })
                     .cursor_pointer()
                     .tooltip(move |_, cx| overlays::flat_tooltip_view(label, cx))
                     .when(selected, |el| {
-                        el.bg(t.selection.color()).child(
+                        el.bg(nav_sel.bg.color()).child(
                             div()
                                 .absolute()
                                 .left_0()
@@ -1757,25 +1820,35 @@ fn render_nav_rail(
                                 .bottom(px(8.))
                                 .w(px(SELECTION_PILL))
                                 .rounded_full()
-                                .bg(t.accent.color()),
+                                .bg(nav_sel.pill.color()),
                         )
                     })
                     .when(!selected, |el| {
                         el.hover(move |s| s.bg(hover))
                             .active(move |s| s.bg(pressed))
                     })
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.settings_state.active_category = cat;
+                        this.settings_state.nav_rail_key.focused = cat;
+                        window.focus(&this.settings_state.nav_rail_focus, cx);
                         if cat == SettingsCategory::Agent {
                             refresh_audit_log(this, cx);
                         }
                         cx.notify();
                     }))
-                    .child(cat.glyph()),
+                    .child(render_icon(
+                        cat.icon(),
+                        16.0,
+                        if selected {
+                            nav_sel.icon.color()
+                        } else {
+                            t.ink.color()
+                        },
+                    )),
             );
         }
 
-        return rail;
+        return rail.child(compact_nav);
     }
 
     // Standard 232 px navigation rail (single back entry lives in the title bar).
@@ -1807,9 +1880,18 @@ fn render_nav_rail(
                 .child(render_search_results_list(shell, hits, cx)),
         );
     } else {
-        let mut nav_list = v_flex().w_full().gap(px(2.));
+        let mut nav_list = v_flex()
+            .id("settings-nav-rail-list")
+            .tab_index(0)
+            .track_focus(&shell.settings_state.nav_rail_focus)
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .gap(px(2.))
+            .on_key_down(handle_rail_key);
         for cat in SettingsCategory::ALL {
             let selected = shell.settings_state.active_category == cat;
+            let show_focus = nav_focused && nav_focus_cat == cat;
             let label = cat.label_for(lang);
             nav_list = nav_list.child(
                 h_flex()
@@ -1823,16 +1905,22 @@ fn render_nav_rail(
                     .gap(px(SPACE_SM))
                     .items_center()
                     .rounded(px(RADIUS_CONTROL))
+                    .border_1()
+                    .border_color(if show_focus {
+                        focus_ring
+                    } else {
+                        theme::clear()
+                    })
                     .type_body()
                     .text_color(if selected {
-                        t.accent_text.color()
+                        nav_sel.fg.color()
                     } else {
                         t.ink.color()
                     })
                     .when(selected, |el| el.font_weight(FontWeight::SEMIBOLD))
                     .cursor_pointer()
                     .when(selected, |el| {
-                        el.bg(t.selection.color()).child(
+                        el.bg(nav_sel.bg.color()).child(
                             div()
                                 .absolute()
                                 .left_0()
@@ -1840,15 +1928,17 @@ fn render_nav_rail(
                                 .bottom(px(8.))
                                 .w(px(SELECTION_PILL))
                                 .rounded_full()
-                                .bg(t.accent.color()),
+                                .bg(nav_sel.pill.color()),
                         )
                     })
                     .when(!selected, |el| {
                         el.hover(move |s| s.bg(hover))
                             .active(move |s| s.bg(pressed))
                     })
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         this.settings_state.active_category = cat;
+                        this.settings_state.nav_rail_key.focused = cat;
+                        window.focus(&this.settings_state.nav_rail_focus, cx);
                         if cat == SettingsCategory::Agent {
                             refresh_audit_log(this, cx);
                         }
@@ -1861,7 +1951,15 @@ fn render_nav_rail(
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(cat.glyph()),
+                            .child(render_icon(
+                                cat.icon(),
+                                16.0,
+                                if selected {
+                                    nav_sel.icon.color()
+                                } else {
+                                    t.ink.color()
+                                },
+                            )),
                     )
                     .child(div().min_w_0().flex_1().child(label)),
             );
@@ -1869,7 +1967,52 @@ fn render_nav_rail(
         rail = rail.child(nav_list);
     }
 
-    rail
+    let mode_label = if is_portable {
+        tr(lang, StrKey::SettingsModePortable)
+    } else {
+        tr(lang, StrKey::SettingsModeStandard)
+    };
+    let footer = v_flex()
+        .id("settings-rail-status-footer")
+        .w_full()
+        .flex_shrink_0()
+        .pt(px(SPACE_SM))
+        .px(px(SPACE_MD))
+        .gap(px(2.))
+        .border_t_1()
+        .border_color(t.border.color())
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(px(SPACE_XS))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .type_meta()
+                        .font_features(theme::tnum_features())
+                        .text_color(t.muted.color())
+                        .child(material_label),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .type_meta()
+                        .text_color(t.muted.color())
+                        .child(mode_label),
+                ),
+        )
+        .child(
+            div()
+                .type_meta()
+                .font_features(theme::tnum_features())
+                .text_color(t.muted.color())
+                .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+        );
+
+    rail.child(footer)
 }
 
 /// Render the full two-pane searchable Settings surface (replacing sidebar + main canvas while open).
@@ -1889,7 +2032,7 @@ pub fn render_settings_view(
         SettingsSearchIndex::search(&shell.settings_state.search_query)
     };
 
-    let rail = render_nav_rail(shell, narrow, rail_width, &hits, cx);
+    let rail = render_nav_rail(shell, narrow, rail_width, &hits, window, cx);
     let active_cat = shell.settings_state.active_category;
 
     let category_header = v_flex()
@@ -1919,7 +2062,6 @@ pub fn render_settings_view(
             render_libraries_section(shell, window_width, rail_width, cx)
         }
         SettingsCategory::Agent => render_agent_section(shell, window_width, rail_width, cx),
-        SettingsCategory::Language => render_language_section(shell, window_width, rail_width, cx),
         SettingsCategory::System => render_system_section(shell, window_width, rail_width, cx),
     };
 
@@ -2146,13 +2288,7 @@ pub fn render_settings_font_picker_popover(
                             ))
                         })
                         .when(is_active, |el| {
-                            el.child(
-                                div()
-                                    .type_meta()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(solid.accent_text.color())
-                                    .child("✓"),
-                            )
+                            el.child(render_icon(AppIcon::Check, 14.0, solid.accent_text.color()))
                         }),
                 ),
         );

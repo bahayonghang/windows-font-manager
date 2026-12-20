@@ -272,8 +272,7 @@ define_strings! {
     SettingsCatAppearance => ("外观", "Appearance"),
     SettingsCatLibraries => ("字体库", "Libraries"),
     SettingsCatAgent => ("AI Agent 与服务", "AI Agent & Service"),
-    SettingsCatLanguage => ("语言", "Language"),
-    SettingsCatSystem => ("系统", "System"),
+    SettingsCatSystem => ("常规与系统", "General & System"),
     SettingsDescAppearance => (
         "主题模式、Windows 材质、强调色与辅助显示选项",
         "Theme mode, Windows material, accent palette, and accessibility options"
@@ -286,13 +285,9 @@ define_strings! {
         "本地 127.0.0.1 HTTP API、Agent 分级授权、MCP 配置与审计日志",
         "Local 127.0.0.1 HTTP API, Agent permissions, MCP config, and audit log"
     ),
-    SettingsDescLanguage => (
-        "界面显示语言偏好（写入 config.json）",
-        "Display language preference (saved to config.json)"
-    ),
     SettingsDescSystem => (
-        "单实例运行、托盘行为、开机自启与字体扫描范围",
-        "Single-instance mode, tray behavior, autostart, and font scan sources"
+        "界面语言、单实例运行、托盘行为、开机自启与字体扫描范围",
+        "Display language, single-instance mode, tray behavior, autostart, and font scan sources"
     ),
     SettingsSearchPlaceholder => ("搜索设置或配置键 (/)", "Search settings or keys (/)"),
     SettingsSearchEmpty => ("未找到匹配的设置项", "No matching settings"),
