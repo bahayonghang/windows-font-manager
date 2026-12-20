@@ -1,6 +1,7 @@
 //! Style guard: keeps tokens, typography and Mica-safe overlays in one place.
 //!
-//! Walks `src/**/*.rs`, ignores everything after `#[cfg(test)]`, and fails on:
+//! Walks `src/**/*.rs`, strips `#[cfg(test)]`-annotated items while keeping
+//! surrounding production code and line numbers intact, and fails on:
 //! - colour literals outside `src/theme.rs`
 //! - `text_size(` or font-family string literals outside `src/theme.rs`
 //! - `FontWeight::MEDIUM` anywhere (collapses on stock DirectWrite + CJK faces)
@@ -24,13 +25,204 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Production code only: everything before the first `#[cfg(test)]`.
+/// Skip a Rust raw string (`r#"..."#`) starting at `bytes[idx] == b'r'`.
+/// Returns the index just past the closing quote + hashes if matched.
+fn skip_raw_string(bytes: &[u8], idx: usize) -> Option<usize> {
+    let mut i = idx + 1;
+    let mut hashes = 0usize;
+    while i < bytes.len() && bytes[i] == b'#' {
+        hashes += 1;
+        i += 1;
+    }
+    if i >= bytes.len() || bytes[i] != b'"' {
+        return None;
+    }
+    i += 1;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let mut k = 0usize;
+            while k < hashes && i + 1 + k < bytes.len() && bytes[i + 1 + k] == b'#' {
+                k += 1;
+            }
+            if k == hashes {
+                return Some(i + 1 + hashes);
+            }
+        }
+        i += 1;
+    }
+    Some(bytes.len())
+}
+
+/// Skip a normal string (`"..."`) starting at `bytes[idx] == b'"'`.
+fn skip_string(bytes: &[u8], idx: usize) -> usize {
+    let mut i = idx + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == b'"' {
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// Skip a char literal (`'a'`, `'\''`, etc.) if `bytes[idx] == b'\''` looks like one.
+fn skip_char_literal(bytes: &[u8], idx: usize) -> Option<usize> {
+    let mut i = idx + 1;
+    if i >= bytes.len() {
+        return None;
+    }
+    if bytes[i] == b'\\' {
+        i += 1;
+        if i >= bytes.len() {
+            return None;
+        }
+        // Handle simple escapes, `\xNN`, `\u{...}`.
+        if bytes[i] == b'x' {
+            i = (i + 3).min(bytes.len());
+        } else if bytes[i] == b'u' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'}' {
+                i += 1;
+            }
+            i = (i + 1).min(bytes.len());
+        } else {
+            i += 1;
+        }
+    } else if bytes[i] != b'\'' && bytes[i] != b'\n' {
+        // Advance one UTF-8 scalar value.
+        let lead = bytes[i];
+        let step = if lead < 0x80 {
+            1
+        } else if lead < 0xE0 {
+            2
+        } else if lead < 0xF0 {
+            3
+        } else {
+            4
+        };
+        i = (i + step).min(bytes.len());
+    } else {
+        return None;
+    }
+    (i < bytes.len() && bytes[i] == b'\'').then_some(i + 1)
+}
+
+/// Skip a line comment (`//...`) or nested block comment (`/*...*/`).
+fn skip_comment(bytes: &[u8], idx: usize) -> Option<usize> {
+    if bytes[idx] != b'/' || idx + 1 >= bytes.len() {
+        return None;
+    }
+    if bytes[idx + 1] == b'/' {
+        let mut i = idx + 2;
+        while i < bytes.len() && bytes[i] != b'\n' {
+            i += 1;
+        }
+        return Some(i);
+    }
+    if bytes[idx + 1] == b'*' {
+        let mut i = idx + 2;
+        let mut depth = 1usize;
+        while i + 1 < bytes.len() && depth > 0 {
+            if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                depth += 1;
+                i += 2;
+            } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                depth -= 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        return Some(i);
+    }
+    None
+}
+
+fn skip_non_code(bytes: &[u8], i: usize) -> Option<usize> {
+    if let Some(next) = skip_comment(bytes, i) {
+        return Some(next);
+    }
+    if bytes[i] == b'r'
+        && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        && let Some(next) = skip_raw_string(bytes, i)
+    {
+        return Some(next);
+    }
+    if bytes[i] == b'"' {
+        return Some(skip_string(bytes, i));
+    }
+    if bytes[i] == b'\'' {
+        return skip_char_literal(bytes, i);
+    }
+    None
+}
+
+/// Find the end byte offset of the item immediately following a `#[cfg(test)]` attribute.
+/// Handles both brace-delimited items (`mod tests { ... }`, `fn helper() { ... }`)
+/// and semicolon-terminated declarations (`mod preview_tests;`, `use foo;`).
+fn find_cfg_test_item_end(bytes: &[u8], start: usize) -> usize {
+    let mut i = start;
+    let mut brace_depth = 0usize;
+    let mut seen_open_brace = false;
+    while i < bytes.len() {
+        if let Some(next) = skip_non_code(bytes, i) {
+            i = next;
+            continue;
+        }
+        match bytes[i] {
+            b'{' => {
+                seen_open_brace = true;
+                brace_depth += 1;
+            }
+            b'}' if seen_open_brace => {
+                brace_depth = brace_depth.saturating_sub(1);
+                if brace_depth == 0 {
+                    return i + 1;
+                }
+            }
+            b';' if !seen_open_brace => {
+                return i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// Strip only `#[cfg(test)]`-annotated items while preserving newlines so line numbers match.
+fn strip_cfg_test_items(source: &str) -> String {
+    let mut out = source.as_bytes().to_vec();
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) = skip_non_code(bytes, i) {
+            i = next;
+            continue;
+        }
+        if bytes[i] == b'#' && bytes[i..].starts_with(b"#[cfg(test)]") {
+            let item_end = find_cfg_test_item_end(bytes, i + b"#[cfg(test)]".len());
+            for b in &mut out[i..item_end] {
+                if *b != b'\n' && *b != b'\r' {
+                    *b = b' ';
+                }
+            }
+            i = item_end;
+            continue;
+        }
+        i += 1;
+    }
+    String::from_utf8(out).expect("ASCII space blanking preserves UTF-8")
+}
+
+/// Production code only: strips `#[cfg(test)]`-annotated items without truncating the file.
 fn production_source(path: &Path) -> String {
     let text = fs::read_to_string(path).expect("read source");
-    match text.find("#[cfg(test)]") {
-        Some(i) => text[..i].to_owned(),
-        None => text,
-    }
+    strip_cfg_test_items(&text)
 }
 
 fn has_hex_colour(line: &str) -> bool {
@@ -156,4 +348,52 @@ fn colour_call_detector_respects_identifier_boundaries() {
     assert!(has_colour_call("rgb(0x112233)"));
     assert!(!has_colour_call("deferred(anchored().child(el))"));
     assert!(!has_colour_call("let hovered = centered();"));
+}
+
+#[test]
+fn strip_cfg_test_items_preserves_trailing_production_code_and_line_numbers() {
+    let sample = "\
+pub fn before() {}
+#[cfg(test)]
+pub fn helper() {
+    let s = \"}\"; // }
+    let w = FontWeight::MEDIUM;
+    let _ = (s, w);
+}
+#[cfg(test)]
+mod preview_tests;
+pub fn after_prod() {
+    let bad = FontWeight::MEDIUM;
+    let _ = bad;
+}
+";
+    let stripped = strip_cfg_test_items(sample);
+    assert_eq!(stripped.lines().count(), sample.lines().count());
+    assert!(stripped.contains("pub fn before() {}"));
+    assert!(stripped.contains("pub fn after_prod()"));
+    assert!(!stripped.contains("pub fn helper()"));
+    assert!(!stripped.contains("mod preview_tests;"));
+    assert_eq!(
+        stripped.matches("FontWeight::MEDIUM").count(),
+        1,
+        "only production occurrence must remain"
+    );
+}
+
+#[test]
+fn production_source_keeps_theme_rs_code_after_inline_cfg_test_helper() {
+    let theme_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/theme.rs");
+    let stripped = production_source(&theme_path);
+    assert!(
+        stripped.contains("pub struct Tokens"),
+        "Tokens after Tint::over (#[cfg(test)]) must be scanned"
+    );
+    assert!(
+        stripped.contains("pub trait TypeScale"),
+        "TypeScale after Tint::over (#[cfg(test)]) must be scanned"
+    );
+    assert!(
+        !stripped.contains("fn contrast_across_all_six_presets_and_all_six_groups"),
+        "mod tests must still be stripped"
+    );
 }

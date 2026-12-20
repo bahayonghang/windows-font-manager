@@ -55,7 +55,6 @@ macro_rules! define_strings {
 define_strings! {
     // --- App & TitleBar ---
     AppTitle => ("字体管理器", "Font Manager"),
-    TitleBackToLibrary => ("返回字体库", "Back to Library"),
     TitleSettings => ("设置", "Settings"),
     TitleCommandPalette => ("命令面板", "Commands"),
     TitleShortcuts => ("快捷键", "Shortcuts"),
@@ -273,8 +272,7 @@ define_strings! {
     SettingsCatAppearance => ("外观", "Appearance"),
     SettingsCatLibraries => ("字体库", "Libraries"),
     SettingsCatAgent => ("AI Agent 与服务", "AI Agent & Service"),
-    SettingsCatLanguage => ("语言", "Language"),
-    SettingsCatSystem => ("系统", "System"),
+    SettingsCatSystem => ("常规与系统", "General & System"),
     SettingsDescAppearance => (
         "主题模式、Windows 材质、强调色与辅助显示选项",
         "Theme mode, Windows material, accent palette, and accessibility options"
@@ -287,20 +285,66 @@ define_strings! {
         "本地 127.0.0.1 HTTP API、Agent 分级授权、MCP 配置与审计日志",
         "Local 127.0.0.1 HTTP API, Agent permissions, MCP config, and audit log"
     ),
-    SettingsDescLanguage => (
-        "界面显示语言偏好（写入 config.json）",
-        "Display language preference (saved to config.json)"
-    ),
     SettingsDescSystem => (
-        "单实例运行、托盘行为、开机自启与字体扫描范围",
-        "Single-instance mode, tray behavior, autostart, and font scan sources"
+        "界面语言、单实例运行、托盘行为、开机自启与字体扫描范围",
+        "Display language, single-instance mode, tray behavior, autostart, and font scan sources"
     ),
-    SettingsBack => ("← 返回", "← Back"),
-    SettingsSearchPlaceholder => ("搜索设置或配置键 (/)", "Search settings or keys (/)"),
+    SettingsSearchPlaceholder => ("搜索设置或配置键 (/)", "Search settings (/)"),
     SettingsSearchEmpty => ("未找到匹配的设置项", "No matching settings"),
     SettingsAutoExpandSuffix => ("自动展开", "Auto-expand"),
     SettingsBackTooltip => ("返回字体库 (Esc)", "Back to Library (Esc)"),
     SettingsSearchTooltip => ("搜索设置 (/)", "Search Settings (/)"),
+    SettingsSectionThemeMaterial => ("主题与材质", "Theme & Material"),
+    SettingsSectionTypographyPreview => ("排版与默认预览", "Typography & Default Preview"),
+    SettingsSectionLibraryMgmt => ("字体库管理", "Library Management"),
+    SettingsSectionMaintenance => ("维护与修复", "Maintenance & Repair"),
+    SettingsSectionLocalService => ("本地服务与接入", "Local Service & Integration"),
+    SettingsSectionPolicyAudit => ("权限与审计", "Permissions & Audit"),
+    SettingsSectionLanguageRegion => ("语言与区域", "Language & Region"),
+    SettingsSectionWindowStartup => ("窗口与启动", "Window & Startup"),
+    SettingsSectionFontSources => ("字体来源", "Font Sources"),
+    SettingsCompanionLivePreview => ("实时预览", "Live Preview"),
+    SettingsCompanionControlsSample => ("控件样本", "Control Samples"),
+    SettingsCompanionPreviewAutoBadge => ("自动（按字族文种）", "Auto (by Script)"),
+    SettingsCompanionPreviewLabel => ("默认预览样张", "Default Preview Specimen"),
+    SettingsCompanionActiveNavSample => ("当前分类", "Active Item"),
+    SettingsCompanionPrimaryBtnSample => ("主按钮", "Primary"),
+    SettingsCompanionFallbackTag => ("已回退", "Fallback"),
+    SettingsCompanionLibrariesTitle => ("字体库状态", "Library Status"),
+    SettingsCompanionActiveLibrary => ("活跃字体库", "Active Library"),
+    SettingsCompanionLibraryCount => ("字体库总数", "Libraries"),
+    SettingsCompanionTotalFamilies => ("字族总数", "Families"),
+    SettingsCompanionTotalFaces => ("字面总数", "Faces"),
+    SettingsCompanionActiveFamilies => ("已激活字族", "Active Families"),
+    SettingsCompanionDataMode => ("数据模式", "Data Mode"),
+    SettingsCompanionRepairAttempt => ("本次会话注册表检查", "Session Registry Check"),
+    SettingsCompanionRepairIdle => ("未执行", "Not run"),
+    SettingsCompanionRepairRunningDry => ("预检中…", "Scanning…"),
+    SettingsCompanionRepairRunningApply => ("修复中…", "Repairing…"),
+    SettingsCompanionRepairFailed => ("失败", "Failed"),
+    SettingsCompanionAgentTitle => ("服务与审计摘要", "Service & Audit Status"),
+    SettingsCompanionHttpStatus => ("本地 HTTP 服务", "Local HTTP API"),
+    SettingsCompanionPolicySummary => ("全局权限", "Global Policy"),
+    SettingsCompanionConfiguredClients => ("显式配置客户端", "Explicitly Configured"),
+    SettingsCompanionAuditTotal => ("全局审计日志", "Global Audit Log"),
+    SettingsCompanionAuditLoading => ("加载中…", "Loading…"),
+    SettingsCompanionAuditFailed => ("加载失败", "Load failed"),
+    SettingsCompanionSystemTitle => ("环境与运行摘要", "Environment & Runtime"),
+    SettingsCompanionDisplayLang => ("界面语言", "Display Language"),
+    SettingsCompanionOsBuild => ("Windows 构建号", "Windows Build"),
+    SettingsCompanionEffectiveMaterial => ("生效材质", "Effective Material"),
+    SettingsCompanionRuntimeFlags => ("运行开关", "Runtime Switches"),
+    SettingsCompanionAppVersion => ("应用版本", "App Version"),
+    SettingsCompanionUnknownBuild => ("未知", "Unknown"),
+    SettingsCompanionFlagSingle => ("单实例", "Single"),
+    SettingsCompanionFlagTray => ("托盘", "Tray"),
+    SettingsCompanionFlagAutostart => ("自启", "Startup"),
+    SettingsCompanionFlagScanSys => ("系统扫描", "Sys scan"),
+    SettingsCompanionFlagScanUser => ("用户扫描", "User scan"),
+    SettingsCompanionSafetySnap => ("自动安全快照", "Auto Safety Snapshot"),
+    SettingsCompanionDefaultLibrary => ("默认字体库", "Default Library"),
+    SettingsCompanionRepairScanFailed => ("预检失败", "Scan failed"),
+    SettingsCompanionRepairApplyFailed => ("修复失败", "Repair failed"),
 
     // --- Settings: Appearance ---
     ThemeSystem => ("跟随系统", "System"),
@@ -1111,6 +1155,35 @@ pub fn fmt_settings_audit_count(lang: LanguagePref, total: usize) -> String {
     match lang {
         LanguagePref::ZhCn => format!("{total} 条"),
         LanguagePref::En => format!("{total} entries"),
+    }
+}
+
+pub fn fmt_settings_companion_repair_pending(lang: LanguagePref, count: usize) -> String {
+    match lang {
+        LanguagePref::ZhCn => format!("待修复 {count} 项"),
+        LanguagePref::En => format!("{count} pending"),
+    }
+}
+
+pub fn fmt_settings_companion_repair_applied(lang: LanguagePref, count: usize) -> String {
+    match lang {
+        LanguagePref::ZhCn => format!("已修复 {count} 项"),
+        LanguagePref::En => format!("{count} applied"),
+    }
+}
+
+pub fn fmt_settings_companion_preview_size(
+    lang: LanguagePref,
+    actual_px: u32,
+    shown_px: u32,
+) -> String {
+    if actual_px == shown_px {
+        format!("{actual_px} px")
+    } else {
+        match lang {
+            LanguagePref::ZhCn => format!("{actual_px} px (预览 {shown_px} px)"),
+            LanguagePref::En => format!("{actual_px} px (shown {shown_px} px)"),
+        }
     }
 }
 

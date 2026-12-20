@@ -206,6 +206,29 @@ pub struct BadgeTint {
     pub border: Tint,
 }
 
+/// Neutral selected navigation row colours for the Settings left rail.
+///
+/// Under Mica / Mica Alt, `bg` uses translucent `tile_bg`; under OLED Pure Black
+/// and Opaque fallback, `bg` resolves to solid `tile_bg` (`alpha == 1.0`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SettingsNavSelectedTints {
+    pub bg: Tint,
+    pub fg: Tint,
+    pub icon: Tint,
+    pub pill: Tint,
+}
+
+/// Borderless ghost utility button colours for the custom title bar.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GhostButtonTints {
+    pub rest_fg: Tint,
+    pub rest_muted_fg: Tint,
+    pub hover_bg: Tint,
+    pub pressed_bg: Tint,
+    pub active_bg: Tint,
+    pub active_fg: Tint,
+}
+
 /// Semantic status badge categories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
@@ -572,6 +595,40 @@ impl Tokens {
         }
     }
 
+    /// Visible hairline separator inside `card_bg` containers.
+    ///
+    /// In Dark Opaque mode, `divider` (`#303030`) matches `card_bg` (`#303030`, 1.00:1),
+    /// so fall back to `border` (`#343434`) to keep logical section rules legible.
+    pub const fn card_section_rule(self) -> Tint {
+        if matches!(self.mode, Mode::Dark) && self.content_bg.alpha >= 1.0 {
+            self.border
+        } else {
+            self.divider
+        }
+    }
+
+    /// Neutral selected row colours for the Settings navigation rail (3 px accent capsule + ink).
+    pub const fn settings_nav_selected(self) -> SettingsNavSelectedTints {
+        SettingsNavSelectedTints {
+            bg: self.tile_bg,
+            fg: self.ink,
+            icon: self.ink,
+            pill: self.accent,
+        }
+    }
+
+    /// Ghost utility button colours on the custom title bar (no permanent border or rest fill).
+    pub const fn ghost_titlebar_tints(self) -> GhostButtonTints {
+        GhostButtonTints {
+            rest_fg: self.ink,
+            rest_muted_fg: self.muted,
+            hover_bg: self.hover,
+            pressed_bg: self.pressed,
+            active_bg: self.tile_bg,
+            active_fg: self.accent_text,
+        }
+    }
+
     /// Modal backdrop scrim: pre-blended opaque (`alpha == 1.0`) when `self` is opaque or OLED.
     #[allow(dead_code)]
     pub fn scrim(self) -> Tint {
@@ -909,6 +966,18 @@ pub fn tnum_features() -> FontFeatures {
     TNUM.clone()
 }
 
+/// Clamp the rendered font size inside the Appearance companion preview specimen card
+/// so extreme `8..=96 px` slider values remain legible inside the `320 px` side panel.
+pub const fn clamp_specimen_display_px(preview_size_px: u32) -> u32 {
+    if preview_size_px < 12 {
+        12
+    } else if preview_size_px > 42 {
+        42
+    } else {
+        preview_size_px
+    }
+}
+
 /// The type scale from `DESIGN.md`. Views call these instead of `text_size`.
 pub trait TypeScale: Styled + Sized {
     #[allow(dead_code)]
@@ -926,6 +995,11 @@ pub trait TypeScale: Styled + Sized {
     }
     fn type_meta(self) -> Self {
         self.text_size(rems(TEXT_META_REM))
+            .font_weight(FontWeight::NORMAL)
+    }
+    fn type_preview_specimen(self, preview_size_px: u32) -> Self {
+        let clamped_px = clamp_specimen_display_px(preview_size_px) as f32;
+        self.text_size(rems(clamped_px / REM_BASE_PX))
             .font_weight(FontWeight::NORMAL)
     }
     #[allow(dead_code)]
@@ -963,6 +1037,11 @@ pub const PREVIEW_SIZE_LABEL_WIDTH: f32 = 40.0;
 pub const PREVIEW_MAX_HEIGHT: f32 = 880.0;
 pub const SETTINGS_MAX_CONTENT_WIDTH: f32 = 980.0;
 pub const SETTINGS_MIN_LABEL_WIDTH: f32 = 120.0;
+pub const SETTINGS_TWO_COL_BREAKPOINT: f32 = 1280.0;
+pub const SETTINGS_PRIMARY_COL_MAX_WIDTH: f32 = 740.0;
+pub const SETTINGS_COMPANION_MIN_WIDTH: f32 = 300.0;
+pub const SETTINGS_COMPANION_MAX_WIDTH: f32 = 320.0;
+pub const SETTINGS_TWO_COL_GAP: f32 = SPACE_XL;
 
 // ---------------------------------------------------------------------------
 // Contrast gates (6 presets × 6 groups + semantic tags/status + tabular numerals)
@@ -1052,6 +1131,133 @@ pub(crate) mod tests {
             t.preset,
             t.mode
         );
+    }
+
+    #[test]
+    fn card_section_rule_is_distinct_from_card_bg_in_every_mode() {
+        for base in [Tokens::light(), Tokens::dark(), Tokens::oled()] {
+            for t in [base, base.opaque()] {
+                let card = t.card_bg.over(t.window_bg);
+                let rule = t.card_section_rule().over(card);
+                assert_ne!(
+                    rule,
+                    card,
+                    "{:?} (opaque={}) card_section_rule must remain distinct from card_bg",
+                    t.mode,
+                    t.is_opaque()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn settings_nav_selected_passes_wcag_aa_and_opacity_across_all_presets_and_groups() {
+        for preset in AccentPreset::ALL {
+            for t in [
+                Tokens::light_with(preset),
+                Tokens::dark_with(preset),
+                Tokens::oled_with(preset),
+                Tokens::light_with(preset).opaque(),
+                Tokens::dark_with(preset).opaque(),
+                Tokens::oled_with(preset).opaque(),
+            ] {
+                let nav = t.settings_nav_selected();
+                if t.is_opaque() {
+                    for tint in [nav.bg, nav.fg, nav.icon, nav.pill] {
+                        assert_eq!(
+                            tint.alpha, 1.0,
+                            "{preset:?}/{:?} opaque settings nav selected tint {tint:?} must be alpha == 1.0",
+                            t.mode
+                        );
+                    }
+                }
+                let bg = nav.bg.over(t.window_bg);
+                let r_fg = ratio(nav.fg, bg);
+                let r_icon = ratio(nav.icon, bg);
+                let r_pill = ratio(nav.pill, bg);
+                assert!(
+                    r_fg >= 4.5,
+                    "{preset:?}/{:?} (opaque={}) nav selected fg = {r_fg:.2} < 4.5",
+                    t.mode,
+                    t.is_opaque()
+                );
+                assert!(
+                    r_icon >= 4.5,
+                    "{preset:?}/{:?} (opaque={}) nav selected icon = {r_icon:.2} < 4.5",
+                    t.mode,
+                    t.is_opaque()
+                );
+                assert!(
+                    r_pill >= 3.0,
+                    "{preset:?}/{:?} (opaque={}) nav selected pill = {r_pill:.2} < 3.0",
+                    t.mode,
+                    t.is_opaque()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ghost_titlebar_tints_pass_wcag_aa_and_opacity_across_all_presets_and_groups() {
+        for preset in AccentPreset::ALL {
+            for t in [
+                Tokens::light_with(preset),
+                Tokens::dark_with(preset),
+                Tokens::oled_with(preset),
+                Tokens::light_with(preset).opaque(),
+                Tokens::dark_with(preset).opaque(),
+                Tokens::oled_with(preset).opaque(),
+            ] {
+                let ghost = t.ghost_titlebar_tints();
+                if t.is_opaque() {
+                    for tint in [
+                        ghost.rest_fg,
+                        ghost.rest_muted_fg,
+                        ghost.hover_bg,
+                        ghost.pressed_bg,
+                        ghost.active_bg,
+                        ghost.active_fg,
+                    ] {
+                        assert_eq!(
+                            tint.alpha, 1.0,
+                            "{preset:?}/{:?} opaque ghost titlebar tint {tint:?} must be alpha == 1.0",
+                            t.mode
+                        );
+                    }
+                }
+                for (host_name, host) in [
+                    ("window_bg", t.window_bg),
+                    ("bar_bg", t.bar_bg.over(t.window_bg)),
+                ] {
+                    let hover_ground = ghost.hover_bg.over(host);
+                    let pressed_ground = ghost.pressed_bg.over(host);
+                    let active_ground = ghost.active_bg.over(host);
+                    for (state, fg_name, fg, bg) in [
+                        ("rest", "rest_fg", ghost.rest_fg, host),
+                        ("rest", "rest_muted_fg", ghost.rest_muted_fg, host),
+                        ("hover", "rest_fg", ghost.rest_fg, hover_ground),
+                        ("hover", "rest_muted_fg", ghost.rest_muted_fg, hover_ground),
+                        ("pressed", "rest_fg", ghost.rest_fg, pressed_ground),
+                        (
+                            "pressed",
+                            "rest_muted_fg",
+                            ghost.rest_muted_fg,
+                            pressed_ground,
+                        ),
+                        ("active", "active_fg", ghost.active_fg, active_ground),
+                        ("active", "rest_fg", ghost.rest_fg, active_ground),
+                    ] {
+                        let r = ratio(fg, bg);
+                        assert!(
+                            r >= 4.5,
+                            "{preset:?}/{:?} (opaque={}) ghost titlebar {state} {fg_name} on {host_name} = {r:.2} < 4.5",
+                            t.mode,
+                            t.is_opaque()
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

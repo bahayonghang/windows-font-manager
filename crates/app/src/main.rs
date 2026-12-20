@@ -11,6 +11,7 @@
 
 mod brand_icon;
 mod i18n;
+mod icons;
 mod material;
 mod overlays;
 mod platform_win;
@@ -87,7 +88,7 @@ fn main() {
     };
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(icons::AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             gpui_kit::base::LayoutDirection::Ltr.set_global(cx);

@@ -10,19 +10,20 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::i18n::{StrKey, tr};
+use crate::icons::{AppIcon, render_icon};
 use crate::shell::AppShell;
 use crate::theme::{
     RADIUS_CARD, RADIUS_CONTROL, SETTINGS_MAX_CONTENT_WIDTH, SPACE_LG, SPACE_MD, SPACE_SM, Tokens,
     TypeScale,
 };
 
-/// Render a standard `64 px` `style:native-glass` setting card with leading monochrome glyph,
+/// Render a standard `64 px` `style:native-glass` setting card with leading monochrome Lucide SVG icon,
 /// title (`SEMIBOLD`) / description (`muted`) stack, right-aligned trailing control (wrapping
 /// cleanly below when `wrap_control` is `true`), and optional search-jump accent highlight.
 #[allow(clippy::too_many_arguments)]
 pub fn render_setting_card(
     id: impl Into<ElementId>,
-    glyph: &'static str,
+    icon: AppIcon,
     title: impl Into<SharedString>,
     description: impl Into<SharedString>,
     trailing: AnyElement,
@@ -55,9 +56,7 @@ pub fn render_setting_card(
         .flex()
         .items_center()
         .justify_center()
-        .type_body()
-        .text_color(t.ink.color())
-        .child(glyph);
+        .child(render_icon(icon, 18.0, t.ink.color()));
 
     let base = div()
         .id(id)
@@ -118,7 +117,7 @@ pub fn render_setting_card(
 
 /// Render a whole-row clickable `style:native-glass` expander card.
 ///
-/// The `64 px` header row toggles expansion on click (with disclosure chevron `▸` / `▾`);
+/// The `64 px` header row toggles expansion on click (with Lucide disclosure chevron);
 /// when expanded, children render directly inside the SAME outer card container separated
 /// by `1 px` `divider` hairlines (zero nested cards).
 #[allow(clippy::too_many_arguments)]
@@ -126,7 +125,7 @@ pub fn render_setting_expander(
     card_id: impl Into<ElementId>,
     header_id: impl Into<ElementId>,
     expander_id: &'static str,
-    glyph: &'static str,
+    icon: AppIcon,
     title: impl Into<SharedString>,
     description: impl Into<SharedString>,
     header_trailing: Option<AnyElement>,
@@ -139,7 +138,11 @@ pub fn render_setting_expander(
 ) -> Stateful<Div> {
     let hover = t.hover.color();
     let pressed = t.pressed.color();
-    let chevron = if expanded { "▾" } else { "▸" };
+    let chevron = if expanded {
+        AppIcon::ChevronDown
+    } else {
+        AppIcon::ChevronRight
+    };
 
     let leading = div()
         .w(px(28.))
@@ -148,9 +151,7 @@ pub fn render_setting_expander(
         .flex()
         .items_center()
         .justify_center()
-        .type_body()
-        .text_color(t.ink.color())
-        .child(glyph);
+        .child(render_icon(icon, 18.0, t.ink.color()));
 
     let label_stack = v_flex()
         .min_w_0()
@@ -176,9 +177,7 @@ pub fn render_setting_expander(
         .flex()
         .items_center()
         .justify_center()
-        .type_body()
-        .text_color(t.muted.color())
-        .child(chevron);
+        .child(render_icon(chevron, 16.0, t.muted.color()));
 
     let header_base = div()
         .id(header_id)
@@ -527,6 +526,8 @@ pub fn render_action_button(
 /// Small non-interactive status badge (flat, 1 px border, shadow-none).
 pub fn render_status_badge(label: impl Into<SharedString>, badge: crate::theme::BadgeTint) -> Div {
     div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
         .px(px(SPACE_SM))
         .py(px(2.))
         .rounded(px(RADIUS_CONTROL))

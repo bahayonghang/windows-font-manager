@@ -1,19 +1,22 @@
 //! Two-pane searchable Settings page (`DESIGN.md` `style:native-glass`, Issue #12 / T11):
 //! - Left navigation rail (`232 px`, collapsing automatically to a `56 px` icon strip at `<= 760 px`)
-//! - Live search indexing across all 5 categories and child rows inside closed expanders
+//! - Live search indexing across all 4 categories and child rows inside closed expanders
 //! - Jump-to-setting: switches category, auto-expands owning expander, scrolls into view,
 //!   and applies a one-shot `1.8 s` accent highlight (zero idle polling timers)
-//! - Independently scrollable `980 px` max-width right detail column with zero nested cards
+//! - Adaptive right detail canvas (`>= 1280 px` centered two-column with sticky companion panel;
+//!   `< 1280 px` single-column with compact summary strip) and zero nested cards
 
+mod companion;
 pub mod index;
 mod sections;
 mod widgets;
 
-use std::collections::HashSet;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::rc::Rc;
 use std::time::Duration;
 
-use font_core::activator::RepairRegistryReport;
 use font_core::audit::{AuditEntry, AuditFilter};
 use font_core::model::{
     AccentPreset, BackdropPref, ClientPermission, DEFAULT_PREVIEW_SIZE_PX, LanguagePref,
@@ -28,22 +31,28 @@ use gpui_kit::*;
 use wfm::{CallerContext, PageParams, generate_bearer_token};
 
 use crate::i18n::{StrKey, fmt_error_banner, fmt_settings_repair_confirm_body, tr};
+use crate::icons::{AppIcon, render_icon};
 use crate::overlays::{self, AnchoredPopover, ConfirmDialog};
 use crate::platform_win;
 use crate::shell::AppShell;
 use crate::theme::{
-    self, RADIUS_CARD, RADIUS_CONTROL, SELECTION_PILL, SETTINGS_MAX_CONTENT_WIDTH, SPACE_LG,
-    SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, TypeScale, UiTheme,
+    self, RADIUS_CARD, RADIUS_CONTROL, SELECTION_PILL, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL,
+    SPACE_XS, TypeScale, UiTheme,
+};
+use crate::views::settings::companion::{
+    has_companion_panel, render_compact_summary_strip, render_companion_panel,
 };
 use crate::views::settings::index::{
-    EXPANDER_LIBRARIES, EXPANDER_REGISTRY_REPAIR, FontPickerTarget, PreviewPresetKind,
-    SettingIndexEntry, SettingsCategory, SettingsSearchIndex, build_font_picker_options,
-    clamp_preview_size_px, display_default_preview_text, effective_rail_width, is_narrow_rail,
-    sanitize_system_font_families,
+    DEFAULT_EXPANDED_EXPANDERS, DetailScrollItem, EXPANDER_REGISTRY_REPAIR, FontPickerTarget,
+    GlobalAuditTotalState, NavRailKeyOutcome, PreviewPresetKind, RegistryRepairAttemptState,
+    SettingIndexEntry, SettingsCategory, SettingsEscapeAction, SettingsNavRailKeyState,
+    SettingsSearchIndex, build_font_picker_options, category_detail_items, clamp_preview_size_px,
+    compute_settings_layout, display_default_preview_text, fetch_audit_page_and_global_total,
+    is_narrow_rail, resolve_scroll_index, resolve_settings_escape, sanitize_system_font_families,
 };
 use crate::views::settings::sections::{
-    render_agent_section, render_appearance_section, render_language_section,
-    render_libraries_section, render_system_section,
+    render_agent_section, render_appearance_section, render_libraries_section,
+    render_system_section,
 };
 use crate::views::settings::widgets::render_status_badge;
 
@@ -60,6 +69,8 @@ pub const MCP_CLIENTS: [(&str, &str); 4] = [
 pub struct SettingsState {
     pub open: bool,
     pub active_category: SettingsCategory,
+    pub nav_rail_focus: FocusHandle,
+    pub nav_rail_key: SettingsNavRailKeyState,
     pub search_input: Entity<InputState>,
     pub search_query: String,
     pub search_selected_idx: usize,
@@ -76,11 +87,12 @@ pub struct SettingsState {
     pub copied_feedback: Option<&'static str>,
     pub copy_seq: u64,
     pub mcp_client_tab: &'static str,
-    pub repair_report: Option<RepairRegistryReport>,
+    pub repair_attempt: RegistryRepairAttemptState,
     pub repair_confirm_open: bool,
     pub repair_dialog_focus: FocusHandle,
     pub audit_entries: Vec<AuditEntry>,
     pub audit_total: usize,
+    pub audit_global_total: GlobalAuditTotalState,
     pub audit_offset: usize,
     pub audit_gen: u64,
     pub font_picker_target: Option<FontPickerTarget>,
@@ -93,8 +105,11 @@ pub struct SettingsState {
     pub font_picker_focus: FocusHandle,
     pub ui_font_trigger_focus: FocusHandle,
     pub code_font_trigger_focus: FocusHandle,
+    pub ui_font_trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub code_font_trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub system_font_families: Vec<String>,
     pub default_preview_text_input: Entity<InputState>,
+    pub default_preview_text_draft: String,
     pub default_preview_size_slider: Entity<SliderState>,
     pub default_preview_size_draft: u32,
     _search_sub: Subscription,
@@ -135,10 +150,11 @@ impl SettingsState {
             InputState::new(window, cx).placeholder(tr(lang, StrKey::SettingsFontPickerPlaceholder))
         });
         let clamped_preview_size = clamp_preview_size_px(initial_preview_size);
+        let initial_display_preview = display_default_preview_text(initial_preview_text).to_owned();
         let default_preview_text_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(tr(lang, StrKey::SettingsPreviewTextPlaceholder))
-                .default_value(display_default_preview_text(initial_preview_text))
+                .default_value(initial_display_preview.clone())
         });
         let default_preview_size_slider = cx.new(|_| {
             SliderState::new()
@@ -194,10 +210,16 @@ impl SettingsState {
         let default_preview_text_sub = cx.subscribe_in(
             &default_preview_text_input,
             window,
-            |this, _input, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
+            |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.settings_state.default_preview_text_draft =
+                        input.read(cx).value().to_string();
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
                     save_default_preview_text_from_input(this, window, cx);
                 }
+                _ => {}
             },
         );
 
@@ -220,11 +242,15 @@ impl SettingsState {
         );
 
         let mut expanded = HashSet::new();
-        expanded.insert(EXPANDER_LIBRARIES);
+        for expander in DEFAULT_EXPANDED_EXPANDERS {
+            expanded.insert(expander);
+        }
 
         Self {
             open: false,
             active_category: SettingsCategory::Appearance,
+            nav_rail_focus: cx.focus_handle(),
+            nav_rail_key: SettingsNavRailKeyState::default(),
             search_input,
             search_query: String::new(),
             search_selected_idx: 0,
@@ -241,11 +267,12 @@ impl SettingsState {
             copied_feedback: None,
             copy_seq: 0,
             mcp_client_tab: "claude",
-            repair_report: None,
+            repair_attempt: RegistryRepairAttemptState::default(),
             repair_confirm_open: false,
             repair_dialog_focus: cx.focus_handle(),
             audit_entries: Vec::new(),
             audit_total: 0,
+            audit_global_total: GlobalAuditTotalState::Loading,
             audit_offset: 0,
             audit_gen: 0,
             font_picker_target: None,
@@ -258,8 +285,11 @@ impl SettingsState {
             font_picker_focus: cx.focus_handle(),
             ui_font_trigger_focus: cx.focus_handle(),
             code_font_trigger_focus: cx.focus_handle(),
+            ui_font_trigger_bounds: Rc::new(Cell::new(None)),
+            code_font_trigger_bounds: Rc::new(Cell::new(None)),
             system_font_families: Vec::new(),
             default_preview_text_input,
+            default_preview_text_draft: initial_display_preview,
             default_preview_size_slider,
             default_preview_size_draft: clamped_preview_size,
             _search_sub: search_sub,
@@ -326,6 +356,7 @@ impl SettingsState {
 pub fn open_settings(shell: &mut AppShell, window: &mut Window, cx: &mut Context<AppShell>) {
     shell.close_popovers(cx);
     shell.settings_state.open = true;
+    shell.settings_state.nav_rail_key.focused = shell.settings_state.active_category;
     if let Some(svc) = shell.service_arc() {
         let port = svc.config().http_api.port;
         shell.settings_state.port_input.update(cx, |state, cx| {
@@ -339,6 +370,7 @@ pub fn open_settings(shell: &mut AppShell, window: &mut Window, cx: &mut Context
             clamp_preview_size_px(appearance.preview_size),
         )
     };
+    shell.settings_state.default_preview_text_draft = preview_text.clone();
     shell
         .settings_state
         .default_preview_text_input
@@ -361,14 +393,6 @@ pub fn close_settings(shell: &mut AppShell, window: &mut Window, cx: &mut Contex
     shell.settings_state.dismiss_font_picker_state();
     clear_settings_search(shell, window, cx);
     cx.notify();
-}
-
-pub fn toggle_settings(shell: &mut AppShell, window: &mut Window, cx: &mut Context<AppShell>) {
-    if shell.settings_state.open {
-        close_settings(shell, window, cx);
-    } else {
-        open_settings(shell, window, cx);
-    }
 }
 
 pub fn focus_settings_search(
@@ -411,16 +435,22 @@ pub fn jump_to_setting_entry(
     cx: &mut Context<AppShell>,
 ) {
     shell.settings_state.active_category = entry.category;
+    shell.settings_state.nav_rail_key.focused = entry.category;
     if let Some(expander) = entry.expander_id {
         shell.settings_state.expanded.insert(expander);
     }
     if entry.category == SettingsCategory::Agent {
         refresh_audit_log(shell, cx);
     }
-    shell
-        .settings_state
-        .detail_scroll
-        .scroll_to_item(entry.scroll_index);
+    let window_width = f32::from(window.viewport_size().width);
+    let include_strip =
+        !compute_settings_layout(window_width).two_column && has_companion_panel(entry.category);
+    if let Some(scroll_idx) = resolve_scroll_index(entry, include_strip) {
+        shell
+            .settings_state
+            .detail_scroll
+            .scroll_to_item(scroll_idx);
+    }
 
     shell.settings_state.highlighted_entry_id = Some(entry.id);
     shell.settings_state.highlight_seq = shell.settings_state.highlight_seq.wrapping_add(1);
@@ -622,20 +652,31 @@ pub fn handle_settings_key_down(
     }
 
     if key == "escape" {
-        if shell.settings_state.repair_confirm_open {
-            shell.settings_state.repair_confirm_open = false;
-            cx.notify();
-            return true;
+        match resolve_settings_escape(
+            shell.settings_state.repair_confirm_open,
+            shell.settings_state.font_picker_target.is_some(),
+            !shell.settings_state.search_query.is_empty()
+                || shell.settings_state.narrow_search_expanded,
+        ) {
+            SettingsEscapeAction::CloseRepairConfirm => {
+                shell.settings_state.repair_confirm_open = false;
+                cx.notify();
+                return true;
+            }
+            SettingsEscapeAction::CloseFontPicker => {
+                close_font_picker(shell, window, cx);
+                return true;
+            }
+            SettingsEscapeAction::ClearSearch => {
+                clear_settings_search(shell, window, cx);
+                cx.notify();
+                return true;
+            }
+            SettingsEscapeAction::CloseSettings => {
+                close_settings(shell, window, cx);
+                return true;
+            }
         }
-        if !shell.settings_state.search_query.is_empty()
-            || shell.settings_state.narrow_search_expanded
-        {
-            clear_settings_search(shell, window, cx);
-            cx.notify();
-            return true;
-        }
-        close_settings(shell, window, cx);
-        return true;
     }
 
     false
@@ -791,10 +832,12 @@ pub fn save_default_preview_text(
     if !persist_and_apply_appearance(shell, |a| a.preview_text = text.clone(), window, cx) {
         return;
     }
+    let display_text = display_default_preview_text(&text).to_owned();
+    shell.settings_state.default_preview_text_draft = display_text.clone();
     shell
         .settings_state
         .default_preview_text_input
-        .update(cx, |state, cx| state.set_value(text.clone(), window, cx));
+        .update(cx, |state, cx| state.set_value(display_text, window, cx));
     shell.apply_toolbar_preview_text(text, window, cx);
     shell.set_notice(Some(
         tr(lang, StrKey::SettingsPreviewSavedNotice).to_owned(),
@@ -873,12 +916,12 @@ pub fn adopt_toolbar_as_default_preview(
     ) {
         return;
     }
+    let normalized_text = display_default_preview_text(&text).to_owned();
+    shell.settings_state.default_preview_text_draft = normalized_text.clone();
     shell
         .settings_state
         .default_preview_text_input
-        .update(cx, |state, cx| {
-            state.set_value(display_default_preview_text(&text).to_owned(), window, cx)
-        });
+        .update(cx, |state, cx| state.set_value(normalized_text, window, cx));
     shell.settings_state.default_preview_size_draft = size;
     shell
         .settings_state
@@ -907,6 +950,7 @@ pub fn reset_default_preview(
     ) {
         return;
     }
+    shell.settings_state.default_preview_text_draft.clear();
     shell
         .settings_state
         .default_preview_text_input
@@ -1058,6 +1102,7 @@ pub fn run_registry_repair_dry_run(shell: &mut AppShell, cx: &mut Context<AppShe
         .settings_state
         .expanded
         .insert(EXPANDER_REGISTRY_REPAIR);
+    shell.settings_state.repair_attempt.begin_dry_run();
     shell.set_notice(Some(
         crate::i18n::pick(
             shell.language(),
@@ -1092,11 +1137,15 @@ pub fn run_registry_repair_dry_run(shell: &mut AppShell, cx: &mut Context<AppShe
                             report.actions.len()
                         ),
                     };
-                    shell.settings_state.repair_report = Some(report);
+                    shell.settings_state.repair_attempt.finish_ok(report);
                     shell.set_notice(Some(msg));
                     shell.set_error(None);
                 }
                 Err(err) => {
+                    shell
+                        .settings_state
+                        .repair_attempt
+                        .finish_err(true, err.to_string());
                     shell.set_error(Some(err.to_string()));
                 }
             }
@@ -1111,6 +1160,7 @@ pub fn execute_registry_repair_apply(shell: &mut AppShell, cx: &mut Context<AppS
         return;
     };
     shell.settings_state.repair_confirm_open = false;
+    shell.settings_state.repair_attempt.begin_apply();
     shell.set_notice(Some(
         crate::i18n::pick(
             shell.language(),
@@ -1154,12 +1204,16 @@ pub fn execute_registry_repair_apply(shell: &mut AppShell, cx: &mut Context<AppS
                         }
                     };
                     shell.set_notice(Some(msg));
-                    shell.settings_state.repair_report = Some(report);
+                    shell.settings_state.repair_attempt.finish_ok(report);
                     shell.set_error(None);
                     shell.reload_cached(cx);
                     refresh_audit_log(shell, cx);
                 }
                 Err(err) => {
+                    shell
+                        .settings_state
+                        .repair_attempt
+                        .finish_err(false, err.to_string());
                     shell.set_error(Some(err.to_string()));
                 }
             }
@@ -1446,12 +1500,14 @@ pub fn refresh_audit_log(shell: &mut AppShell, cx: &mut Context<AppShell>) {
     let offset = shell.settings_state.audit_offset;
     shell.settings_state.audit_gen = shell.settings_state.audit_gen.wrapping_add(1);
     let req_gen = shell.settings_state.audit_gen;
+    shell.settings_state.audit_global_total = GlobalAuditTotalState::Loading;
 
     cx.spawn(async move |this, cx| {
-        let res = cx
+        let (res, global_total) = cx
             .background_executor()
             .spawn(async move {
-                svc.list_audit_log(
+                fetch_audit_page_and_global_total(
+                    &svc,
                     &filter,
                     PageParams::new(Some(AUDIT_PAGE_SIZE), Some(offset)),
                 )
@@ -1462,6 +1518,7 @@ pub fn refresh_audit_log(shell: &mut AppShell, cx: &mut Context<AppShell>) {
             if shell.settings_state.audit_gen != req_gen {
                 return;
             }
+            shell.settings_state.audit_global_total = global_total;
             match res {
                 Ok(page) => {
                     shell.settings_state.audit_entries = page.items;
@@ -1469,7 +1526,7 @@ pub fn refresh_audit_log(shell: &mut AppShell, cx: &mut Context<AppShell>) {
                     shell.set_error(None);
                 }
                 Err(err) => {
-                    shell.set_error(Some(err.to_string()));
+                    shell.set_error(Some(err));
                 }
             }
             cx.notify();
@@ -1663,12 +1720,56 @@ fn render_nav_rail(
     narrow: bool,
     rail_width: f32,
     hits: &[&'static SettingIndexEntry],
+    window: &Window,
     cx: &mut Context<AppShell>,
 ) -> Div {
-    let t = cx.global::<UiTheme>().tokens;
+    let ui = cx.global::<UiTheme>();
+    let t = ui.tokens;
+    let nav_sel = t.settings_nav_selected();
+    let material_label = ui.material.label_for(shell.language());
     let hover = t.hover.color();
     let pressed = t.pressed.color();
     let lang = shell.language();
+    let nav_focused = shell.settings_state.nav_rail_focus.is_focused(window);
+    let nav_focus_cat = shell.settings_state.nav_rail_key.focused;
+    let focus_ring = t.accent.color();
+    let is_portable = shell
+        .service_arc()
+        .is_some_and(|svc| svc.data_root().is_portable());
+
+    let handle_rail_key = cx.listener(|this, event: &KeyDownEvent, window, cx| {
+        if !this.settings_state.nav_rail_focus.is_focused(window)
+            || !this.settings_state.search_query.trim().is_empty()
+            || this.is_text_input_focused(window, cx)
+        {
+            return;
+        }
+        let mods = event.keystroke.modifiers;
+        if mods.control || mods.alt {
+            return;
+        }
+        match this
+            .settings_state
+            .nav_rail_key
+            .handle_key(event.keystroke.key.as_str())
+        {
+            NavRailKeyOutcome::MovedFocus(_) => {
+                cx.stop_propagation();
+                cx.notify();
+            }
+            NavRailKeyOutcome::Activate(cat) => {
+                this.settings_state.active_category = cat;
+                this.settings_state.nav_rail_key.focused = cat;
+                this.settings_state.detail_scroll.scroll_to_item(0);
+                if cat == SettingsCategory::Agent {
+                    refresh_audit_log(this, cx);
+                }
+                cx.stop_propagation();
+                cx.notify();
+            }
+            NavRailKeyOutcome::Ignored => {}
+        }
+    });
 
     let mut rail = v_flex()
         .w(px(rail_width))
@@ -1679,33 +1780,11 @@ fn render_nav_rail(
         .gap(px(SPACE_SM));
 
     if narrow {
-        let back_tip = tr(lang, StrKey::SettingsBackTooltip);
         let search_tip = tr(lang, StrKey::SettingsSearchTooltip);
-        // Compact 56 px icon-only rail with flat opaque tooltips.
+        // Compact 56 px icon-only rail with flat opaque tooltips (back lives in the title bar).
         rail = rail
             .items_center()
-            .child(
-                div()
-                    .id("settings-back-compact")
-                    .accessibility_id("settings-back-compact")
-                    .aria_label(back_tip)
-                    .w(px(40.))
-                    .h(px(36.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(RADIUS_CONTROL))
-                    .type_body()
-                    .text_color(t.ink.color())
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover))
-                    .active(move |s| s.bg(pressed))
-                    .tooltip(move |_, cx| overlays::flat_tooltip_view(back_tip, cx))
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        close_settings(this, window, cx);
-                    }))
-                    .child("←"),
-            )
+            .pt(px(SPACE_XS))
             .child(
                 div()
                     .id("settings-search-compact")
@@ -1717,14 +1796,8 @@ fn render_nav_rail(
                     .items_center()
                     .justify_center()
                     .rounded(px(RADIUS_CONTROL))
-                    .type_body()
-                    .text_color(if shell.settings_state.narrow_search_expanded {
-                        t.accent_text.color()
-                    } else {
-                        t.ink.color()
-                    })
                     .when(shell.settings_state.narrow_search_expanded, |el| {
-                        el.bg(t.selection.color())
+                        el.bg(nav_sel.bg.color())
                     })
                     .when(!shell.settings_state.narrow_search_expanded, |el| {
                         el.hover(move |s| s.bg(hover))
@@ -1740,14 +1813,31 @@ fn render_nav_rail(
                             focus_settings_search(this, window, cx);
                         }
                     }))
-                    .child("⌕"),
+                    .child(render_icon(
+                        AppIcon::Search,
+                        16.0,
+                        if shell.settings_state.narrow_search_expanded {
+                            nav_sel.icon.color()
+                        } else {
+                            t.ink.color()
+                        },
+                    )),
             )
             .child(div().w(px(32.)).h(px(1.)).bg(t.divider.color()));
 
+        let mut compact_nav = v_flex()
+            .id("settings-nav-rail-list")
+            .tab_index(0)
+            .track_focus(&shell.settings_state.nav_rail_focus)
+            .items_center()
+            .gap(px(2.))
+            .on_key_down(handle_rail_key);
+
         for cat in SettingsCategory::ALL {
             let selected = shell.settings_state.active_category == cat;
+            let show_focus = nav_focused && nav_focus_cat == cat;
             let label = cat.label_for(lang);
-            rail = rail.child(
+            compact_nav = compact_nav.child(
                 div()
                     .id(cat.id())
                     .accessibility_id(cat.id())
@@ -1759,16 +1849,16 @@ fn render_nav_rail(
                     .items_center()
                     .justify_center()
                     .rounded(px(RADIUS_CONTROL))
-                    .type_body()
-                    .text_color(if selected {
-                        t.accent_text.color()
+                    .border_1()
+                    .border_color(if show_focus {
+                        focus_ring
                     } else {
-                        t.ink.color()
+                        theme::clear()
                     })
                     .cursor_pointer()
                     .tooltip(move |_, cx| overlays::flat_tooltip_view(label, cx))
                     .when(selected, |el| {
-                        el.bg(t.selection.color()).child(
+                        el.bg(nav_sel.bg.color()).child(
                             div()
                                 .absolute()
                                 .left_0()
@@ -1776,62 +1866,46 @@ fn render_nav_rail(
                                 .bottom(px(8.))
                                 .w(px(SELECTION_PILL))
                                 .rounded_full()
-                                .bg(t.accent.color()),
+                                .bg(nav_sel.pill.color()),
                         )
                     })
                     .when(!selected, |el| {
                         el.hover(move |s| s.bg(hover))
                             .active(move |s| s.bg(pressed))
                     })
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                         this.settings_state.active_category = cat;
+                        this.settings_state.nav_rail_key.focused = cat;
                         if cat == SettingsCategory::Agent {
                             refresh_audit_log(this, cx);
                         }
                         cx.notify();
                     }))
-                    .child(cat.glyph()),
+                    .child(render_icon(
+                        cat.icon(),
+                        16.0,
+                        if selected {
+                            nav_sel.icon.color()
+                        } else {
+                            t.ink.color()
+                        },
+                    )),
             );
         }
 
-        return rail;
+        return rail.child(compact_nav);
     }
 
-    // Standard 232 px navigation rail.
+    // Standard 232 px navigation rail (single back entry lives in the title bar).
     rail = rail
         .child(
-            h_flex()
+            div()
                 .w_full()
-                .items_center()
-                .justify_between()
                 .px(px(SPACE_XS))
-                .child(
-                    div()
-                        .id("settings-back-btn")
-                        .accessibility_id("settings-back-btn")
-                        .aria_label(tr(lang, StrKey::SettingsBack))
-                        .h(px(30.))
-                        .px(px(SPACE_SM))
-                        .flex()
-                        .items_center()
-                        .gap(px(SPACE_XS))
-                        .rounded(px(RADIUS_CONTROL))
-                        .type_body()
-                        .text_color(t.ink.color())
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover))
-                        .active(move |s| s.bg(pressed))
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            close_settings(this, window, cx);
-                        }))
-                        .child(tr(lang, StrKey::SettingsBack)),
-                )
-                .child(
-                    div()
-                        .type_title()
-                        .text_color(t.ink.color())
-                        .child(tr(lang, StrKey::TitleSettings)),
-                ),
+                .pt(px(SPACE_XS))
+                .type_title()
+                .text_color(t.ink.color())
+                .child(tr(lang, StrKey::TitleSettings)),
         )
         .child(
             div().w_full().child(
@@ -1851,9 +1925,18 @@ fn render_nav_rail(
                 .child(render_search_results_list(shell, hits, cx)),
         );
     } else {
-        let mut nav_list = v_flex().w_full().gap(px(2.));
+        let mut nav_list = v_flex()
+            .id("settings-nav-rail-list")
+            .tab_index(0)
+            .track_focus(&shell.settings_state.nav_rail_focus)
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .gap(px(2.))
+            .on_key_down(handle_rail_key);
         for cat in SettingsCategory::ALL {
             let selected = shell.settings_state.active_category == cat;
+            let show_focus = nav_focused && nav_focus_cat == cat;
             let label = cat.label_for(lang);
             nav_list = nav_list.child(
                 h_flex()
@@ -1867,16 +1950,22 @@ fn render_nav_rail(
                     .gap(px(SPACE_SM))
                     .items_center()
                     .rounded(px(RADIUS_CONTROL))
+                    .border_1()
+                    .border_color(if show_focus {
+                        focus_ring
+                    } else {
+                        theme::clear()
+                    })
                     .type_body()
                     .text_color(if selected {
-                        t.accent_text.color()
+                        nav_sel.fg.color()
                     } else {
                         t.ink.color()
                     })
                     .when(selected, |el| el.font_weight(FontWeight::SEMIBOLD))
                     .cursor_pointer()
                     .when(selected, |el| {
-                        el.bg(t.selection.color()).child(
+                        el.bg(nav_sel.bg.color()).child(
                             div()
                                 .absolute()
                                 .left_0()
@@ -1884,15 +1973,16 @@ fn render_nav_rail(
                                 .bottom(px(8.))
                                 .w(px(SELECTION_PILL))
                                 .rounded_full()
-                                .bg(t.accent.color()),
+                                .bg(nav_sel.pill.color()),
                         )
                     })
                     .when(!selected, |el| {
                         el.hover(move |s| s.bg(hover))
                             .active(move |s| s.bg(pressed))
                     })
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| {
                         this.settings_state.active_category = cat;
+                        this.settings_state.nav_rail_key.focused = cat;
                         if cat == SettingsCategory::Agent {
                             refresh_audit_log(this, cx);
                         }
@@ -1905,7 +1995,15 @@ fn render_nav_rail(
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(cat.glyph()),
+                            .child(render_icon(
+                                cat.icon(),
+                                16.0,
+                                if selected {
+                                    nav_sel.icon.color()
+                                } else {
+                                    t.ink.color()
+                                },
+                            )),
                     )
                     .child(div().min_w_0().flex_1().child(label)),
             );
@@ -1913,10 +2011,56 @@ fn render_nav_rail(
         rail = rail.child(nav_list);
     }
 
-    rail
+    let mode_label = if is_portable {
+        tr(lang, StrKey::SettingsModePortable)
+    } else {
+        tr(lang, StrKey::SettingsModeStandard)
+    };
+    let footer = v_flex()
+        .id("settings-rail-status-footer")
+        .w_full()
+        .flex_shrink_0()
+        .pt(px(SPACE_SM))
+        .px(px(SPACE_MD))
+        .gap(px(2.))
+        .border_t_1()
+        .border_color(t.border.color())
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap(px(SPACE_XS))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .type_meta()
+                        .font_features(theme::tnum_features())
+                        .text_color(t.muted.color())
+                        .child(material_label),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .type_meta()
+                        .text_color(t.muted.color())
+                        .child(mode_label),
+                ),
+        )
+        .child(
+            div()
+                .type_meta()
+                .font_features(theme::tnum_features())
+                .text_color(t.muted.color())
+                .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+        );
+
+    rail.child(footer)
 }
 
-/// Render the full two-pane searchable Settings surface (replacing sidebar + main canvas while open).
+/// Render the full searchable Settings surface (centered single column `< 1280 px`,
+/// or horizontally centered primary column + sticky companion pane `>= 1280 px`).
 pub fn render_settings_view(
     shell: &AppShell,
     window: &Window,
@@ -1925,21 +2069,29 @@ pub fn render_settings_view(
     let t = cx.global::<UiTheme>().tokens;
     let lang = shell.language();
     let window_width = f32::from(window.viewport_size().width);
-    let narrow = is_narrow_rail(window_width);
-    let rail_width = effective_rail_width(window_width);
+    let layout = compute_settings_layout(window_width);
+    let narrow = layout.narrow_rail;
+    let rail_width = layout.rail_width;
     let hits = if shell.settings_state.search_query.trim().is_empty() {
         Vec::new()
     } else {
         SettingsSearchIndex::search(&shell.settings_state.search_query)
     };
 
-    let rail = render_nav_rail(shell, narrow, rail_width, &hits, cx);
+    let rail = render_nav_rail(shell, narrow, rail_width, &hits, window, cx);
     let active_cat = shell.settings_state.active_category;
+    let show_companion = has_companion_panel(active_cat);
+    let use_two_col = layout.two_column && show_companion;
+    let compact_strip = if !use_two_col && show_companion {
+        render_compact_summary_strip(active_cat, shell, cx)
+    } else {
+        None
+    };
+    let include_strip = compact_strip.is_some();
 
     let category_header = v_flex()
         .w_full()
         .flex_shrink_0()
-        .max_w(px(SETTINGS_MAX_CONTENT_WIDTH))
         .pb(px(SPACE_SM))
         .gap(px(SPACE_XS))
         .child(
@@ -1963,27 +2115,106 @@ pub fn render_settings_view(
             render_libraries_section(shell, window_width, rail_width, cx)
         }
         SettingsCategory::Agent => render_agent_section(shell, window_width, rail_width, cx),
-        SettingsCategory::Language => render_language_section(shell, window_width, rail_width, cx),
         SettingsCategory::System => render_system_section(shell, window_width, rail_width, cx),
     };
+    let mut card_map: HashMap<&'static str, AnyElement> = section_cards.into_iter().collect();
+
+    let descriptor_items = category_detail_items(active_cat, include_strip);
+    let mut category_header_slot = Some(category_header);
+    let mut compact_strip_slot = compact_strip;
+    let mut seen_sections = 0usize;
 
     let mut detail_scroll = v_flex()
         .id("settings-detail-scroll")
-        .flex_1()
-        .w_full()
+        .flex_shrink_0()
+        .w(px(layout.primary_width))
         .min_w_0()
         .min_h_0()
         .h_full()
         .overflow_y_scroll()
         .track_scroll(&shell.settings_state.detail_scroll)
-        .px(px(SPACE_XL))
         .py(px(SPACE_LG))
-        .gap(px(SPACE_SM))
-        .child(category_header);
+        .gap(px(SPACE_SM));
 
-    for card in section_cards {
-        detail_scroll = detail_scroll.child(card);
+    for item in descriptor_items {
+        match item {
+            DetailScrollItem::CategoryHeader => {
+                if let Some(header) = category_header_slot.take() {
+                    detail_scroll = detail_scroll.child(header);
+                }
+            }
+            DetailScrollItem::CompactSummaryStrip => {
+                if let Some(strip) = compact_strip_slot.take() {
+                    detail_scroll = detail_scroll.child(strip);
+                }
+            }
+            DetailScrollItem::SectionHeading(key) => {
+                // `detail_scroll` has 8 px (`SPACE_SM`) gap, so adding 16 px top padding yields
+                // an exact 24 px (`SPACE_XL`) Gestalt separation between sibling sections.
+                let top_pad = if seen_sections == 0 {
+                    SPACE_XS
+                } else {
+                    SPACE_LG
+                };
+                seen_sections += 1;
+                detail_scroll = detail_scroll.child(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .pt(px(top_pad))
+                        .type_title()
+                        .text_color(t.ink.color())
+                        .child(tr(lang, key)),
+                );
+            }
+            DetailScrollItem::Card(card_id) => {
+                if let Some(card) = card_map.remove(card_id) {
+                    detail_scroll = detail_scroll.child(card);
+                }
+            }
+        }
     }
+
+    let body_row: AnyElement = if use_two_col {
+        let companion_el = render_companion_panel(active_cat, shell, cx);
+        h_flex()
+            .flex_1()
+            .w_full()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .items_start()
+            .justify_center()
+            .px(px(layout.horizontal_inset))
+            .gap(px(layout.column_gap))
+            .child(detail_scroll)
+            .when_some(companion_el, |el, panel| {
+                el.child(
+                    v_flex()
+                        .id("settings-companion-scroll")
+                        .flex_shrink_0()
+                        .w(px(layout.companion_width))
+                        .min_w_0()
+                        .max_h_full()
+                        .overflow_y_scroll()
+                        .py(px(SPACE_LG))
+                        .child(panel),
+                )
+            })
+            .into_any_element()
+    } else {
+        h_flex()
+            .flex_1()
+            .w_full()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .items_start()
+            .justify_center()
+            .px(px(layout.horizontal_inset))
+            .child(detail_scroll)
+            .into_any_element()
+    };
 
     let narrow_search_drawer = (narrow && shell.settings_state.narrow_search_expanded).then(|| {
         let solid = t.opaque();
@@ -2039,7 +2270,7 @@ pub fn render_settings_view(
                             .child(fmt_error_banner(lang, &err)),
                     )
                 })
-                .child(detail_scroll),
+                .child(body_row),
         )
         .into_any_element()
 }
@@ -2190,13 +2421,7 @@ pub fn render_settings_font_picker_popover(
                             ))
                         })
                         .when(is_active, |el| {
-                            el.child(
-                                div()
-                                    .type_meta()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(solid.accent_text.color())
-                                    .child("✓"),
-                            )
+                            el.child(render_icon(AppIcon::Check, 14.0, solid.accent_text.color()))
                         }),
                 ),
         );
@@ -2257,8 +2482,8 @@ pub fn render_settings_confirm_dialog(
     let lang = shell.language();
     let count = shell
         .settings_state
-        .repair_report
-        .as_ref()
+        .repair_attempt
+        .latest_report()
         .map_or(0, |r| r.actions.len());
     let entity = cx.entity().downgrade();
     let entity_cancel = entity.clone();

@@ -41,8 +41,9 @@ use crate::i18n::{
     fmt_error_banner, fmt_material_status, fmt_missing_family, fmt_selected_families,
     fmt_status_summary, fmt_tray_status, tr,
 };
+use crate::icons::{AppIcon, render_icon};
 use crate::material;
-use crate::overlays::{ContextMenu, ContextMenuItem, ContextSearchCandidate};
+use crate::overlays::{self, ContextMenu, ContextMenuItem, ContextSearchCandidate};
 use crate::platform_win::{self, TrayEvent, TrayHandle, TrayMenuSnapshot, TrayPalette};
 use crate::preview_cache::{DEFAULT_CACHE_BYTES, PreviewCache};
 use crate::theme::{self, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, TypeScale, UiTheme};
@@ -62,8 +63,8 @@ use crate::views::detail_panel::{
 use crate::views::filter_popover::{FilterState, render_filter_popover, render_sort_popover};
 use crate::views::settings::{
     SettingsState, close_settings, handle_settings_capture_key_down, handle_settings_key_down,
-    refresh_audit_log, render_settings_confirm_dialog, render_settings_font_picker_popover,
-    render_settings_view, toggle_http_api_enabled, toggle_settings,
+    open_settings, refresh_audit_log, render_settings_confirm_dialog,
+    render_settings_font_picker_popover, render_settings_view, toggle_http_api_enabled,
 };
 use crate::views::shortcuts_modal::render_shortcuts_modal;
 use crate::views::snapshots::render_snapshots_section;
@@ -1576,7 +1577,7 @@ impl AppShell {
         handle.scroll_to_item(idx / cols, ScrollStrategy::Nearest);
     }
 
-    fn is_text_input_focused(&self, window: &Window, cx: &App) -> bool {
+    pub(crate) fn is_text_input_focused(&self, window: &Window, cx: &App) -> bool {
         [
             &self.search,
             &self.preview_input,
@@ -1590,6 +1591,8 @@ impl AppShell {
             &self.settings_state.add_client_input,
             &self.settings_state.audit_action_input,
             &self.settings_state.audit_client_input,
+            &self.settings_state.font_picker_search_input,
+            &self.settings_state.default_preview_text_input,
         ]
         .iter()
         .any(|input| input.focus_handle(cx).is_focused(window))
@@ -3099,6 +3102,10 @@ impl AppShell {
         }
     }
 
+    pub(crate) fn status_summary(&self) -> &StatusSummary {
+        &self.status
+    }
+
     pub(crate) fn http_running_port(&self) -> Option<u16> {
         self.http_server.as_ref().map(|h| h.port())
     }
@@ -3956,15 +3963,67 @@ impl Render for AppShell {
         self.preview_cache.drain_evicted(window);
 
         let t = cx.global::<UiTheme>().tokens;
-        let hover = t.hover.color();
+        let ghost = t.ghost_titlebar_tints();
+        let hover_bg = ghost.hover_bg.color();
+        let pressed_bg = ghost.pressed_bg.color();
         let lang = self.language;
         let settings_open = self.settings_state.open;
         let palette_open = self.command_palette.open;
         let shortcuts_open = self.shortcuts_modal_open;
+        let back_tip = tr(lang, StrKey::SettingsBackTooltip);
+        let shortcuts_tip = tr(lang, StrKey::TitleShortcuts);
+        let command_label = format!("{} (Ctrl+K)", tr(lang, StrKey::TitleCommandPalette));
 
-        let title_row = h_flex()
-            .items_center()
-            .gap(px(SPACE_SM))
+        let ghost_btn = |id: &'static str, aria: &'static str, is_open: bool| {
+            div()
+                .id(id)
+                .accessibility_id(id)
+                .aria_label(aria)
+                .h(px(24.))
+                .flex()
+                .items_center()
+                .gap(px(SPACE_XS))
+                .rounded(px(theme::RADIUS_CONTROL))
+                .shadow_none()
+                .type_meta()
+                .cursor_pointer()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .when(is_open, |el| {
+                    el.bg(ghost.active_bg.color())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(ghost.active_fg.color())
+                })
+                .when(!is_open, |el| {
+                    el.text_color(ghost.rest_fg.color())
+                        .hover(move |s| s.bg(hover_bg))
+                        .active(move |s| s.bg(pressed_bg))
+                })
+        };
+
+        let title_bar_bg = if cx.global::<UiTheme>().tokens.is_opaque() {
+            t.window_bg.color()
+        } else {
+            theme::clear()
+        };
+
+        let mut title_row = h_flex().items_center().gap(px(SPACE_SM));
+        if settings_open {
+            title_row = title_row.child(
+                ghost_btn("titlebar-settings-back", back_tip, false)
+                    .w(px(28.))
+                    .justify_center()
+                    .tooltip(move |_, cx| overlays::flat_tooltip_view(back_tip, cx))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        close_settings(this, window, cx);
+                    }))
+                    .child(render_icon(AppIcon::ArrowLeft, 16.0, ghost.rest_fg.color())),
+            );
+        }
+        title_row = title_row
             .when_some(crate::brand_icon::titlebar_icon_image(), |el, icon| {
                 el.child(
                     img(icon)
@@ -3980,122 +4039,60 @@ impl Render for AppShell {
                     .text_color(t.ink.color())
                     .child(tr(lang, StrKey::AppTitle)),
             )
-            .child(
-                div()
-                    .id("titlebar-settings-toggle")
-                    .accessibility_id("titlebar-settings-toggle")
-                    .aria_label(if settings_open {
-                        tr(lang, StrKey::TitleBackToLibrary)
-                    } else {
-                        tr(lang, StrKey::TitleSettings)
-                    })
-                    .h(px(24.))
+            .child(div().w(px(1.)).h(px(14.)).bg(t.border.color()))
+            .when(!settings_open, |el| {
+                el.child(
+                    ghost_btn(
+                        "titlebar-settings-toggle",
+                        tr(lang, StrKey::TitleSettings),
+                        false,
+                    )
                     .px(px(SPACE_SM))
-                    .flex()
-                    .items_center()
-                    .rounded(px(theme::RADIUS_CONTROL))
-                    .border_1()
-                    .shadow_none()
-                    .type_meta()
-                    .cursor_pointer()
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                        window.prevent_default();
-                        cx.stop_propagation();
-                    })
-                    .when(settings_open, |el| {
-                        el.bg(t.selection.color())
-                            .border_color(t.accent.color())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.accent_text.color())
-                    })
-                    .when(!settings_open, |el| {
-                        el.bg(t.tile_bg.color())
-                            .border_color(t.border.color())
-                            .text_color(t.ink.color())
-                            .hover(move |s| s.bg(hover))
-                    })
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        toggle_settings(this, window, cx);
+                        open_settings(this, window, cx);
                     }))
-                    .child(if settings_open {
-                        tr(lang, StrKey::TitleBackToLibrary)
+                    .child(render_icon(AppIcon::Settings, 14.0, ghost.rest_fg.color()))
+                    .child(tr(lang, StrKey::TitleSettings)),
+                )
+            })
+            .child(
+                ghost_btn(
+                    "titlebar-command-palette",
+                    tr(lang, StrKey::TitleCommandPalette),
+                    palette_open,
+                )
+                .px(px(SPACE_SM))
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    toggle_command_palette(this, window, cx);
+                }))
+                .child(render_icon(
+                    AppIcon::Command,
+                    14.0,
+                    if palette_open {
+                        ghost.active_fg.color()
                     } else {
-                        tr(lang, StrKey::TitleSettings)
-                    }),
+                        ghost.rest_muted_fg.color()
+                    },
+                ))
+                .child(command_label),
             )
             .child(
-                div()
-                    .id("titlebar-command-palette")
-                    .accessibility_id("titlebar-command-palette")
-                    .aria_label(tr(lang, StrKey::TitleCommandPalette))
-                    .h(px(24.))
-                    .px(px(SPACE_SM))
-                    .flex()
-                    .items_center()
-                    .rounded(px(theme::RADIUS_CONTROL))
-                    .border_1()
-                    .shadow_none()
-                    .type_meta()
-                    .cursor_pointer()
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                        window.prevent_default();
-                        cx.stop_propagation();
-                    })
-                    .when(palette_open, |el| {
-                        el.bg(t.selection.color())
-                            .border_color(t.accent.color())
-                            .text_color(t.accent_text.color())
-                    })
-                    .when(!palette_open, |el| {
-                        el.bg(t.tile_bg.color())
-                            .border_color(t.border.color())
-                            .text_color(t.muted.color())
-                            .hover(move |s| s.bg(hover))
-                    })
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        toggle_command_palette(this, window, cx);
-                    }))
-                    .child(format!(
-                        "{} (Ctrl+K)",
-                        tr(lang, StrKey::TitleCommandPalette)
-                    )),
-            )
-            .child(
-                div()
-                    .id("titlebar-shortcuts-help")
-                    .accessibility_id("titlebar-shortcuts-help")
-                    .aria_label(tr(lang, StrKey::TitleShortcuts))
-                    .h(px(24.))
-                    .px(px(SPACE_SM))
-                    .flex()
-                    .items_center()
-                    .rounded(px(theme::RADIUS_CONTROL))
-                    .border_1()
-                    .shadow_none()
-                    .type_meta()
-                    .cursor_pointer()
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                        window.prevent_default();
-                        cx.stop_propagation();
-                    })
-                    .when(shortcuts_open, |el| {
-                        el.bg(t.selection.color())
-                            .border_color(t.accent.color())
-                            .text_color(t.accent_text.color())
-                    })
-                    .when(!shortcuts_open, |el| {
-                        el.bg(t.tile_bg.color())
-                            .border_color(t.border.color())
-                            .text_color(t.muted.color())
-                            .hover(move |s| s.bg(hover))
-                    })
+                ghost_btn("titlebar-shortcuts-help", shortcuts_tip, shortcuts_open)
+                    .w(px(26.))
+                    .justify_center()
+                    .tooltip(move |_, cx| overlays::flat_tooltip_view(shortcuts_tip, cx))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.toggle_shortcuts_modal(window, cx);
                     }))
-                    .child("?"),
+                    .child(render_icon(
+                        AppIcon::CircleQuestionMark,
+                        14.0,
+                        if shortcuts_open {
+                            ghost.active_fg.color()
+                        } else {
+                            ghost.rest_muted_fg.color()
+                        },
+                    )),
             );
 
         let command_palette_overlay = render_command_palette(self, cx);
@@ -4120,7 +4117,7 @@ impl Render for AppShell {
                         cx.stop_propagation();
                     }
                 }))
-                .child(TitleBar::new().child(title_row))
+                .child(TitleBar::new().bg(title_bar_bg).child(title_row))
                 .child(settings_body)
                 .when_some(font_picker_popover, |el, pop| el.child(pop))
                 .when_some(repair_confirm, |el, dlg| el.child(dlg))
@@ -4198,7 +4195,7 @@ impl Render for AppShell {
                     handle_external_paths_drop(this, paths, cx);
                 }
             }))
-            .child(TitleBar::new().child(title_row))
+            .child(TitleBar::new().bg(title_bar_bg).child(title_row))
             .child(
                 h_flex()
                     .flex_1()

@@ -217,7 +217,10 @@ Switch colourways with `apply style:native-glass --force --palette <preset|hue:N
 
 ## Layout
 
-- Pair transparent chrome bars (`40 px` / compact `32 px` title/tab strip, `48 px` / compact `40 px` address row, `44 px` / compact `38 px` command bar) with a `232 px` two-pane Settings navigation rail collapsing to an icon strip on narrow widths and a `980 px` max-width scrolling detail column.
+- Pair transparent chrome bars (`40 px` / compact `32 px` title/tab strip, `48 px` / compact `40 px` address row, `44 px` / compact `38 px` command bar) with a `232 px` two-pane Settings navigation rail collapsing to a `56 px` monochrome Lucide SVG icon strip at `<= 760 px`.
+- **Global Ghost Title Bar**: Main Library and Settings share borderless transparent ghost utility buttons (Settings, Command Palette, Shortcuts `?`, and Settings far-left `←` icon back button with an opaque flat `Esc` tooltip). Rest states are transparent with no permanent border; hover shows `hover`, press shows `pressed`, and linked open overlays (Command Palette / Shortcuts) show restrained `tile-bg` with `accent-text`. The title bar keeps `[app icon] + app title` without appending "Settings", preserves continuous `WindowControlArea::Drag` regions and Windows 11 Snap Layouts hit-testing, and removes duplicate back buttons from the Settings navigation rail.
+- **Settings Neutral Navigation Selection**: Settings left rail (`232 px` standard and `56 px` compact) uses neutral `tile-bg` (translucent under Mica / Mica Alt; resolved to `alpha == 1.0` solid `tile-bg` under OLED Pure Black and Opaque fallback) paired with a `3 px` left-edge `accent` capsule and `SEMIBOLD` `ink` text. Main Library sidebar selection remains unchanged.
+- **Adaptive Centered Two-Column Settings Layout**: At `window_width >= 1280 px`, the detail canvas centers an assembly of an independently scrolling primary column (max `740 px`) + `24 px` gap + sticky contextual companion pane (`300–320 px`, combined max `1084 px`). Below `1280 px`, it folds into a centered single column (`max-width: 980 px`) with a compact top summary strip beneath the category header (explicit priority fields, wrapping gracefully up to 2 lines with ellipsis and flat tooltip for long dynamic strings).
 - Full cross-stack shell, setting card wrapping, whole-row expander, live search highlight, Appearance controls, and Home Quick Setup / Quick Access specifications live in `references/desktop-shell-settings.md`.
 
 ## Elevation & Depth
@@ -562,7 +565,9 @@ Opaque fallback — OLED Pure Black (`alpha == 1.0`):
 
 ## Responsive Behavior
 
-- Collapse the `232 px` Settings navigation rail into a compact icon-only strip with tooltips below the narrow-pane threshold.
+- Switch Settings between the horizontally centered two-column layout (`>= 1280 px`: primary column max `740 px` + `24 px` gap + sticky companion pane `300–320 px`) and the centered single-column layout (`< 1280 px`: max `980 px` + compact top summary strip beneath the category header).
+- Ensure `< 1280 px` compact summary strips (including the tightest wide-rail boundary at `761 px` and `125%` UI scale) display explicit priority fields, wrap gracefully up to 2 lines without horizontal scrolling, and truncate long dynamic names with an ellipsis and flat opaque tooltip.
+- Collapse the `232 px` Settings navigation rail into a `56 px` monochrome Lucide SVG icon-only strip with flat opaque tooltips at `<= 760 px`.
 - Wrap setting-card trailing controls onto their own row whenever remaining label width falls below `120 px`.
 - Switch toolbar/title strips into compact density metrics (`32 px` / `40 px` / `38 px`) on compact windows.
 
