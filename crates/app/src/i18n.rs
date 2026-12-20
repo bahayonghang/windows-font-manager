@@ -55,7 +55,6 @@ macro_rules! define_strings {
 define_strings! {
     // --- App & TitleBar ---
     AppTitle => ("字体管理器", "Font Manager"),
-    TitleBackToLibrary => ("返回字体库", "Back to Library"),
     TitleSettings => ("设置", "Settings"),
     TitleCommandPalette => ("命令面板", "Commands"),
     TitleShortcuts => ("快捷键", "Shortcuts"),
@@ -295,7 +294,6 @@ define_strings! {
         "单实例运行、托盘行为、开机自启与字体扫描范围",
         "Single-instance mode, tray behavior, autostart, and font scan sources"
     ),
-    SettingsBack => ("← 返回", "← Back"),
     SettingsSearchPlaceholder => ("搜索设置或配置键 (/)", "Search settings or keys (/)"),
     SettingsSearchEmpty => ("未找到匹配的设置项", "No matching settings"),
     SettingsAutoExpandSuffix => ("自动展开", "Auto-expand"),

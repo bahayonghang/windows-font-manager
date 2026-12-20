@@ -206,6 +206,17 @@ pub struct BadgeTint {
     pub border: Tint,
 }
 
+/// Borderless ghost utility button colours for the custom title bar.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GhostButtonTints {
+    pub rest_fg: Tint,
+    pub rest_muted_fg: Tint,
+    pub hover_bg: Tint,
+    pub pressed_bg: Tint,
+    pub active_bg: Tint,
+    pub active_fg: Tint,
+}
+
 /// Semantic status badge categories.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
@@ -569,6 +580,18 @@ impl Tokens {
         match self.mode {
             Mode::Light => Tint::solid(0xFFFFFF),
             Mode::Dark | Mode::Oled => Tint::solid(0x101418),
+        }
+    }
+
+    /// Ghost utility button colours on the custom title bar (no permanent border or rest fill).
+    pub const fn ghost_titlebar_tints(self) -> GhostButtonTints {
+        GhostButtonTints {
+            rest_fg: self.ink,
+            rest_muted_fg: self.muted,
+            hover_bg: self.hover,
+            pressed_bg: self.pressed,
+            active_bg: self.tile_bg,
+            active_fg: self.accent_text,
         }
     }
 
@@ -1052,6 +1075,69 @@ pub(crate) mod tests {
             t.preset,
             t.mode
         );
+    }
+
+    #[test]
+    fn ghost_titlebar_tints_pass_wcag_aa_and_opacity_across_all_presets_and_groups() {
+        for preset in AccentPreset::ALL {
+            for t in [
+                Tokens::light_with(preset),
+                Tokens::dark_with(preset),
+                Tokens::oled_with(preset),
+                Tokens::light_with(preset).opaque(),
+                Tokens::dark_with(preset).opaque(),
+                Tokens::oled_with(preset).opaque(),
+            ] {
+                let ghost = t.ghost_titlebar_tints();
+                if t.is_opaque() {
+                    for tint in [
+                        ghost.rest_fg,
+                        ghost.rest_muted_fg,
+                        ghost.hover_bg,
+                        ghost.pressed_bg,
+                        ghost.active_bg,
+                        ghost.active_fg,
+                    ] {
+                        assert_eq!(
+                            tint.alpha, 1.0,
+                            "{preset:?}/{:?} opaque ghost titlebar tint {tint:?} must be alpha == 1.0",
+                            t.mode
+                        );
+                    }
+                }
+                for (host_name, host) in [
+                    ("window_bg", t.window_bg),
+                    ("bar_bg", t.bar_bg.over(t.window_bg)),
+                ] {
+                    let hover_ground = ghost.hover_bg.over(host);
+                    let pressed_ground = ghost.pressed_bg.over(host);
+                    let active_ground = ghost.active_bg.over(host);
+                    for (state, fg_name, fg, bg) in [
+                        ("rest", "rest_fg", ghost.rest_fg, host),
+                        ("rest", "rest_muted_fg", ghost.rest_muted_fg, host),
+                        ("hover", "rest_fg", ghost.rest_fg, hover_ground),
+                        ("hover", "rest_muted_fg", ghost.rest_muted_fg, hover_ground),
+                        ("pressed", "rest_fg", ghost.rest_fg, pressed_ground),
+                        (
+                            "pressed",
+                            "rest_muted_fg",
+                            ghost.rest_muted_fg,
+                            pressed_ground,
+                        ),
+                        ("active", "active_fg", ghost.active_fg, active_ground),
+                        ("active", "rest_fg", ghost.rest_fg, active_ground),
+                    ] {
+                        let r = ratio(fg, bg);
+                        assert!(
+                            r >= 4.5,
+                            "{preset:?}/{:?} (opaque={}) ghost titlebar {state} {fg_name} on {host_name} = {r:.2} < 4.5",
+                            t.mode,
+                            t.is_opaque()
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

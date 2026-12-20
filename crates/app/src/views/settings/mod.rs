@@ -37,9 +37,9 @@ use crate::theme::{
 };
 use crate::views::settings::index::{
     EXPANDER_LIBRARIES, EXPANDER_REGISTRY_REPAIR, FontPickerTarget, PreviewPresetKind,
-    SettingIndexEntry, SettingsCategory, SettingsSearchIndex, build_font_picker_options,
-    clamp_preview_size_px, display_default_preview_text, effective_rail_width, is_narrow_rail,
-    sanitize_system_font_families,
+    SettingIndexEntry, SettingsCategory, SettingsEscapeAction, SettingsSearchIndex,
+    build_font_picker_options, clamp_preview_size_px, display_default_preview_text,
+    effective_rail_width, is_narrow_rail, resolve_settings_escape, sanitize_system_font_families,
 };
 use crate::views::settings::sections::{
     render_agent_section, render_appearance_section, render_language_section,
@@ -363,14 +363,6 @@ pub fn close_settings(shell: &mut AppShell, window: &mut Window, cx: &mut Contex
     cx.notify();
 }
 
-pub fn toggle_settings(shell: &mut AppShell, window: &mut Window, cx: &mut Context<AppShell>) {
-    if shell.settings_state.open {
-        close_settings(shell, window, cx);
-    } else {
-        open_settings(shell, window, cx);
-    }
-}
-
 pub fn focus_settings_search(
     shell: &mut AppShell,
     window: &mut Window,
@@ -622,20 +614,31 @@ pub fn handle_settings_key_down(
     }
 
     if key == "escape" {
-        if shell.settings_state.repair_confirm_open {
-            shell.settings_state.repair_confirm_open = false;
-            cx.notify();
-            return true;
+        match resolve_settings_escape(
+            shell.settings_state.repair_confirm_open,
+            shell.settings_state.font_picker_target.is_some(),
+            !shell.settings_state.search_query.is_empty()
+                || shell.settings_state.narrow_search_expanded,
+        ) {
+            SettingsEscapeAction::CloseRepairConfirm => {
+                shell.settings_state.repair_confirm_open = false;
+                cx.notify();
+                return true;
+            }
+            SettingsEscapeAction::CloseFontPicker => {
+                close_font_picker(shell, window, cx);
+                return true;
+            }
+            SettingsEscapeAction::ClearSearch => {
+                clear_settings_search(shell, window, cx);
+                cx.notify();
+                return true;
+            }
+            SettingsEscapeAction::CloseSettings => {
+                close_settings(shell, window, cx);
+                return true;
+            }
         }
-        if !shell.settings_state.search_query.is_empty()
-            || shell.settings_state.narrow_search_expanded
-        {
-            clear_settings_search(shell, window, cx);
-            cx.notify();
-            return true;
-        }
-        close_settings(shell, window, cx);
-        return true;
     }
 
     false
@@ -1679,33 +1682,11 @@ fn render_nav_rail(
         .gap(px(SPACE_SM));
 
     if narrow {
-        let back_tip = tr(lang, StrKey::SettingsBackTooltip);
         let search_tip = tr(lang, StrKey::SettingsSearchTooltip);
-        // Compact 56 px icon-only rail with flat opaque tooltips.
+        // Compact 56 px icon-only rail with flat opaque tooltips (back lives in the title bar).
         rail = rail
             .items_center()
-            .child(
-                div()
-                    .id("settings-back-compact")
-                    .accessibility_id("settings-back-compact")
-                    .aria_label(back_tip)
-                    .w(px(40.))
-                    .h(px(36.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(RADIUS_CONTROL))
-                    .type_body()
-                    .text_color(t.ink.color())
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hover))
-                    .active(move |s| s.bg(pressed))
-                    .tooltip(move |_, cx| overlays::flat_tooltip_view(back_tip, cx))
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                        close_settings(this, window, cx);
-                    }))
-                    .child("←"),
-            )
+            .pt(px(SPACE_XS))
             .child(
                 div()
                     .id("settings-search-compact")
@@ -1797,41 +1778,16 @@ fn render_nav_rail(
         return rail;
     }
 
-    // Standard 232 px navigation rail.
+    // Standard 232 px navigation rail (single back entry lives in the title bar).
     rail = rail
         .child(
-            h_flex()
+            div()
                 .w_full()
-                .items_center()
-                .justify_between()
                 .px(px(SPACE_XS))
-                .child(
-                    div()
-                        .id("settings-back-btn")
-                        .accessibility_id("settings-back-btn")
-                        .aria_label(tr(lang, StrKey::SettingsBack))
-                        .h(px(30.))
-                        .px(px(SPACE_SM))
-                        .flex()
-                        .items_center()
-                        .gap(px(SPACE_XS))
-                        .rounded(px(RADIUS_CONTROL))
-                        .type_body()
-                        .text_color(t.ink.color())
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hover))
-                        .active(move |s| s.bg(pressed))
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            close_settings(this, window, cx);
-                        }))
-                        .child(tr(lang, StrKey::SettingsBack)),
-                )
-                .child(
-                    div()
-                        .type_title()
-                        .text_color(t.ink.color())
-                        .child(tr(lang, StrKey::TitleSettings)),
-                ),
+                .pt(px(SPACE_XS))
+                .type_title()
+                .text_color(t.ink.color())
+                .child(tr(lang, StrKey::TitleSettings)),
         )
         .child(
             div().w_full().child(

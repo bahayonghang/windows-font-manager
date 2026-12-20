@@ -887,6 +887,32 @@ pub fn clamp_preview_size_px(size: u32) -> u32 {
     )
 }
 
+/// Outcome of pressing `Esc` while Settings is open (strict layered dismissal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsEscapeAction {
+    CloseRepairConfirm,
+    CloseFontPicker,
+    ClearSearch,
+    CloseSettings,
+}
+
+/// Resolve the single highest-priority local state cancelled by `Esc` while Settings is open.
+pub const fn resolve_settings_escape(
+    repair_confirm_open: bool,
+    font_picker_open: bool,
+    search_active_or_drawer_open: bool,
+) -> SettingsEscapeAction {
+    if repair_confirm_open {
+        SettingsEscapeAction::CloseRepairConfirm
+    } else if font_picker_open {
+        SettingsEscapeAction::CloseFontPicker
+    } else if search_active_or_drawer_open {
+        SettingsEscapeAction::ClearSearch
+    } else {
+        SettingsEscapeAction::CloseSettings
+    }
+}
+
 /// Pure model verifying decoupled persistence between session-only toolbar edits
 /// and explicit Settings default-preview saves / adoption / reset.
 #[allow(dead_code)]
@@ -1438,6 +1464,27 @@ mod tests {
         assert_eq!(
             state.toolbar_size,
             font_core::model::DEFAULT_PREVIEW_SIZE_PX
+        );
+    }
+
+    #[test]
+    fn resolve_settings_escape_follows_strict_layered_precedence() {
+        use super::{SettingsEscapeAction, resolve_settings_escape};
+        assert_eq!(
+            resolve_settings_escape(true, true, true),
+            SettingsEscapeAction::CloseRepairConfirm
+        );
+        assert_eq!(
+            resolve_settings_escape(false, true, true),
+            SettingsEscapeAction::CloseFontPicker
+        );
+        assert_eq!(
+            resolve_settings_escape(false, false, true),
+            SettingsEscapeAction::ClearSearch
+        );
+        assert_eq!(
+            resolve_settings_escape(false, false, false),
+            SettingsEscapeAction::CloseSettings
         );
     }
 
