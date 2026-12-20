@@ -32,3 +32,4 @@ rustc-ice-*.txt
 ref/
 
 skills-lock.json
+reports/
