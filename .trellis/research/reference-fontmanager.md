@@ -48,6 +48,11 @@ The core is small and fully Windows-native: scan three places, parse names, grou
 - Rows show format badge, family in its own face, style count, licence chip, star, and an activation toggle or a lock badge for System fonts.
 - Keyboard: Ctrl+K palette, `/` search, arrows / Home / End, Shift and Ctrl selection, Space toggles activation, F favourite, C compare, Del / Shift+Del, Ctrl+wheel zoom.
 
+## Agreed desktop UX changes (pending implementation, [Spec #27](https://github.com/bahayonghang/windows-font-manager/issues/27))
+
+- Keep the native window title in sync with the localized app name at startup and on language changes. Windows decides whether to show taskbar labels.
+- Replace the right-hand detail panel with a centered in-app modal. A plain click on a Family or its Details action opens the full Specimen and details; Ctrl/Shift multi-selection does not. Keep the background layout fixed. Esc, × or a click on the scrim returns to the same selection, filters and scroll position.
+
 ## Resolved decisions (implemented in v1.0 Spec #1 & ADRs)
 
 1. **Preview rendering in GPUI** -> Resolved in [ADR-0006](../../docs/adr/0006-off-thread-raster-preview.md): off-thread pure-Rust rasterization (`read-fonts`/`skrifa` + `swash`/`zeno`, plus `encoding_rs` for legacy CJK `name` tables) into a bounded LRU `RenderImage` cache keyed by exact `FaceId`, also powering Agent PNG Specimen export.
