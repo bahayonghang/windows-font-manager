@@ -142,6 +142,25 @@ fn skip_comment(bytes: &[u8], idx: usize) -> Option<usize> {
     None
 }
 
+fn skip_non_code(bytes: &[u8], i: usize) -> Option<usize> {
+    if let Some(next) = skip_comment(bytes, i) {
+        return Some(next);
+    }
+    if bytes[i] == b'r'
+        && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        && let Some(next) = skip_raw_string(bytes, i)
+    {
+        return Some(next);
+    }
+    if bytes[i] == b'"' {
+        return Some(skip_string(bytes, i));
+    }
+    if bytes[i] == b'\'' {
+        return skip_char_literal(bytes, i);
+    }
+    None
+}
+
 /// Find the end byte offset of the item immediately following a `#[cfg(test)]` attribute.
 /// Handles both brace-delimited items (`mod tests { ... }`, `fn helper() { ... }`)
 /// and semicolon-terminated declarations (`mod preview_tests;`, `use foo;`).
@@ -150,24 +169,7 @@ fn find_cfg_test_item_end(bytes: &[u8], start: usize) -> usize {
     let mut brace_depth = 0usize;
     let mut seen_open_brace = false;
     while i < bytes.len() {
-        if let Some(next) = skip_comment(bytes, i) {
-            i = next;
-            continue;
-        }
-        if bytes[i] == b'r'
-            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
-            && let Some(next) = skip_raw_string(bytes, i)
-        {
-            i = next;
-            continue;
-        }
-        if bytes[i] == b'"' {
-            i = skip_string(bytes, i);
-            continue;
-        }
-        if bytes[i] == b'\''
-            && let Some(next) = skip_char_literal(bytes, i)
-        {
+        if let Some(next) = skip_non_code(bytes, i) {
             i = next;
             continue;
         }
@@ -198,24 +200,7 @@ fn strip_cfg_test_items(source: &str) -> String {
     let bytes = source.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        if let Some(next) = skip_comment(bytes, i) {
-            i = next;
-            continue;
-        }
-        if bytes[i] == b'r'
-            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
-            && let Some(next) = skip_raw_string(bytes, i)
-        {
-            i = next;
-            continue;
-        }
-        if bytes[i] == b'"' {
-            i = skip_string(bytes, i);
-            continue;
-        }
-        if bytes[i] == b'\''
-            && let Some(next) = skip_char_literal(bytes, i)
-        {
+        if let Some(next) = skip_non_code(bytes, i) {
             i = next;
             continue;
         }

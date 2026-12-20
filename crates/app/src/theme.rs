@@ -966,6 +966,18 @@ pub fn tnum_features() -> FontFeatures {
     TNUM.clone()
 }
 
+/// Clamp the rendered font size inside the Appearance companion preview specimen card
+/// so extreme `8..=96 px` slider values remain legible inside the `320 px` side panel.
+pub const fn clamp_specimen_display_px(preview_size_px: u32) -> u32 {
+    if preview_size_px < 12 {
+        12
+    } else if preview_size_px > 42 {
+        42
+    } else {
+        preview_size_px
+    }
+}
+
 /// The type scale from `DESIGN.md`. Views call these instead of `text_size`.
 pub trait TypeScale: Styled + Sized {
     #[allow(dead_code)]
@@ -985,9 +997,8 @@ pub trait TypeScale: Styled + Sized {
         self.text_size(rems(TEXT_META_REM))
             .font_weight(FontWeight::NORMAL)
     }
-    #[allow(dead_code)]
     fn type_preview_specimen(self, preview_size_px: u32) -> Self {
-        let clamped_px = (preview_size_px as f32).clamp(12.0, 42.0);
+        let clamped_px = clamp_specimen_display_px(preview_size_px) as f32;
         self.text_size(rems(clamped_px / REM_BASE_PX))
             .font_weight(FontWeight::NORMAL)
     }

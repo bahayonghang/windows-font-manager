@@ -11,8 +11,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::i18n::{
-    StrKey, accent_preset_label, fmt_settings_audit_count, fmt_settings_http_running, pick,
-    theme_mode_label, tr,
+    StrKey, accent_preset_label, fmt_settings_audit_count, fmt_settings_companion_preview_size,
+    fmt_settings_companion_repair_applied, fmt_settings_companion_repair_pending,
+    fmt_settings_http_running, theme_mode_label, tr,
 };
 use crate::icons::{AppIcon, render_icon};
 use crate::overlays;
@@ -140,7 +141,8 @@ fn companion_action_button(
         .rounded(px(RADIUS_CONTROL))
         .bg(t.tile_bg.color())
         .border_1()
-        .border_color(t.border.color())
+        .border_color(t.control_edge.color())
+        .shadow_none()
         .cursor_pointer()
         .hover(move |s| s.bg(t.hover.color()))
         .active(move |s| s.bg(t.pressed.color()))
@@ -149,10 +151,16 @@ fn companion_action_button(
         .text_color(t.ink.color())
         .child(render_icon(icon, 14.0, t.ink.color()))
         .child(label)
-        .on_click(cx.listener(on_click))
+        .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+            cx.stop_propagation();
+            on_click(this, ev, window, cx);
+        }))
 }
 
-fn active_library_summary(shell: &AppShell) -> (LibrariesTelemetrySummary, std::path::PathBuf) {
+fn active_library_summary(
+    shell: &AppShell,
+    lang: LanguagePref,
+) -> (LibrariesTelemetrySummary, std::path::PathBuf) {
     let libraries = &shell.trash_state.libraries;
     let active_id = shell.trash_state.active_library_id.as_deref();
     let active_name = libraries
@@ -160,7 +168,7 @@ fn active_library_summary(shell: &AppShell) -> (LibrariesTelemetrySummary, std::
         .find(|lib| active_id == Some(lib.id.as_str()) || lib.active)
         .or_else(|| libraries.first())
         .map(|lib| lib.name.clone())
-        .unwrap_or_else(|| "Default".to_owned());
+        .unwrap_or_else(|| tr(lang, StrKey::SettingsCompanionDefaultLibrary).to_owned());
     let (data_root_path, is_portable) = shell
         .service_arc()
         .map(|svc| {
@@ -435,14 +443,23 @@ fn render_appearance_companion_panel(shell: &AppShell, cx: &mut Context<AppShell
                                         .type_meta()
                                         .font_features(theme::tnum_features())
                                         .text_color(t.muted.color())
-                                        .child(if specimen.is_auto {
-                                            format!(
-                                                "{} · {} px",
-                                                tr(lang, StrKey::SettingsCompanionPreviewAutoBadge),
-                                                specimen.size_px
-                                            )
-                                        } else {
-                                            format!("{} px", specimen.size_px)
+                                        .child({
+                                            let size_label = fmt_settings_companion_preview_size(
+                                                lang,
+                                                specimen.size_px,
+                                                theme::clamp_specimen_display_px(specimen.size_px),
+                                            );
+                                            if specimen.is_auto {
+                                                format!(
+                                                    "{} · {size_label}",
+                                                    tr(
+                                                        lang,
+                                                        StrKey::SettingsCompanionPreviewAutoBadge
+                                                    )
+                                                )
+                                            } else {
+                                                size_label
+                                            }
                                         }),
                                 ),
                         )
@@ -546,7 +563,7 @@ fn render_appearance_compact_strip(shell: &AppShell, cx: &mut Context<AppShell>)
 fn render_libraries_companion_panel(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
     let t = cx.global::<UiTheme>().tokens;
     let lang = shell.language();
-    let (summary, data_root_path) = active_library_summary(shell);
+    let (summary, data_root_path) = active_library_summary(shell, lang);
     let mode_label = if summary.is_portable {
         tr(lang, StrKey::SettingsModePortable)
     } else {
@@ -579,26 +596,24 @@ fn render_libraries_companion_panel(shell: &AppShell, cx: &mut Context<AppShell>
                         None,
                     )
                 } else if report.dry_run {
-                    let count = report.actions.len();
-                    let text = match lang {
-                        LanguagePref::ZhCn => format!("待修复 {count} 项"),
-                        LanguagePref::En => format!("{count} pending"),
-                    };
-                    (text.into(), t.warning().fg.color(), None)
+                    (
+                        fmt_settings_companion_repair_pending(lang, report.actions.len()).into(),
+                        t.warning().fg.color(),
+                        None,
+                    )
                 } else {
-                    let count = report.applied_count;
-                    let text = match lang {
-                        LanguagePref::ZhCn => format!("已修复 {count} 项"),
-                        LanguagePref::En => format!("{count} applied"),
-                    };
-                    (text.into(), t.success().fg.color(), None)
+                    (
+                        fmt_settings_companion_repair_applied(lang, report.applied_count).into(),
+                        t.success().fg.color(),
+                        None,
+                    )
                 }
             }
             RegistryRepairAttemptState::Failed { dry_run, error } => {
                 let prefix = if *dry_run {
-                    pick(lang, "预检失败", "Scan failed")
+                    tr(lang, StrKey::SettingsCompanionRepairScanFailed)
                 } else {
-                    pick(lang, "修复失败", "Repair failed")
+                    tr(lang, StrKey::SettingsCompanionRepairApplyFailed)
                 };
                 (
                     format!(
@@ -742,7 +757,7 @@ fn render_libraries_companion_panel(shell: &AppShell, cx: &mut Context<AppShell>
 fn render_libraries_compact_strip(shell: &AppShell, cx: &mut Context<AppShell>) -> AnyElement {
     let t = cx.global::<UiTheme>().tokens;
     let lang = shell.language();
-    let (summary, _) = active_library_summary(shell);
+    let (summary, _) = active_library_summary(shell, lang);
     let mode_label = if summary.is_portable {
         tr(lang, StrKey::SettingsModePortable)
     } else {

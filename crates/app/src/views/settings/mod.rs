@@ -1,9 +1,10 @@
 //! Two-pane searchable Settings page (`DESIGN.md` `style:native-glass`, Issue #12 / T11):
 //! - Left navigation rail (`232 px`, collapsing automatically to a `56 px` icon strip at `<= 760 px`)
-//! - Live search indexing across all 5 categories and child rows inside closed expanders
+//! - Live search indexing across all 4 categories and child rows inside closed expanders
 //! - Jump-to-setting: switches category, auto-expands owning expander, scrolls into view,
 //!   and applies a one-shot `1.8 s` accent highlight (zero idle polling timers)
-//! - Independently scrollable `980 px` max-width right detail column with zero nested cards
+//! - Adaptive right detail canvas (`>= 1280 px` centered two-column with sticky companion panel;
+//!   `< 1280 px` single-column with compact summary strip) and zero nested cards
 
 mod companion;
 pub mod index;
@@ -831,12 +832,12 @@ pub fn save_default_preview_text(
     if !persist_and_apply_appearance(shell, |a| a.preview_text = text.clone(), window, cx) {
         return;
     }
-    shell.settings_state.default_preview_text_draft =
-        display_default_preview_text(&text).to_owned();
+    let display_text = display_default_preview_text(&text).to_owned();
+    shell.settings_state.default_preview_text_draft = display_text.clone();
     shell
         .settings_state
         .default_preview_text_input
-        .update(cx, |state, cx| state.set_value(text.clone(), window, cx));
+        .update(cx, |state, cx| state.set_value(display_text, window, cx));
     shell.apply_toolbar_preview_text(text, window, cx);
     shell.set_notice(Some(
         tr(lang, StrKey::SettingsPreviewSavedNotice).to_owned(),

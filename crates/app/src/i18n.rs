@@ -342,6 +342,9 @@ define_strings! {
     SettingsCompanionFlagScanSys => ("系统扫描", "Sys scan"),
     SettingsCompanionFlagScanUser => ("用户扫描", "User scan"),
     SettingsCompanionSafetySnap => ("自动安全快照", "Auto Safety Snapshot"),
+    SettingsCompanionDefaultLibrary => ("默认字体库", "Default Library"),
+    SettingsCompanionRepairScanFailed => ("预检失败", "Scan failed"),
+    SettingsCompanionRepairApplyFailed => ("修复失败", "Repair failed"),
 
     // --- Settings: Appearance ---
     ThemeSystem => ("跟随系统", "System"),
@@ -1152,6 +1155,35 @@ pub fn fmt_settings_audit_count(lang: LanguagePref, total: usize) -> String {
     match lang {
         LanguagePref::ZhCn => format!("{total} 条"),
         LanguagePref::En => format!("{total} entries"),
+    }
+}
+
+pub fn fmt_settings_companion_repair_pending(lang: LanguagePref, count: usize) -> String {
+    match lang {
+        LanguagePref::ZhCn => format!("待修复 {count} 项"),
+        LanguagePref::En => format!("{count} pending"),
+    }
+}
+
+pub fn fmt_settings_companion_repair_applied(lang: LanguagePref, count: usize) -> String {
+    match lang {
+        LanguagePref::ZhCn => format!("已修复 {count} 项"),
+        LanguagePref::En => format!("{count} applied"),
+    }
+}
+
+pub fn fmt_settings_companion_preview_size(
+    lang: LanguagePref,
+    actual_px: u32,
+    shown_px: u32,
+) -> String {
+    if actual_px == shown_px {
+        format!("{actual_px} px")
+    } else {
+        match lang {
+            LanguagePref::ZhCn => format!("{actual_px} px (预览 {shown_px} px)"),
+            LanguagePref::En => format!("{actual_px} px (shown {shown_px} px)"),
+        }
     }
 }
 

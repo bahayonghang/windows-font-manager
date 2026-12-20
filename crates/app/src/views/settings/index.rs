@@ -943,7 +943,10 @@ pub fn resolve_appearance_preview_specimen(
                 font_core::raster::DEFAULT_CJK_PREVIEW_TEXT,
                 "AaBbCc 0123"
             ),
-            LanguagePref::En => font_core::raster::DEFAULT_LATIN_PREVIEW_TEXT.to_owned(),
+            LanguagePref::En => format!(
+                "{} · 永和九年",
+                font_core::raster::DEFAULT_LATIN_PREVIEW_TEXT
+            ),
         };
         ResolvedAppearancePreviewSpecimen {
             text: sample,
@@ -1629,7 +1632,7 @@ mod tests {
 
         let auto_zh = resolve_appearance_preview_specimen("", 200, LanguagePref::ZhCn);
         assert!(auto_zh.is_auto);
-        assert!(!auto_zh.text.trim().is_empty());
+        assert!(auto_zh.text.contains("永和九年") && auto_zh.text.contains("AaBbCc"));
         assert_eq!(auto_zh.size_px, 96);
 
         let sentinel_en = resolve_appearance_preview_specimen(
@@ -1638,9 +1641,11 @@ mod tests {
             LanguagePref::En,
         );
         assert!(sentinel_en.is_auto);
-        assert_eq!(
-            sentinel_en.text,
-            font_core::raster::DEFAULT_LATIN_PREVIEW_TEXT
+        assert!(
+            sentinel_en
+                .text
+                .contains(font_core::raster::DEFAULT_LATIN_PREVIEW_TEXT)
+                && sentinel_en.text.contains("永和九年")
         );
         assert_eq!(sentinel_en.size_px, 8);
 
