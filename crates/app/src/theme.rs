@@ -595,6 +595,18 @@ impl Tokens {
         }
     }
 
+    /// Visible hairline separator inside `card_bg` containers.
+    ///
+    /// In Dark Opaque mode, `divider` (`#303030`) matches `card_bg` (`#303030`, 1.00:1),
+    /// so fall back to `border` (`#343434`) to keep logical section rules legible.
+    pub const fn card_section_rule(self) -> Tint {
+        if matches!(self.mode, Mode::Dark) && self.content_bg.alpha >= 1.0 {
+            self.border
+        } else {
+            self.divider
+        }
+    }
+
     /// Neutral selected row colours for the Settings navigation rail (3 px accent capsule + ink).
     pub const fn settings_nav_selected(self) -> SettingsNavSelectedTints {
         SettingsNavSelectedTints {
@@ -974,6 +986,12 @@ pub trait TypeScale: Styled + Sized {
             .font_weight(FontWeight::NORMAL)
     }
     #[allow(dead_code)]
+    fn type_preview_specimen(self, preview_size_px: u32) -> Self {
+        let clamped_px = (preview_size_px as f32).clamp(12.0, 42.0);
+        self.text_size(rems(clamped_px / REM_BASE_PX))
+            .font_weight(FontWeight::NORMAL)
+    }
+    #[allow(dead_code)]
     fn type_code(mut self) -> Self {
         let (code_font, code_fallbacks) = {
             let active = ACTIVE_TYPOGRAPHY.read().unwrap_or_else(|e| e.into_inner());
@@ -1008,6 +1026,11 @@ pub const PREVIEW_SIZE_LABEL_WIDTH: f32 = 40.0;
 pub const PREVIEW_MAX_HEIGHT: f32 = 880.0;
 pub const SETTINGS_MAX_CONTENT_WIDTH: f32 = 980.0;
 pub const SETTINGS_MIN_LABEL_WIDTH: f32 = 120.0;
+pub const SETTINGS_TWO_COL_BREAKPOINT: f32 = 1280.0;
+pub const SETTINGS_PRIMARY_COL_MAX_WIDTH: f32 = 740.0;
+pub const SETTINGS_COMPANION_MIN_WIDTH: f32 = 300.0;
+pub const SETTINGS_COMPANION_MAX_WIDTH: f32 = 320.0;
+pub const SETTINGS_TWO_COL_GAP: f32 = SPACE_XL;
 
 // ---------------------------------------------------------------------------
 // Contrast gates (6 presets × 6 groups + semantic tags/status + tabular numerals)
@@ -1097,6 +1120,23 @@ pub(crate) mod tests {
             t.preset,
             t.mode
         );
+    }
+
+    #[test]
+    fn card_section_rule_is_distinct_from_card_bg_in_every_mode() {
+        for base in [Tokens::light(), Tokens::dark(), Tokens::oled()] {
+            for t in [base, base.opaque()] {
+                let card = t.card_bg.over(t.window_bg);
+                let rule = t.card_section_rule().over(card);
+                assert_ne!(
+                    rule,
+                    card,
+                    "{:?} (opaque={}) card_section_rule must remain distinct from card_bg",
+                    t.mode,
+                    t.is_opaque()
+                );
+            }
+        }
     }
 
     #[test]

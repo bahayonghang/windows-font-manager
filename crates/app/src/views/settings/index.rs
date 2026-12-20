@@ -16,8 +16,10 @@ use crate::i18n::{StrKey, tr};
 use crate::icons::AppIcon;
 use crate::material::{MICA_MIN_BUILD, OsFacts};
 use crate::theme::{
-    SETTINGS_COMPACT_RAIL_WIDTH, SETTINGS_MAX_CONTENT_WIDTH, SETTINGS_MIN_LABEL_WIDTH,
-    SETTINGS_NARROW_BREAKPOINT, SIDEBAR_WIDTH, SPACE_LG, SPACE_MD, SPACE_XL,
+    SETTINGS_COMPACT_RAIL_WIDTH, SETTINGS_COMPANION_MAX_WIDTH, SETTINGS_COMPANION_MIN_WIDTH,
+    SETTINGS_MAX_CONTENT_WIDTH, SETTINGS_MIN_LABEL_WIDTH, SETTINGS_NARROW_BREAKPOINT,
+    SETTINGS_PRIMARY_COL_MAX_WIDTH, SETTINGS_TWO_COL_BREAKPOINT, SETTINGS_TWO_COL_GAP,
+    SIDEBAR_WIDTH, SPACE_LG, SPACE_MD, SPACE_XL, SPACE_XS,
 };
 
 /// Canonical known Agent clients surfaced by default in the per-client permission table.
@@ -147,6 +149,120 @@ pub const EXPANDER_MCP_CONFIG: &str = "mcp-config-expander";
 pub const EXPANDER_AUDIT_LOG: &str = "audit-log-expander";
 pub const EXPANDER_SCAN_SOURCES: &str = "scan-sources-expander";
 
+/// Four high-frequency expanders expanded by default on first open.
+pub const DEFAULT_EXPANDED_EXPANDERS: [&str; 4] = [
+    EXPANDER_TYPOGRAPHY,
+    EXPANDER_LIBRARIES,
+    EXPANDER_HTTP_API,
+    EXPANDER_SCAN_SOURCES,
+];
+
+/// Canonical descriptor for one direct child item in a category's scrolling detail column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetailScrollItem {
+    CategoryHeader,
+    CompactSummaryStrip,
+    SectionHeading(StrKey),
+    Card(&'static str),
+}
+
+/// One logical section inside a Settings category (single source of truth for rendering & jump indices).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingsSectionSpec {
+    pub heading: StrKey,
+    pub card_ids: &'static [&'static str],
+}
+
+const APPEARANCE_SECTIONS: &[SettingsSectionSpec] = &[
+    SettingsSectionSpec {
+        heading: StrKey::SettingsSectionThemeMaterial,
+        card_ids: &["card-theme", "card-backdrop", "card-accent"],
+    },
+    SettingsSectionSpec {
+        heading: StrKey::SettingsSectionTypographyPreview,
+        card_ids: &["card-typography", "card-default-preview"],
+    },
+];
+
+const LIBRARIES_SECTIONS: &[SettingsSectionSpec] = &[
+    SettingsSectionSpec {
+        heading: StrKey::SettingsSectionLibraryMgmt,
+        card_ids: &["card-libraries", "card-data-root"],
+    },
+    SettingsSectionSpec {
+        heading: StrKey::SettingsSectionMaintenance,
+        card_ids: &["card-repair-registry"],
+    },
+];
+
+const AGENT_SECTIONS: &[SettingsSectionSpec] = &[
+    SettingsSectionSpec {
+        heading: StrKey::SettingsSectionLocalService,
+        card_ids: &["card-http-api", "card-mcp-config"],
+    },
+    SettingsSectionSpec {
+        heading: StrKey::SettingsSectionPolicyAudit,
+        card_ids: &["card-agent-policy", "card-agent-clients", "card-audit-log"],
+    },
+];
+
+const SYSTEM_SECTIONS: &[SettingsSectionSpec] = &[
+    SettingsSectionSpec {
+        heading: StrKey::SettingsSectionLanguageRegion,
+        card_ids: &["card-language"],
+    },
+    SettingsSectionSpec {
+        heading: StrKey::SettingsSectionWindowStartup,
+        card_ids: &[
+            "card-single-instance",
+            "card-close-to-tray",
+            "card-autostart",
+        ],
+    },
+    SettingsSectionSpec {
+        heading: StrKey::SettingsSectionFontSources,
+        card_ids: &["card-scan-sources"],
+    },
+];
+
+/// Return the ordered section specs for `category`.
+pub const fn category_sections(category: SettingsCategory) -> &'static [SettingsSectionSpec] {
+    match category {
+        SettingsCategory::Appearance => APPEARANCE_SECTIONS,
+        SettingsCategory::Libraries => LIBRARIES_SECTIONS,
+        SettingsCategory::Agent => AGENT_SECTIONS,
+        SettingsCategory::System => SYSTEM_SECTIONS,
+    }
+}
+
+/// Build the exact ordered list of direct children rendered in `settings-detail-scroll`.
+pub fn category_detail_items(
+    category: SettingsCategory,
+    include_compact_strip: bool,
+) -> Vec<DetailScrollItem> {
+    let mut items = vec![DetailScrollItem::CategoryHeader];
+    if include_compact_strip {
+        items.push(DetailScrollItem::CompactSummaryStrip);
+    }
+    for section in category_sections(category) {
+        items.push(DetailScrollItem::SectionHeading(section.heading));
+        for &card_id in section.card_ids {
+            items.push(DetailScrollItem::Card(card_id));
+        }
+    }
+    items
+}
+
+/// Resolve the owning card's scroll child index inside `settings-detail-scroll` (many-to-one for expander children).
+pub fn resolve_scroll_index(
+    entry: &SettingIndexEntry,
+    include_compact_strip: bool,
+) -> Option<usize> {
+    category_detail_items(entry.category, include_compact_strip)
+        .iter()
+        .position(|item| *item == DetailScrollItem::Card(entry.card_id))
+}
+
 /// One searchable Settings entry, covering both top-level cards and child rows
 /// inside collapsed expanders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,8 +271,8 @@ pub struct SettingIndexEntry {
     pub category: SettingsCategory,
     /// Owning expander ID if this entry is an expander header or child row inside it.
     pub expander_id: Option<&'static str>,
-    /// Direct child index inside the category's scrollable detail column (0 = header, 1+ = cards).
-    pub scroll_index: usize,
+    /// Canonical owning card ID within `category_sections(category)` (many-to-one for expander children).
+    pub card_id: &'static str,
     pub title: &'static str,
     pub title_en: &'static str,
     pub description: &'static str,
@@ -181,7 +297,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         id: "appearance-theme",
         category: SettingsCategory::Appearance,
         expander_id: None,
-        scroll_index: 1,
+        card_id: "card-theme",
         title: "主题模式",
         title_en: "Theme Mode",
         description: "选择跟随系统、浅色、深色或 OLED 纯黑界面外观",
@@ -191,7 +307,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         id: "appearance-backdrop",
         category: SettingsCategory::Appearance,
         expander_id: Some(EXPANDER_BACKDROP),
-        scroll_index: 2,
+        card_id: "card-backdrop",
         title: "窗口材质",
         title_en: "Window Material",
         description: "按 Windows 版本分层提供 Mica、Mica Alt 或不透明纯色背景",
@@ -203,7 +319,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         id: "appearance-reduce-transparency",
         category: SettingsCategory::Appearance,
         expander_id: Some(EXPANDER_BACKDROP),
-        scroll_index: 2,
+        card_id: "card-backdrop",
         title: "应用内减弱透明",
         title_en: "Reduce Transparency",
         description: "强制全部界面表面使用不透明配色，关闭半透明玻璃透视",
@@ -213,7 +329,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         id: "appearance-reduce-motion",
         category: SettingsCategory::Appearance,
         expander_id: Some(EXPANDER_BACKDROP),
-        scroll_index: 2,
+        card_id: "card-backdrop",
         title: "系统减弱动态效果状态",
         title_en: "System Reduce Motion",
         description: "只读同步 Windows 客户端动画设置（SPI_GETCLIENTAREAANIMATION）",
@@ -223,7 +339,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         id: "appearance-accent-preset",
         category: SettingsCategory::Appearance,
         expander_id: None,
-        scroll_index: 3,
+        card_id: "card-accent",
         title: "强调色（Colourway Dial）",
         title_en: "Accent Color (Colourway Dial)",
         description: "在 6 套通过 WCAG 2.2 AA 对比度门禁的精选强调色间即时切换",
@@ -243,7 +359,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         id: "appearance-typography",
         category: SettingsCategory::Appearance,
         expander_id: Some(EXPANDER_TYPOGRAPHY),
-        scroll_index: 4,
+        card_id: "card-typography",
         title: "字体与排版",
         title_en: "Typography & Layout",
         description: "自定义界面字体、等宽/代码字体与全局界面缩放，并实时预览排版效果",
@@ -253,7 +369,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         id: "appearance-ui-font",
         category: SettingsCategory::Appearance,
         expander_id: Some(EXPANDER_TYPOGRAPHY),
-        scroll_index: 4,
+        card_id: "card-typography",
         title: "界面字体",
         title_en: "UI Font",
         description: "选择界面标题、正文与控件使用的字体家族（缺失时自动回退）",
@@ -263,7 +379,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         id: "appearance-code-font",
         category: SettingsCategory::Appearance,
         expander_id: Some(EXPANDER_TYPOGRAPHY),
-        scroll_index: 4,
+        card_id: "card-typography",
         title: "等宽/代码字体",
         title_en: "Monospace / Code Font",
         description: "选择路径、OpenType 标签与 MCP 配置片段使用的等宽字体家族",
@@ -280,7 +396,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         id: "appearance-ui-scale",
         category: SettingsCategory::Appearance,
         expander_id: Some(EXPANDER_TYPOGRAPHY),
-        scroll_index: 4,
+        card_id: "card-typography",
         title: "界面缩放",
         title_en: "Interface Scale",
         description: "按比例切换根 rem 字号预设（紧凑 90% / 标准 100% / 舒适 110% / 大号 125%）",
@@ -299,7 +415,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         id: "appearance-typography-reset",
         category: SettingsCategory::Appearance,
         expander_id: Some(EXPANDER_TYPOGRAPHY),
-        scroll_index: 4,
+        card_id: "card-typography",
         title: "恢复默认排版",
         title_en: "Reset Typography",
         description: "仅将界面字体、等宽字体与界面缩放恢复为默认值",
@@ -309,7 +425,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         id: "appearance-default-preview",
         category: SettingsCategory::Appearance,
         expander_id: Some(EXPANDER_DEFAULT_PREVIEW),
-        scroll_index: 5,
+        card_id: "card-default-preview",
         title: "默认预览",
         title_en: "Default Preview",
         description: "配置默认预览文本与字号，与主工具栏临时调整分离持久化",
@@ -319,7 +435,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         id: "appearance-preview-text",
         category: SettingsCategory::Appearance,
         expander_id: Some(EXPANDER_DEFAULT_PREVIEW),
-        scroll_index: 5,
+        card_id: "card-default-preview",
         title: "默认预览文本",
         title_en: "Default Preview Text",
         description: "留空则按字族文种自动选择样张，或一键填入预设文本",
@@ -334,7 +450,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         id: "appearance-preview-size",
         category: SettingsCategory::Appearance,
         expander_id: Some(EXPANDER_DEFAULT_PREVIEW),
-        scroll_index: 5,
+        card_id: "card-default-preview",
         title: "默认预览字号",
         title_en: "Default Preview Size",
         description: "设置默认预览字号（8–96 px），保存时同步至主工具栏",
@@ -350,7 +466,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         id: "appearance-preview-sync",
         category: SettingsCategory::Appearance,
         expander_id: Some(EXPANDER_DEFAULT_PREVIEW),
-        scroll_index: 5,
+        card_id: "card-default-preview",
         title: "工具栏联动与恢复",
         title_en: "Toolbar Sync & Reset",
         description: "将当前工具栏内容保存为默认值，或恢复默认预览文本与字号",
@@ -361,7 +477,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         id: "libraries-list",
         category: SettingsCategory::Libraries,
         expander_id: Some(EXPANDER_LIBRARIES),
-        scroll_index: 1,
+        card_id: "card-libraries",
         title: "多字体库管理",
         title_en: "Font Libraries",
         description: "查看、添加、切换或移除本地字体库目录（移除不删除磁盘文件）",
@@ -371,7 +487,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         id: "libraries-data-root",
         category: SettingsCategory::Libraries,
         expander_id: None,
-        scroll_index: 2,
+        card_id: "card-data-root",
         title: "数据目录与运行模式",
         title_en: "Data Directory & Mode",
         description: "显示当前配置、索引数据库存放路径及便携 / 标准运行模式",
@@ -381,7 +497,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         id: "libraries-repair-registry",
         category: SettingsCategory::Libraries,
         expander_id: Some(EXPANDER_REGISTRY_REPAIR),
-        scroll_index: 3,
+        card_id: "card-repair-registry",
         title: "修复重复字体名",
         title_en: "Repair Duplicate Font Names",
         description: "预检扫描并备份修复 HKCU 字体注册表中的重复项、孤立编号与断链",
@@ -398,7 +514,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         id: "agent-http-api",
         category: SettingsCategory::Agent,
         expander_id: Some(EXPANDER_HTTP_API),
-        scroll_index: 1,
+        card_id: "card-http-api",
         title: "本地 HTTP API 服务",
         title_en: "Local HTTP API Service",
         description: "在 127.0.0.1 启动或停止 Bearer 鉴权 REST 与 Streamable HTTP MCP 服务",
@@ -408,7 +524,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         id: "agent-http-port",
         category: SettingsCategory::Agent,
         expander_id: Some(EXPANDER_HTTP_API),
-        scroll_index: 1,
+        card_id: "card-http-api",
         title: "HTTP 监听端口",
         title_en: "HTTP Listen Port",
         description: "配置本地 127.0.0.1 HTTP API 监听端口并立即应用",
@@ -418,64 +534,17 @@ const ENTRIES: &[SettingIndexEntry] = &[
         id: "agent-http-token",
         category: SettingsCategory::Agent,
         expander_id: Some(EXPANDER_HTTP_API),
-        scroll_index: 1,
+        card_id: "card-http-api",
         title: "Bearer 认证令牌",
         title_en: "Bearer Auth Token",
         description: "查看、复制或重置 256 位随机 HTTP Bearer Token",
         config_keys: &["token", "bearer", "http_api.token", "secret"],
     },
     SettingIndexEntry {
-        id: "agent-allow-l1-http",
-        category: SettingsCategory::Agent,
-        expander_id: Some(EXPANDER_AGENT_POLICY),
-        scroll_index: 2,
-        title: "HTTP 默认允许 L1 变更",
-        title_en: "Allow HTTP L1 Mutations",
-        description: "允许通过本地 HTTP API 执行激活、停用、导入与分组等可逆操作",
-        config_keys: &["allow_l1_http", "l1", "agent_policy"],
-    },
-    SettingIndexEntry {
-        id: "agent-allow-l2",
-        category: SettingsCategory::Agent,
-        expander_id: Some(EXPANDER_AGENT_POLICY),
-        scroll_index: 2,
-        title: "L2 危险操作总开关",
-        title_en: "Allow L2 Destructive Actions",
-        description: "允许 Agent 在提供严格布尔 confirm=true 时执行彻底删除与注册表修复",
-        config_keys: &["allow_l2", "l2", "dangerous", "destructive"],
-    },
-    SettingIndexEntry {
-        id: "agent-auto-safety-snapshot",
-        category: SettingsCategory::Agent,
-        expander_id: Some(EXPANDER_AGENT_POLICY),
-        scroll_index: 2,
-        title: "自动拍摄安全快照",
-        title_en: "Auto Safety Snapshot",
-        description: "批量停用或切换分组/快照前自动保存当前激活状态以便一键回滚",
-        config_keys: &["auto_safety_snapshot", "safety_snapshot", "snapshot"],
-    },
-    SettingIndexEntry {
-        id: "agent-clients",
-        category: SettingsCategory::Agent,
-        expander_id: Some(EXPANDER_AGENT_CLIENTS),
-        scroll_index: 3,
-        title: "客户端独立权限",
-        title_en: "Per-Client Permissions",
-        description: "为 Claude、Cursor、Codex、Antigravity 等客户端单独配置 L1 / L2 权限",
-        config_keys: &[
-            "clients",
-            "agent_policy.clients",
-            "mcp:claude",
-            "mcp:cursor",
-            "mcp:codex",
-            "mcp:antigravity",
-        ],
-    },
-    SettingIndexEntry {
         id: "agent-mcp-config",
         category: SettingsCategory::Agent,
         expander_id: Some(EXPANDER_MCP_CONFIG),
-        scroll_index: 4,
+        card_id: "card-mcp-config",
         title: "MCP 客户端一键配置",
         title_en: "MCP Client Snippets",
         description: "生成 Claude、Cursor、Codex、Antigravity 可直接粘贴的 MCP 配置片段",
@@ -489,10 +558,57 @@ const ENTRIES: &[SettingIndexEntry] = &[
         ],
     },
     SettingIndexEntry {
+        id: "agent-allow-l1-http",
+        category: SettingsCategory::Agent,
+        expander_id: Some(EXPANDER_AGENT_POLICY),
+        card_id: "card-agent-policy",
+        title: "HTTP 默认允许 L1 变更",
+        title_en: "Allow HTTP L1 Mutations",
+        description: "允许通过本地 HTTP API 执行激活、停用、导入与分组等可逆操作",
+        config_keys: &["allow_l1_http", "l1", "agent_policy"],
+    },
+    SettingIndexEntry {
+        id: "agent-allow-l2",
+        category: SettingsCategory::Agent,
+        expander_id: Some(EXPANDER_AGENT_POLICY),
+        card_id: "card-agent-policy",
+        title: "L2 危险操作总开关",
+        title_en: "Allow L2 Destructive Actions",
+        description: "允许 Agent 在提供严格布尔 confirm=true 时执行彻底删除与注册表修复",
+        config_keys: &["allow_l2", "l2", "dangerous", "destructive"],
+    },
+    SettingIndexEntry {
+        id: "agent-auto-safety-snapshot",
+        category: SettingsCategory::Agent,
+        expander_id: Some(EXPANDER_AGENT_POLICY),
+        card_id: "card-agent-policy",
+        title: "自动拍摄安全快照",
+        title_en: "Auto Safety Snapshot",
+        description: "批量停用或切换分组/快照前自动保存当前激活状态以便一键回滚",
+        config_keys: &["auto_safety_snapshot", "safety_snapshot", "snapshot"],
+    },
+    SettingIndexEntry {
+        id: "agent-clients",
+        category: SettingsCategory::Agent,
+        expander_id: Some(EXPANDER_AGENT_CLIENTS),
+        card_id: "card-agent-clients",
+        title: "客户端独立权限",
+        title_en: "Per-Client Permissions",
+        description: "为 Claude、Cursor、Codex、Antigravity 等客户端单独配置 L1 / L2 权限",
+        config_keys: &[
+            "clients",
+            "agent_policy.clients",
+            "mcp:claude",
+            "mcp:cursor",
+            "mcp:codex",
+            "mcp:antigravity",
+        ],
+    },
+    SettingIndexEntry {
         id: "agent-audit-log",
         category: SettingsCategory::Agent,
         expander_id: Some(EXPANDER_AUDIT_LOG),
-        scroll_index: 5,
+        card_id: "card-audit-log",
         title: "操作审计日志",
         title_en: "Audit Log",
         description: "按动作或客户端筛选并分页查阅不可篡改的操作审计记录",
@@ -503,7 +619,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         id: "language-pref",
         category: SettingsCategory::System,
         expander_id: None,
-        scroll_index: 1,
+        card_id: "card-language",
         title: "界面语言",
         title_en: "Display Language",
         description: "在简体中文（zh-CN）与 English（en）间切换并持久化至 config.json",
@@ -513,7 +629,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         id: "system-single-instance",
         category: SettingsCategory::System,
         expander_id: None,
-        scroll_index: 2,
+        card_id: "card-single-instance",
         title: "单实例运行",
         title_en: "Single Instance",
         description: "重复启动应用时唤醒已有窗口，避免多实例争用写入锁",
@@ -523,7 +639,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         id: "system-close-to-tray",
         category: SettingsCategory::System,
         expander_id: None,
-        scroll_index: 3,
+        card_id: "card-close-to-tray",
         title: "关闭窗口最小化到托盘",
         title_en: "Minimize to Tray on Close",
         description: "关闭主窗口时保持后台会话激活与本地服务在系统托盘常驻",
@@ -533,7 +649,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         id: "system-autostart",
         category: SettingsCategory::System,
         expander_id: None,
-        scroll_index: 4,
+        card_id: "card-autostart",
         title: "开机自动启动",
         title_en: "Start with Windows",
         description: "登录 Windows 后自动在后台启动字体管理器",
@@ -543,7 +659,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         id: "system-scan-system-fonts",
         category: SettingsCategory::System,
         expander_id: Some(EXPANDER_SCAN_SOURCES),
-        scroll_index: 5,
+        card_id: "card-scan-sources",
         title: "扫描系统字体目录",
         title_en: "Scan System Fonts",
         description: "索引 Windows 系统字体目录（始终保持只读保护）",
@@ -553,7 +669,7 @@ const ENTRIES: &[SettingIndexEntry] = &[
         id: "system-scan-user-fonts",
         category: SettingsCategory::System,
         expander_id: Some(EXPANDER_SCAN_SOURCES),
-        scroll_index: 5,
+        card_id: "card-scan-sources",
         title: "扫描用户字体目录",
         title_en: "Scan User Fonts",
         description: "索引当前用户的本地已安装字体目录",
@@ -648,6 +764,67 @@ pub fn effective_rail_width(window_width: f32) -> f32 {
     }
 }
 
+/// Pure responsive geometry for the Settings detail pane (single vs centered two-column).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SettingsDetailLayout {
+    pub narrow_rail: bool,
+    pub rail_width: f32,
+    pub two_column: bool,
+    pub primary_width: f32,
+    pub companion_width: f32,
+    pub column_gap: f32,
+    pub horizontal_inset: f32,
+    pub primary_left_x: f32,
+}
+
+/// Deterministically resolve Settings rail width, centered single/two-column geometry, and inset.
+pub fn compute_settings_layout(window_width: f32) -> SettingsDetailLayout {
+    let narrow_rail = is_narrow_rail(window_width);
+    let rail_width = effective_rail_width(window_width);
+    let right_pane = (window_width - rail_width).max(0.0);
+    let available_inner = (right_pane - 2.0 * SPACE_XL).max(0.0);
+    let two_column = window_width >= SETTINGS_TWO_COL_BREAKPOINT;
+    let (primary_width, companion_width, column_gap) = if two_column {
+        let gap = SETTINGS_TWO_COL_GAP;
+        let companion = if available_inner
+            >= SETTINGS_PRIMARY_COL_MAX_WIDTH + gap + SETTINGS_COMPANION_MAX_WIDTH
+        {
+            SETTINGS_COMPANION_MAX_WIDTH
+        } else {
+            SETTINGS_COMPANION_MIN_WIDTH
+        };
+        let primary =
+            (available_inner - gap - companion).clamp(320.0, SETTINGS_PRIMARY_COL_MAX_WIDTH);
+        (primary, companion, gap)
+    } else {
+        (
+            available_inner.clamp(0.0, SETTINGS_MAX_CONTENT_WIDTH),
+            0.0,
+            0.0,
+        )
+    };
+    let assembly_width = primary_width + column_gap + companion_width;
+    let horizontal_inset = ((right_pane - assembly_width) * 0.5).max(SPACE_XL);
+    SettingsDetailLayout {
+        narrow_rail,
+        rail_width,
+        two_column,
+        primary_width,
+        companion_width,
+        column_gap,
+        horizontal_inset,
+        primary_left_x: rail_width + horizontal_inset,
+    }
+}
+
+/// Pure wrapping predicate for a setting card whose outer width is `column_width`.
+pub fn should_wrap_for_column(column_width: f32, trailing_control_width: f32) -> bool {
+    let inner_card_width = (column_width - 2.0 * SPACE_LG).max(0.0);
+    let leading_and_gaps = 28.0 + SPACE_MD + SPACE_MD;
+    let remaining_label = inner_card_width - leading_and_gaps - trailing_control_width;
+    remaining_label < SETTINGS_MIN_LABEL_WIDTH
+}
+
 /// Responsive wrapping predicate (`DESIGN.md`): returns `true` whenever available card content
 /// width minus trailing control width leaves `< 120 px` for the label stack, so the trailing
 /// control wraps cleanly onto its own row underneath the label instead of crushing the title.
@@ -656,12 +833,127 @@ pub fn should_wrap_card_control(
     rail_width: f32,
     trailing_control_width: f32,
 ) -> bool {
-    let right_pane = (window_width - rail_width).max(0.0);
-    let column_width = (right_pane - 2.0 * SPACE_XL).clamp(0.0, SETTINGS_MAX_CONTENT_WIDTH);
-    let inner_card_width = (column_width - 2.0 * SPACE_LG).max(0.0);
-    let leading_and_gaps = 28.0 + SPACE_MD + SPACE_MD;
-    let remaining_label = inner_card_width - leading_and_gaps - trailing_control_width;
-    remaining_label < SETTINGS_MIN_LABEL_WIDTH
+    let layout = compute_settings_layout(window_width);
+    let column_width = if (layout.rail_width - rail_width).abs() < 0.5 {
+        layout.primary_width
+    } else {
+        let right_pane = (window_width - rail_width).max(0.0);
+        (right_pane - 2.0 * SPACE_XL).clamp(0.0, SETTINGS_MAX_CONTENT_WIDTH)
+    };
+    should_wrap_for_column(column_width, trailing_control_width)
+}
+
+/// Trigger rectangle in window logical coordinates for stable popover anchoring.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RectBounds {
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+/// Resolved anchor point and corner alignment for the font picker popover.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PopoverAnchorSpec {
+    pub x: f32,
+    pub y: f32,
+    pub align_right: bool,
+}
+
+/// Compute a stable anchor for the font picker popover that ignores intra-button click Y jitter
+/// and accounts for centering, wrapping, scrolling, and leading missing-font badges.
+pub fn resolve_font_picker_anchor(
+    trigger_bounds: Option<RectBounds>,
+    fallback_bottom_y: f32,
+    layout: SettingsDetailLayout,
+    wrap_control: bool,
+    _has_missing_badge: bool,
+) -> PopoverAnchorSpec {
+    if let Some(b) = trigger_bounds {
+        let x = if wrap_control {
+            b.left
+        } else {
+            b.left + b.width
+        };
+        PopoverAnchorSpec {
+            x,
+            y: b.top + b.height + SPACE_XS,
+            align_right: !wrap_control,
+        }
+    } else {
+        let x = if wrap_control {
+            layout.primary_left_x + 56.0
+        } else {
+            layout.primary_left_x + layout.primary_width - SPACE_LG
+        };
+        PopoverAnchorSpec {
+            x,
+            y: fallback_bottom_y + SPACE_XS,
+            align_right: !wrap_control,
+        }
+    }
+}
+
+/// Pure viewport-edge clamping mirror matching `AnchoredPopover`'s `snap_to_window_with_margin`.
+#[allow(dead_code)]
+pub fn clamp_popover_origin_to_viewport(
+    anchor: PopoverAnchorSpec,
+    popover_width: f32,
+    popover_height: f32,
+    viewport_width: f32,
+    viewport_height: f32,
+    margin: f32,
+) -> (f32, f32) {
+    let raw_x = if anchor.align_right {
+        anchor.x - popover_width
+    } else {
+        anchor.x
+    };
+    let max_x = (viewport_width - margin - popover_width).max(margin);
+    let max_y = (viewport_height - margin - popover_height).max(margin);
+    (raw_x.clamp(margin, max_x), anchor.y.clamp(margin, max_y))
+}
+
+/// Resolved live specimen shown inside the Appearance companion preview panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedAppearancePreviewSpecimen {
+    pub text: String,
+    pub is_auto: bool,
+    pub size_px: u32,
+}
+
+/// Resolve the Appearance companion preview specimen directly from unsaved text/size drafts.
+///
+/// Empty string or `STOCK_MIXED_PREVIEW_TEXT` maps to a non-empty localized bilingual specimen
+/// tagged with `is_auto = true`.
+pub fn resolve_appearance_preview_specimen(
+    draft_text: &str,
+    draft_size_px: u32,
+    lang: LanguagePref,
+) -> ResolvedAppearancePreviewSpecimen {
+    let normalized = display_default_preview_text(draft_text).trim();
+    let size_px = clamp_preview_size_px(draft_size_px);
+    if normalized.is_empty() {
+        let sample = match lang {
+            LanguagePref::ZhCn => format!(
+                "{} {}",
+                font_core::raster::DEFAULT_CJK_PREVIEW_TEXT,
+                "AaBbCc 0123"
+            ),
+            LanguagePref::En => font_core::raster::DEFAULT_LATIN_PREVIEW_TEXT.to_owned(),
+        };
+        ResolvedAppearancePreviewSpecimen {
+            text: sample,
+            is_auto: true,
+            size_px,
+        }
+    } else {
+        ResolvedAppearancePreviewSpecimen {
+            text: normalized.to_owned(),
+            is_auto: false,
+            size_px,
+        }
+    }
 }
 
 /// Stratify backdrop material options honestly by host OS build (`DESIGN.md`).
@@ -1126,15 +1418,129 @@ mod tests {
 
     #[test]
     fn responsive_card_wrap_triggers_when_remaining_label_below_120_px() {
-        // Wide window with compact switch: plenty of room -> does not wrap.
+        // Two-column 1280 px window (232 px rail -> 676 px primary column -> 592 px after pad/icon/gaps):
+        // With 44 px switch or 320 px segmented control -> stays inline; 480 px -> wraps.
         assert!(!should_wrap_card_control(1280.0, 232.0, 44.0));
-        // Wide window with wide segmented control (320 px): 980 - 32 - 52 - 320 = 576 >= 120.
         assert!(!should_wrap_card_control(1280.0, 232.0, 320.0));
+        assert!(should_wrap_card_control(1280.0, 232.0, 480.0));
         // Narrow window (640 px, 56 px rail -> 584 px right pane -> 536 column -> 504 inner -> 452 after icon/gaps):
         // With 340 px segmented control -> 112 px < 120 px -> MUST wrap!
         assert!(should_wrap_card_control(640.0, 56.0, 340.0));
         // Same narrow window with 44 px switch -> 408 px >= 120 px -> stays inline.
         assert!(!should_wrap_card_control(640.0, 56.0, 44.0));
+    }
+
+    #[test]
+    fn adaptive_layout_handles_two_column_single_column_and_narrow_rail_thresholds() {
+        use super::compute_settings_layout;
+
+        let w1920 = compute_settings_layout(1920.0);
+        assert!(!w1920.narrow_rail);
+        assert_eq!(w1920.rail_width, 232.0);
+        assert!(w1920.two_column);
+        assert_eq!(w1920.primary_width, 740.0);
+        assert_eq!(w1920.companion_width, 320.0);
+        assert_eq!(w1920.column_gap, 24.0);
+        assert!(w1920.horizontal_inset > 24.0);
+
+        let w1280 = compute_settings_layout(1280.0);
+        assert!(!w1280.narrow_rail);
+        assert!(w1280.two_column);
+        assert_eq!(w1280.primary_width, 676.0);
+        assert_eq!(w1280.companion_width, 300.0);
+        assert_eq!(w1280.column_gap, 24.0);
+
+        let w1279 = compute_settings_layout(1279.0);
+        assert!(!w1279.narrow_rail);
+        assert!(!w1279.two_column);
+        assert_eq!(w1279.companion_width, 0.0);
+        assert!(w1279.primary_width <= 980.0);
+
+        let w761 = compute_settings_layout(761.0);
+        assert!(!w761.narrow_rail);
+        assert_eq!(w761.rail_width, 232.0);
+        assert!(!w761.two_column);
+        assert_eq!(w761.primary_width, 481.0);
+
+        let w760 = compute_settings_layout(760.0);
+        assert!(w760.narrow_rail);
+        assert_eq!(w760.rail_width, 56.0);
+        assert!(!w760.two_column);
+        assert_eq!(w760.primary_width, 656.0);
+    }
+
+    #[test]
+    fn font_picker_anchor_is_stable_across_click_jitter_scroll_wrap_and_clamping() {
+        use super::{
+            RectBounds, clamp_popover_origin_to_viewport, compute_settings_layout,
+            resolve_font_picker_anchor,
+        };
+
+        let layout = compute_settings_layout(1920.0);
+        let bounds = RectBounds {
+            left: 1020.0,
+            top: 310.0,
+            width: 220.0,
+            height: 30.0,
+        };
+        let a_inline = resolve_font_picker_anchor(Some(bounds), 0.0, layout, false, false);
+        let a_badge = resolve_font_picker_anchor(Some(bounds), 0.0, layout, false, true);
+        assert_eq!(a_inline, a_badge);
+        assert_eq!(a_inline.x, 1240.0);
+        assert_eq!(a_inline.y, 344.0);
+        assert!(a_inline.align_right);
+
+        // Wrapped trigger aligns popover left edge directly with trigger left edge.
+        let a_wrap = resolve_font_picker_anchor(Some(bounds), 0.0, layout, true, true);
+        assert_eq!(a_wrap.x, 1020.0);
+        assert_eq!(a_wrap.y, 344.0);
+        assert!(!a_wrap.align_right);
+
+        // Viewport clamping prevents right/bottom clipping.
+        let edge_anchor = resolve_font_picker_anchor(
+            Some(RectBounds {
+                left: 680.0,
+                top: 720.0,
+                width: 200.0,
+                height: 30.0,
+            }),
+            0.0,
+            compute_settings_layout(760.0),
+            false,
+            false,
+        );
+        let (cx, cy) =
+            clamp_popover_origin_to_viewport(edge_anchor, 320.0, 260.0, 760.0, 760.0, 8.0);
+        assert!(cx >= 8.0 && cx + 320.0 <= 752.0);
+        assert!(cy >= 8.0 && cy + 260.0 <= 752.0);
+    }
+
+    #[test]
+    fn appearance_preview_specimen_handles_auto_sentinel_and_unsaved_drafts() {
+        use super::resolve_appearance_preview_specimen;
+        use font_core::model::LanguagePref;
+
+        let auto_zh = resolve_appearance_preview_specimen("", 200, LanguagePref::ZhCn);
+        assert!(auto_zh.is_auto);
+        assert!(!auto_zh.text.trim().is_empty());
+        assert_eq!(auto_zh.size_px, 96);
+
+        let sentinel_en = resolve_appearance_preview_specimen(
+            crate::shell::STOCK_MIXED_PREVIEW_TEXT,
+            4,
+            LanguagePref::En,
+        );
+        assert!(sentinel_en.is_auto);
+        assert_eq!(
+            sentinel_en.text,
+            font_core::raster::DEFAULT_LATIN_PREVIEW_TEXT
+        );
+        assert_eq!(sentinel_en.size_px, 8);
+
+        let custom = resolve_appearance_preview_specimen("Draft 样张 2026", 32, LanguagePref::ZhCn);
+        assert!(!custom.is_auto);
+        assert_eq!(custom.text, "Draft 样张 2026");
+        assert_eq!(custom.size_px, 32);
     }
 
     #[test]
@@ -1243,19 +1649,44 @@ mod tests {
     }
 
     #[test]
-    fn search_index_entries_have_unique_ids_and_valid_scroll_indices() {
+    fn search_index_entries_have_unique_ids_and_valid_scroll_targets() {
+        use super::{
+            DEFAULT_EXPANDED_EXPANDERS, DetailScrollItem, EXPANDER_HTTP_API, EXPANDER_LIBRARIES,
+            EXPANDER_SCAN_SOURCES, EXPANDER_TYPOGRAPHY, resolve_scroll_index,
+        };
+
+        assert_eq!(
+            DEFAULT_EXPANDED_EXPANDERS,
+            [
+                EXPANDER_TYPOGRAPHY,
+                EXPANDER_LIBRARIES,
+                EXPANDER_HTTP_API,
+                EXPANDER_SCAN_SOURCES,
+            ]
+        );
+
         let mut ids = std::collections::HashSet::new();
         for entry in SettingsSearchIndex::all_entries() {
             assert!(ids.insert(entry.id), "duplicate setting id: {}", entry.id);
             assert!(!entry.title.trim().is_empty());
             assert!(!entry.description.trim().is_empty());
             assert!(!entry.config_keys.is_empty());
-            assert!(entry.scroll_index >= 1);
+            for include_strip in [false, true] {
+                let idx = resolve_scroll_index(entry, include_strip).unwrap_or_else(|| {
+                    panic!("missing card `{}` in {:?}", entry.card_id, entry.category)
+                });
+                let items = super::category_detail_items(entry.category, include_strip);
+                assert_eq!(items[idx], DetailScrollItem::Card(entry.card_id));
+            }
         }
     }
 
     #[test]
-    fn search_index_finds_typography_entries_under_expander_at_scroll_index_4() {
+    fn search_index_finds_typography_entries_sharing_same_owning_card_target() {
+        use super::resolve_scroll_index;
+
+        let mut shared_wide = None;
+        let mut shared_narrow = None;
         for (query, expected_id) in [
             ("界面字体", "appearance-ui-font"),
             ("等宽", "appearance-code-font"),
@@ -1279,7 +1710,11 @@ mod tests {
             );
             assert_eq!(hits[0].category, SettingsCategory::Appearance);
             assert_eq!(hits[0].expander_id, Some(EXPANDER_TYPOGRAPHY));
-            assert_eq!(hits[0].scroll_index, 4);
+            let wide_idx = resolve_scroll_index(hits[0], false).unwrap();
+            let narrow_idx = resolve_scroll_index(hits[0], true).unwrap();
+            assert_eq!(narrow_idx, wide_idx + 1);
+            assert_eq!(*shared_wide.get_or_insert(wide_idx), wide_idx);
+            assert_eq!(*shared_narrow.get_or_insert(narrow_idx), narrow_idx);
         }
     }
 
@@ -1559,7 +1994,8 @@ mod tests {
             assert!(!hits.is_empty(), "expected hits for `{query}`");
             assert_eq!(hits[0].id, "language-pref", "top hit for `{query}`");
             assert_eq!(hits[0].category, SettingsCategory::System);
-            assert_eq!(hits[0].scroll_index, 1);
+            assert_eq!(super::resolve_scroll_index(hits[0], false), Some(2));
+            assert_eq!(super::resolve_scroll_index(hits[0], true), Some(3));
         }
 
         let mut owner_by_scroll = std::collections::HashMap::new();
@@ -1568,14 +2004,27 @@ mod tests {
             .filter(|e| e.category == SettingsCategory::System)
         {
             let owner = entry.expander_id.unwrap_or(entry.id);
-            if let Some(prev_owner) = owner_by_scroll.insert(entry.scroll_index, owner) {
+            let idx = super::resolve_scroll_index(entry, false).unwrap();
+            if let Some(prev_owner) = owner_by_scroll.insert(idx, owner) {
                 assert_eq!(
                     prev_owner, owner,
-                    "scroll_index {} collision in System between {prev_owner} and {owner}",
-                    entry.scroll_index
+                    "scroll index {idx} collision in System between {prev_owner} and {owner}"
                 );
             }
         }
+
+        // Verify Agent MCP card was promoted into section 1 before Policy/Clients/Audit.
+        let mcp_idx =
+            super::resolve_scroll_index(SettingsSearchIndex::search("mcp")[0], false).unwrap();
+        let policy_idx =
+            super::resolve_scroll_index(SettingsSearchIndex::search("allow_l1_http")[0], false)
+                .unwrap();
+        let clients_idx =
+            super::resolve_scroll_index(SettingsSearchIndex::search("clients")[0], false).unwrap();
+        let audit_idx =
+            super::resolve_scroll_index(SettingsSearchIndex::search("audit_log")[0], false)
+                .unwrap();
+        assert!(mcp_idx < policy_idx && policy_idx < clients_idx && clients_idx < audit_idx);
     }
 
     #[test]
@@ -1614,7 +2063,11 @@ mod tests {
     }
 
     #[test]
-    fn search_index_finds_default_preview_entries_at_scroll_index_5() {
+    fn search_index_finds_default_preview_entries_sharing_same_owning_card_target() {
+        use super::resolve_scroll_index;
+
+        let mut shared_wide = None;
+        let mut shared_narrow = None;
         for (query, expected_id) in [
             ("preview_text", "appearance-preview-text"),
             ("preview_size", "appearance-preview-size"),
@@ -1635,7 +2088,11 @@ mod tests {
             );
             assert_eq!(hits[0].category, SettingsCategory::Appearance);
             assert_eq!(hits[0].expander_id, Some(EXPANDER_DEFAULT_PREVIEW));
-            assert_eq!(hits[0].scroll_index, 5);
+            let wide_idx = resolve_scroll_index(hits[0], false).unwrap();
+            let narrow_idx = resolve_scroll_index(hits[0], true).unwrap();
+            assert_eq!(narrow_idx, wide_idx + 1);
+            assert_eq!(*shared_wide.get_or_insert(wide_idx), wide_idx);
+            assert_eq!(*shared_narrow.get_or_insert(narrow_idx), narrow_idx);
         }
     }
 }

@@ -5,12 +5,15 @@
 //!   and applies a one-shot `1.8 s` accent highlight (zero idle polling timers)
 //! - Independently scrollable `980 px` max-width right detail column with zero nested cards
 
+mod companion;
 pub mod index;
 mod sections;
 mod widgets;
 
-use std::collections::HashSet;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::rc::Rc;
 use std::time::Duration;
 
 use font_core::activator::RepairRegistryReport;
@@ -33,14 +36,18 @@ use crate::overlays::{self, AnchoredPopover, ConfirmDialog};
 use crate::platform_win;
 use crate::shell::AppShell;
 use crate::theme::{
-    self, RADIUS_CARD, RADIUS_CONTROL, SELECTION_PILL, SETTINGS_MAX_CONTENT_WIDTH, SPACE_LG,
-    SPACE_MD, SPACE_SM, SPACE_XL, SPACE_XS, TypeScale, UiTheme,
+    self, RADIUS_CARD, RADIUS_CONTROL, SELECTION_PILL, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL,
+    SPACE_XS, TypeScale, UiTheme,
+};
+use crate::views::settings::companion::{
+    has_companion_panel, render_compact_summary_strip, render_companion_panel,
 };
 use crate::views::settings::index::{
-    EXPANDER_LIBRARIES, EXPANDER_REGISTRY_REPAIR, FontPickerTarget, NavRailKeyOutcome,
-    PreviewPresetKind, SettingIndexEntry, SettingsCategory, SettingsEscapeAction,
-    SettingsNavRailKeyState, SettingsSearchIndex, build_font_picker_options, clamp_preview_size_px,
-    display_default_preview_text, effective_rail_width, is_narrow_rail, resolve_settings_escape,
+    DEFAULT_EXPANDED_EXPANDERS, DetailScrollItem, EXPANDER_REGISTRY_REPAIR, FontPickerTarget,
+    NavRailKeyOutcome, PreviewPresetKind, SettingIndexEntry, SettingsCategory,
+    SettingsEscapeAction, SettingsNavRailKeyState, SettingsSearchIndex, build_font_picker_options,
+    category_detail_items, clamp_preview_size_px, compute_settings_layout,
+    display_default_preview_text, is_narrow_rail, resolve_scroll_index, resolve_settings_escape,
     sanitize_system_font_families,
 };
 use crate::views::settings::sections::{
@@ -97,8 +104,11 @@ pub struct SettingsState {
     pub font_picker_focus: FocusHandle,
     pub ui_font_trigger_focus: FocusHandle,
     pub code_font_trigger_focus: FocusHandle,
+    pub ui_font_trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub code_font_trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub system_font_families: Vec<String>,
     pub default_preview_text_input: Entity<InputState>,
+    pub default_preview_text_draft: String,
     pub default_preview_size_slider: Entity<SliderState>,
     pub default_preview_size_draft: u32,
     _search_sub: Subscription,
@@ -139,10 +149,11 @@ impl SettingsState {
             InputState::new(window, cx).placeholder(tr(lang, StrKey::SettingsFontPickerPlaceholder))
         });
         let clamped_preview_size = clamp_preview_size_px(initial_preview_size);
+        let initial_display_preview = display_default_preview_text(initial_preview_text).to_owned();
         let default_preview_text_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(tr(lang, StrKey::SettingsPreviewTextPlaceholder))
-                .default_value(display_default_preview_text(initial_preview_text))
+                .default_value(initial_display_preview.clone())
         });
         let default_preview_size_slider = cx.new(|_| {
             SliderState::new()
@@ -198,10 +209,16 @@ impl SettingsState {
         let default_preview_text_sub = cx.subscribe_in(
             &default_preview_text_input,
             window,
-            |this, _input, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
+            |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.settings_state.default_preview_text_draft =
+                        input.read(cx).value().to_string();
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
                     save_default_preview_text_from_input(this, window, cx);
                 }
+                _ => {}
             },
         );
 
@@ -224,7 +241,9 @@ impl SettingsState {
         );
 
         let mut expanded = HashSet::new();
-        expanded.insert(EXPANDER_LIBRARIES);
+        for expander in DEFAULT_EXPANDED_EXPANDERS {
+            expanded.insert(expander);
+        }
 
         Self {
             open: false,
@@ -264,8 +283,11 @@ impl SettingsState {
             font_picker_focus: cx.focus_handle(),
             ui_font_trigger_focus: cx.focus_handle(),
             code_font_trigger_focus: cx.focus_handle(),
+            ui_font_trigger_bounds: Rc::new(Cell::new(None)),
+            code_font_trigger_bounds: Rc::new(Cell::new(None)),
             system_font_families: Vec::new(),
             default_preview_text_input,
+            default_preview_text_draft: initial_display_preview,
             default_preview_size_slider,
             default_preview_size_draft: clamped_preview_size,
             _search_sub: search_sub,
@@ -346,6 +368,7 @@ pub fn open_settings(shell: &mut AppShell, window: &mut Window, cx: &mut Context
             clamp_preview_size_px(appearance.preview_size),
         )
     };
+    shell.settings_state.default_preview_text_draft = preview_text.clone();
     shell
         .settings_state
         .default_preview_text_input
@@ -417,10 +440,15 @@ pub fn jump_to_setting_entry(
     if entry.category == SettingsCategory::Agent {
         refresh_audit_log(shell, cx);
     }
-    shell
-        .settings_state
-        .detail_scroll
-        .scroll_to_item(entry.scroll_index);
+    let window_width = f32::from(window.viewport_size().width);
+    let include_strip =
+        !compute_settings_layout(window_width).two_column && has_companion_panel(entry.category);
+    if let Some(scroll_idx) = resolve_scroll_index(entry, include_strip) {
+        shell
+            .settings_state
+            .detail_scroll
+            .scroll_to_item(scroll_idx);
+    }
 
     shell.settings_state.highlighted_entry_id = Some(entry.id);
     shell.settings_state.highlight_seq = shell.settings_state.highlight_seq.wrapping_add(1);
@@ -802,6 +830,8 @@ pub fn save_default_preview_text(
     if !persist_and_apply_appearance(shell, |a| a.preview_text = text.clone(), window, cx) {
         return;
     }
+    shell.settings_state.default_preview_text_draft =
+        display_default_preview_text(&text).to_owned();
     shell
         .settings_state
         .default_preview_text_input
@@ -884,12 +914,12 @@ pub fn adopt_toolbar_as_default_preview(
     ) {
         return;
     }
+    let normalized_text = display_default_preview_text(&text).to_owned();
+    shell.settings_state.default_preview_text_draft = normalized_text.clone();
     shell
         .settings_state
         .default_preview_text_input
-        .update(cx, |state, cx| {
-            state.set_value(display_default_preview_text(&text).to_owned(), window, cx)
-        });
+        .update(cx, |state, cx| state.set_value(normalized_text, window, cx));
     shell.settings_state.default_preview_size_draft = size;
     shell
         .settings_state
@@ -918,6 +948,7 @@ pub fn reset_default_preview(
     ) {
         return;
     }
+    shell.settings_state.default_preview_text_draft.clear();
     shell
         .settings_state
         .default_preview_text_input
@@ -2015,7 +2046,8 @@ fn render_nav_rail(
     rail.child(footer)
 }
 
-/// Render the full two-pane searchable Settings surface (replacing sidebar + main canvas while open).
+/// Render the full searchable Settings surface (centered single column `< 1280 px`,
+/// or horizontally centered primary column + sticky companion pane `>= 1280 px`).
 pub fn render_settings_view(
     shell: &AppShell,
     window: &Window,
@@ -2024,8 +2056,9 @@ pub fn render_settings_view(
     let t = cx.global::<UiTheme>().tokens;
     let lang = shell.language();
     let window_width = f32::from(window.viewport_size().width);
-    let narrow = is_narrow_rail(window_width);
-    let rail_width = effective_rail_width(window_width);
+    let layout = compute_settings_layout(window_width);
+    let narrow = layout.narrow_rail;
+    let rail_width = layout.rail_width;
     let hits = if shell.settings_state.search_query.trim().is_empty() {
         Vec::new()
     } else {
@@ -2034,11 +2067,18 @@ pub fn render_settings_view(
 
     let rail = render_nav_rail(shell, narrow, rail_width, &hits, window, cx);
     let active_cat = shell.settings_state.active_category;
+    let show_companion = has_companion_panel(active_cat);
+    let use_two_col = layout.two_column && show_companion;
+    let compact_strip = if !use_two_col && show_companion {
+        render_compact_summary_strip(active_cat, shell, cx)
+    } else {
+        None
+    };
+    let include_strip = compact_strip.is_some();
 
     let category_header = v_flex()
         .w_full()
         .flex_shrink_0()
-        .max_w(px(SETTINGS_MAX_CONTENT_WIDTH))
         .pb(px(SPACE_SM))
         .gap(px(SPACE_XS))
         .child(
@@ -2064,24 +2104,104 @@ pub fn render_settings_view(
         SettingsCategory::Agent => render_agent_section(shell, window_width, rail_width, cx),
         SettingsCategory::System => render_system_section(shell, window_width, rail_width, cx),
     };
+    let mut card_map: HashMap<&'static str, AnyElement> = section_cards.into_iter().collect();
+
+    let descriptor_items = category_detail_items(active_cat, include_strip);
+    let mut category_header_slot = Some(category_header);
+    let mut compact_strip_slot = compact_strip;
+    let mut seen_sections = 0usize;
 
     let mut detail_scroll = v_flex()
         .id("settings-detail-scroll")
-        .flex_1()
-        .w_full()
+        .flex_shrink_0()
+        .w(px(layout.primary_width))
         .min_w_0()
         .min_h_0()
         .h_full()
         .overflow_y_scroll()
         .track_scroll(&shell.settings_state.detail_scroll)
-        .px(px(SPACE_XL))
         .py(px(SPACE_LG))
-        .gap(px(SPACE_SM))
-        .child(category_header);
+        .gap(px(SPACE_SM));
 
-    for card in section_cards {
-        detail_scroll = detail_scroll.child(card);
+    for item in descriptor_items {
+        match item {
+            DetailScrollItem::CategoryHeader => {
+                if let Some(header) = category_header_slot.take() {
+                    detail_scroll = detail_scroll.child(header);
+                }
+            }
+            DetailScrollItem::CompactSummaryStrip => {
+                if let Some(strip) = compact_strip_slot.take() {
+                    detail_scroll = detail_scroll.child(strip);
+                }
+            }
+            DetailScrollItem::SectionHeading(key) => {
+                // `detail_scroll` has 8 px (`SPACE_SM`) gap, so adding 16 px top padding yields
+                // an exact 24 px (`SPACE_XL`) Gestalt separation between sibling sections.
+                let top_pad = if seen_sections == 0 {
+                    SPACE_XS
+                } else {
+                    SPACE_LG
+                };
+                seen_sections += 1;
+                detail_scroll = detail_scroll.child(
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .pt(px(top_pad))
+                        .type_title()
+                        .text_color(t.ink.color())
+                        .child(tr(lang, key)),
+                );
+            }
+            DetailScrollItem::Card(card_id) => {
+                if let Some(card) = card_map.remove(card_id) {
+                    detail_scroll = detail_scroll.child(card);
+                }
+            }
+        }
     }
+
+    let body_row: AnyElement = if use_two_col {
+        let companion_el = render_companion_panel(active_cat, shell, cx);
+        h_flex()
+            .flex_1()
+            .w_full()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .items_start()
+            .justify_center()
+            .px(px(layout.horizontal_inset))
+            .gap(px(layout.column_gap))
+            .child(detail_scroll)
+            .when_some(companion_el, |el, panel| {
+                el.child(
+                    v_flex()
+                        .id("settings-companion-scroll")
+                        .flex_shrink_0()
+                        .w(px(layout.companion_width))
+                        .min_w_0()
+                        .max_h_full()
+                        .overflow_y_scroll()
+                        .py(px(SPACE_LG))
+                        .child(panel),
+                )
+            })
+            .into_any_element()
+    } else {
+        h_flex()
+            .flex_1()
+            .w_full()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .items_start()
+            .justify_center()
+            .px(px(layout.horizontal_inset))
+            .child(detail_scroll)
+            .into_any_element()
+    };
 
     let narrow_search_drawer = (narrow && shell.settings_state.narrow_search_expanded).then(|| {
         let solid = t.opaque();
@@ -2137,7 +2257,7 @@ pub fn render_settings_view(
                             .child(fmt_error_banner(lang, &err)),
                     )
                 })
-                .child(detail_scroll),
+                .child(body_row),
         )
         .into_any_element()
 }

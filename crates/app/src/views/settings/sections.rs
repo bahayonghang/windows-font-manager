@@ -23,17 +23,15 @@ use crate::i18n::{
 };
 use crate::icons::{AppIcon, render_icon};
 use crate::shell::AppShell;
-use crate::theme::{
-    self, RADIUS_CONTROL, SETTINGS_MAX_CONTENT_WIDTH, SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XL,
-    SPACE_XS, TypeScale, UiTheme,
-};
+use crate::theme::{self, RADIUS_CONTROL, SPACE_MD, SPACE_SM, SPACE_XS, TypeScale, UiTheme};
 use crate::views::settings::index::{
     EXPANDER_AGENT_CLIENTS, EXPANDER_AGENT_POLICY, EXPANDER_AUDIT_LOG, EXPANDER_BACKDROP,
     EXPANDER_DEFAULT_PREVIEW, EXPANDER_HTTP_API, EXPANDER_LIBRARIES, EXPANDER_MCP_CONFIG,
     EXPANDER_REGISTRY_REPAIR, EXPANDER_SCAN_SOURCES, EXPANDER_TYPOGRAPHY, FontPickerTarget,
-    PreviewPresetKind, available_backdrop_options, backdrop_override_reason_for,
-    clamp_preview_size_px, display_default_preview_text, merged_agent_clients,
-    resolve_wfm_exe_path, should_wrap_card_control,
+    PreviewPresetKind, RectBounds, available_backdrop_options, backdrop_override_reason_for,
+    clamp_preview_size_px, compute_settings_layout, display_default_preview_text,
+    merged_agent_clients, resolve_font_picker_anchor, resolve_wfm_exe_path,
+    should_wrap_card_control,
 };
 use crate::views::settings::widgets::{
     render_action_button, render_expander_body_block, render_expander_child_row,
@@ -76,7 +74,7 @@ pub fn render_appearance_section(
     window_width: f32,
     rail_width: f32,
     cx: &mut Context<AppShell>,
-) -> Vec<AnyElement> {
+) -> Vec<(&'static str, AnyElement)> {
     let ui = cx.global::<UiTheme>();
     let t = ui.tokens;
     let facts = ui.facts;
@@ -318,110 +316,131 @@ pub fn render_appearance_section(
     let active_picker = shell.settings_state.font_picker_target;
     let ui_trigger_focus = shell.settings_state.ui_font_trigger_focus.clone();
     let code_trigger_focus = shell.settings_state.code_font_trigger_focus.clone();
+    let ui_trigger_bounds = shell.settings_state.ui_font_trigger_bounds.clone();
+    let code_trigger_bounds = shell.settings_state.code_font_trigger_bounds.clone();
+    let detail_layout = compute_settings_layout(window_width);
 
-    let render_font_row_trailing = |id: &'static str,
-                                    target: FontPickerTarget,
-                                    configured: Option<&str>,
-                                    missing: Option<&str>,
-                                    focus_handle: FocusHandle,
-                                    wrap_control: bool,
-                                    cx: &mut Context<AppShell>| {
-        let hover = t.hover.color();
-        let pressed = t.pressed.color();
-        let focus_ring = t.accent.color();
-        let is_open = active_picker == Some(target);
-        let display_label: SharedString = configured
-            .map(str::to_owned)
-            .unwrap_or_else(|| tr(lang, StrKey::SettingsFontFollowSystem).to_owned())
-            .into();
-        let corner = if wrap_control {
-            Anchor::TopLeft
-        } else {
-            Anchor::TopRight
-        };
+    let render_font_row_trailing =
+        |id: &'static str,
+         target: FontPickerTarget,
+         configured: Option<&str>,
+         missing: Option<&str>,
+         focus_handle: FocusHandle,
+         bounds_cell: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>>,
+         wrap_control: bool,
+         cx: &mut Context<AppShell>| {
+            let hover = t.hover.color();
+            let pressed = t.pressed.color();
+            let focus_ring = t.accent.color();
+            let is_open = active_picker == Some(target);
+            let has_missing = missing.is_some();
+            let display_label: SharedString = configured
+                .map(str::to_owned)
+                .unwrap_or_else(|| tr(lang, StrKey::SettingsFontFollowSystem).to_owned())
+                .into();
+            let click_bounds = bounds_cell.clone();
 
-        let trigger = h_flex()
-            .id(id)
-            .accessibility_id(id)
-            .track_focus(&focus_handle)
-            .focus_visible(move |s| s.border_color(focus_ring))
-            .h(px(30.))
-            .min_w(px(160.))
-            .max_w(px(260.))
-            .px(px(SPACE_SM))
-            .gap(px(SPACE_SM))
-            .items_center()
-            .justify_between()
-            .rounded(px(RADIUS_CONTROL))
-            .border_1()
-            .shadow_none()
-            .cursor_pointer()
-            .when(is_open, |el| {
-                el.bg(t.selection.color()).border_color(t.accent.color())
-            })
-            .when(!is_open, |el| {
-                el.bg(t.tile_bg.color())
-                    .border_color(t.control_edge.color())
-                    .hover(move |s| s.bg(hover))
-                    .active(move |s| s.bg(pressed))
-            })
-            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                cx.stop_propagation();
-                let right_pane = (window_width - rail_width).max(0.0);
-                let card_outer =
-                    (right_pane - 2.0 * SPACE_XL).clamp(0.0, SETTINGS_MAX_CONTENT_WIDTH);
-                let anchor_x = if wrap_control {
-                    rail_width + SPACE_XL + 56.0
-                } else {
-                    rail_width + SPACE_XL + card_outer - SPACE_LG
-                };
-                open_font_picker(
-                    this,
-                    target,
-                    Point::new(px(anchor_x), ev.position().y + px(18.)),
-                    corner,
-                    window,
-                    cx,
-                );
-            }))
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .truncate()
-                    .type_meta()
-                    .when(configured.is_some(), |el| {
-                        el.font_weight(FontWeight::SEMIBOLD)
-                    })
-                    .text_color(if is_open {
-                        t.accent_text.color()
+            let trigger = h_flex()
+                .id(id)
+                .accessibility_id(id)
+                .track_focus(&focus_handle)
+                .focus_visible(move |s| s.border_color(focus_ring))
+                .h(px(30.))
+                .min_w(px(160.))
+                .max_w(px(260.))
+                .px(px(SPACE_SM))
+                .gap(px(SPACE_SM))
+                .items_center()
+                .justify_between()
+                .rounded(px(RADIUS_CONTROL))
+                .border_1()
+                .shadow_none()
+                .cursor_pointer()
+                .when(is_open, |el| {
+                    el.bg(t.selection.color()).border_color(t.accent.color())
+                })
+                .when(!is_open, |el| {
+                    el.bg(t.tile_bg.color())
+                        .border_color(t.control_edge.color())
+                        .hover(move |s| s.bg(hover))
+                        .active(move |s| s.bg(pressed))
+                })
+                .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    let measured = click_bounds.get().map(|b| RectBounds {
+                        left: f32::from(b.origin.x),
+                        top: f32::from(b.origin.y),
+                        width: f32::from(b.size.width),
+                        height: f32::from(b.size.height),
+                    });
+                    let spec = resolve_font_picker_anchor(
+                        measured,
+                        f32::from(ev.position().y) + 18.0,
+                        detail_layout,
+                        wrap_control,
+                        has_missing,
+                    );
+                    let corner = if spec.align_right {
+                        Anchor::TopRight
                     } else {
-                        t.ink.color()
-                    })
-                    .child(display_label),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(render_icon(AppIcon::ChevronDown, 14.0, t.muted.color())),
-            );
+                        Anchor::TopLeft
+                    };
+                    open_font_picker(
+                        this,
+                        target,
+                        Point::new(px(spec.x), px(spec.y)),
+                        corner,
+                        window,
+                        cx,
+                    );
+                }))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .type_meta()
+                        .when(configured.is_some(), |el| {
+                            el.font_weight(FontWeight::SEMIBOLD)
+                        })
+                        .text_color(if is_open {
+                            t.accent_text.color()
+                        } else {
+                            t.ink.color()
+                        })
+                        .child(display_label),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(render_icon(AppIcon::ChevronDown, 14.0, t.muted.color())),
+                );
 
-        h_flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(SPACE_SM))
-            .when_some(missing, |el, req| {
-                el.child(render_status_badge(
-                    fmt_settings_font_missing(lang, req),
-                    t.warning(),
-                ))
-            })
-            .child(trigger)
-            .into_any_element()
-    };
+            let wrapped_trigger = div()
+                .flex_shrink_0()
+                .on_children_prepainted(move |bounds, _, _| {
+                    if let Some(first) = bounds.first() {
+                        bounds_cell.set(Some(*first));
+                    }
+                })
+                .child(trigger);
+
+            h_flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(SPACE_SM))
+                .when_some(missing, |el, req| {
+                    el.child(render_status_badge(
+                        fmt_settings_font_missing(lang, req),
+                        t.warning(),
+                    ))
+                })
+                .child(wrapped_trigger)
+                .into_any_element()
+        };
 
     let ui_wrap = wrap_at(if ui_font_missing.is_some() {
         420.0
@@ -444,6 +463,7 @@ pub fn render_appearance_section(
             appearance.ui_font_family.as_deref(),
             ui_font_missing.as_deref(),
             ui_trigger_focus,
+            ui_trigger_bounds,
             ui_wrap,
             cx,
         ),
@@ -462,6 +482,7 @@ pub fn render_appearance_section(
             appearance.code_font_family.as_deref(),
             code_font_missing.as_deref(),
             code_trigger_focus,
+            code_trigger_bounds,
             code_wrap,
             cx,
         ),
@@ -492,77 +513,23 @@ pub fn render_appearance_section(
         t,
     );
 
-    let preview_block = render_expander_body_block(
+    let reset_typography_row = render_expander_child_row(
         "settings-typography-preview",
+        tr(lang, StrKey::SettingsTypographyResetBtn),
+        tr(lang, StrKey::SettingsTypographyPreviewTitle),
+        render_action_button(
+            "btn-reset-typography",
+            tr(lang, StrKey::SettingsTypographyResetBtn),
+            false,
+            false,
+            t,
+            |this, _, window, cx| reset_typography_defaults(this, window, cx),
+            cx,
+        )
+        .into_any_element(),
+        wrap_at(160.0),
         hi == Some("appearance-typography-reset"),
         t,
-        v_flex()
-            .w_full()
-            .gap(px(SPACE_SM))
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(SPACE_SM))
-                    .child(
-                        div()
-                            .type_meta()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.muted.color())
-                            .child(tr(lang, StrKey::SettingsTypographyPreviewTitle)),
-                    )
-                    .child(render_action_button(
-                        "btn-reset-typography",
-                        tr(lang, StrKey::SettingsTypographyResetBtn),
-                        false,
-                        false,
-                        t,
-                        |this, _, window, cx| reset_typography_defaults(this, window, cx),
-                        cx,
-                    )),
-            )
-            .child(
-                v_flex()
-                    .w_full()
-                    .p(px(SPACE_MD))
-                    .gap(px(SPACE_XS))
-                    .rounded(px(RADIUS_CONTROL))
-                    .bg(t.tile_bg.color())
-                    .border_1()
-                    .border_color(t.border.color())
-                    .shadow_none()
-                    .child(
-                        div()
-                            .type_title()
-                            .text_color(t.ink.color())
-                            .child(tr(lang, StrKey::SettingsTypographyPreviewSampleTitle)),
-                    )
-                    .child(
-                        div()
-                            .type_body()
-                            .text_color(t.ink.color())
-                            .child(tr(lang, StrKey::SettingsTypographyPreviewSampleBody)),
-                    )
-                    .child(
-                        div()
-                            .type_meta()
-                            .font_features(theme::tnum_features())
-                            .text_color(t.muted.color())
-                            .child(format!(
-                                "0123456789 · {}% · 1280×820",
-                                appearance.ui_scale.percent()
-                            )),
-                    )
-                    .child(
-                        div()
-                            .type_code()
-                            .text_color(t.ink.color())
-                            .child(r"C:\Windows\Fonts\CascadiaMono.ttf  liga · tnum · U+6C38"),
-                    ),
-            )
-            .into_any_element(),
     );
 
     let typography_expander = render_setting_expander(
@@ -580,7 +547,7 @@ pub fn render_appearance_section(
             ui_font_row.into_any_element(),
             code_font_row.into_any_element(),
             scale_row.into_any_element(),
-            preview_block.into_any_element(),
+            reset_typography_row.into_any_element(),
         ],
         t,
         cx,
@@ -784,11 +751,14 @@ pub fn render_appearance_section(
     );
 
     vec![
-        theme_card.into_any_element(),
-        backdrop_expander.into_any_element(),
-        accent_card.into_any_element(),
-        typography_expander.into_any_element(),
-        default_preview_expander.into_any_element(),
+        ("card-theme", theme_card.into_any_element()),
+        ("card-backdrop", backdrop_expander.into_any_element()),
+        ("card-accent", accent_card.into_any_element()),
+        ("card-typography", typography_expander.into_any_element()),
+        (
+            "card-default-preview",
+            default_preview_expander.into_any_element(),
+        ),
     ]
 }
 
@@ -801,7 +771,7 @@ pub fn render_libraries_section(
     window_width: f32,
     rail_width: f32,
     cx: &mut Context<AppShell>,
-) -> Vec<AnyElement> {
+) -> Vec<(&'static str, AnyElement)> {
     let t = cx.global::<UiTheme>().tokens;
     let hi = shell.settings_state.highlighted_entry_id;
     let lang = shell.language();
@@ -1170,9 +1140,9 @@ pub fn render_libraries_section(
     );
 
     vec![
-        libraries_expander.into_any_element(),
-        data_root_card.into_any_element(),
-        repair_expander.into_any_element(),
+        ("card-libraries", libraries_expander.into_any_element()),
+        ("card-data-root", data_root_card.into_any_element()),
+        ("card-repair-registry", repair_expander.into_any_element()),
     ]
 }
 
@@ -1185,7 +1155,7 @@ pub fn render_agent_section(
     window_width: f32,
     rail_width: f32,
     cx: &mut Context<AppShell>,
-) -> Vec<AnyElement> {
+) -> Vec<(&'static str, AnyElement)> {
     let t = cx.global::<UiTheme>().tokens;
     let hi = shell.settings_state.highlighted_entry_id;
     let lang = shell.language();
@@ -1976,11 +1946,11 @@ pub fn render_agent_section(
     );
 
     vec![
-        http_expander.into_any_element(),
-        policy_expander.into_any_element(),
-        clients_expander.into_any_element(),
-        mcp_expander.into_any_element(),
-        audit_expander.into_any_element(),
+        ("card-http-api", http_expander.into_any_element()),
+        ("card-mcp-config", mcp_expander.into_any_element()),
+        ("card-agent-policy", policy_expander.into_any_element()),
+        ("card-agent-clients", clients_expander.into_any_element()),
+        ("card-audit-log", audit_expander.into_any_element()),
     ]
 }
 
@@ -1993,7 +1963,7 @@ pub fn render_system_section(
     window_width: f32,
     rail_width: f32,
     cx: &mut Context<AppShell>,
-) -> Vec<AnyElement> {
+) -> Vec<(&'static str, AnyElement)> {
     let t = cx.global::<UiTheme>().tokens;
     let hi = shell.settings_state.highlighted_entry_id;
     let lang = shell.language();
@@ -2136,10 +2106,16 @@ pub fn render_system_section(
     );
 
     vec![
-        language_card.into_any_element(),
-        single_instance_card.into_any_element(),
-        close_to_tray_card.into_any_element(),
-        autostart_card.into_any_element(),
-        scan_sources_expander.into_any_element(),
+        ("card-language", language_card.into_any_element()),
+        (
+            "card-single-instance",
+            single_instance_card.into_any_element(),
+        ),
+        ("card-close-to-tray", close_to_tray_card.into_any_element()),
+        ("card-autostart", autostart_card.into_any_element()),
+        (
+            "card-scan-sources",
+            scan_sources_expander.into_any_element(),
+        ),
     ]
 }
